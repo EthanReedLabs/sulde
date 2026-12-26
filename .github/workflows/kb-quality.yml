@@ -109,7 +109,9 @@ jobs:
             tests.test_agy_memory_recall_and_dedup \
             tests.test_guardian_advisory_boundary \
             tests.test_hygiene_doc_reality \
-            tests.test_v0131_envelope_and_no_pyc \
+            tests.test_platform_runtime \
+            tests.test_platform_write_paths \
+            tests.test_process_lifecycle \
             tests.test_session_telemetry_audit \
             tests.test_llm_diagnostics \
             tests.test_v0137_b18_noise_speed \
@@ -149,13 +151,16 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install hook runtime dependencies
         shell: pwsh
-        run: python -B -m pip install -r hooks/requirements.txt numpy jieba
+        run: python -B -m pip install -r hooks/requirements.txt numpy jieba setuptools
       - name: Verify Python and PowerShell strict doctor
         shell: pwsh
         run: |
@@ -178,7 +183,7 @@ jobs:
         shell: pwsh
         env:
           SULDE_KB_HOME: "${{ runner.temp }}/win-unit"
-        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests tests.test_platform_runtime tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol tests.test_hygiene_doc_reality tests.test_v0131_envelope_and_no_pyc
+        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol tests.test_hygiene_doc_reality tests.test_v0131_envelope_and_no_pyc tests.test_kb_index_common tests.test_memory_empty_startup tests.test_v0137_b18_noise_speed tests.test_v0132_b11_trihost_agent_security
       - name: Validate staged hooks and templates on Windows
         shell: pwsh
         env:
