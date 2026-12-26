@@ -69,11 +69,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: hooks/requirements.txt
       - name: Install hook runtime dependencies
-        run: python3 -B -m pip install -r hooks/requirements.txt
+        run: python3 -B -m pip install -r hooks/requirements.txt numpy jieba
       - name: Verify Python syntax across all tracked source files
         run: |
           python3 -B - <<'PY'
@@ -152,10 +152,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install hook runtime dependencies
         shell: pwsh
-        run: python -B -m pip install -r hooks/requirements.txt
+        run: python -B -m pip install -r hooks/requirements.txt numpy jieba
       - name: Verify Python and PowerShell strict doctor
         shell: pwsh
         run: |
@@ -200,9 +200,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install hook runtime dependencies
-        run: python3 -B -m pip install -r hooks/requirements.txt
+        run: python3 -B -m pip install -r hooks/requirements.txt numpy jieba
       - name: Run strict doctor and macOS runtime contract unit tests
         env:
           SULDE_KB_HOME: ${{ runner.temp }}/macos-kb
