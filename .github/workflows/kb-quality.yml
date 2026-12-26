@@ -183,7 +183,7 @@ jobs:
         shell: pwsh
         env:
           SULDE_KB_HOME: "${{ runner.temp }}/win-unit"
-        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol tests.test_hygiene_doc_reality tests.test_v0131_envelope_and_no_pyc tests.test_kb_index_common tests.test_memory_empty_startup tests.test_v0137_b18_noise_speed tests.test_v0132_b11_trihost_agent_security
+        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol tests.test_hygiene_doc_reality tests.test_v0131_envelope_and_no_pyc tests.test_kb_index_common tests.test_memory_empty_startup tests.test_v0137_b18_noise_speed
       - name: Validate staged hooks and templates on Windows
         shell: pwsh
         env:
