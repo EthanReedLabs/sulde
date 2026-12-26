@@ -1,0 +1,1 @@
+import os, sys; (setattr(sys, "dont_write_bytecode", True), os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1") or os.environ.__setitem__("PYTHONDONTWRITEBYTECODE", "1")) if os.environ.get("SULDE_ALLOW_BYTECODE") != "1" and os.path.basename(sys.argv[0] if sys.argv else "").lower().startswith("sulde") else None

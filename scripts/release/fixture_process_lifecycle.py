@@ -1,4 +1,5 @@
 """Ownership-scoped lifecycle for disposable native test hosts, not production."""
+import errno
 import os
 import signal
 import subprocess
@@ -57,8 +58,26 @@ def finish_fixture_process_group(process):
         except ProcessLookupError:
             break
         deadline = time.monotonic() + 3
-        while alive() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        denied = None
+        while True:
+            try:
+                if not alive():
+                    process._sulde_fixture_closed = True
+                    return
+            except PermissionError as error:
+                if error.errno != errno.EPERM:
+                    raise
+                # Darwin can expose an exiting group's zombie-only interval
+                # as EPERM. Keep it unknown until ESRCH, within this deadline.
+                # Once uncertain, never escalate to another signal on timeout.
+                if denied is None:
+                    denied = error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if denied is not None:
+                    raise denied
+                break
+            time.sleep(min(0.02, remaining))
     if alive():
         raise AssertionError("fixture process group survived bounded shutdown")
     process._sulde_fixture_closed = True

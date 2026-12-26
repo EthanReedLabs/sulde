@@ -262,6 +262,72 @@ class RecallLogContractTest(unittest.TestCase):
             self.assertEqual(recall_log.classify_recall_source(row), "mem")
             self.assertTrue(recall_log.validate_current_recall_record(row))
 
+    def test_agy_source_host_classified_and_validated_for_mem_and_kb(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            self.assertTrue(
+                recall_log.append_mem_recall(
+                    home,
+                    cwd="/work/fixture",
+                    query="remember agy decision",
+                    top_scores=[0.88],
+                    injected=[42],
+                    session_id="agy:conv-42",
+                    channel="agy",
+                    source_host="agy",
+                )
+            )
+            self.assertTrue(
+                recall_log.append_kb_recall(
+                    home,
+                    cwd="/work/fixture",
+                    query="agy kb lookup",
+                    platform=None,
+                    top_scores=[0.91],
+                    injected=["doc-agy-1"],
+                    cli_status="ok",
+                    source_host="agy",
+                )
+            )
+            self.assertFalse(
+                recall_log.append_kb_recall(
+                    home,
+                    cwd="/work/fixture",
+                    query="invalid host",
+                    platform=None,
+                    top_scores=[],
+                    injected=[],
+                    cli_status="ok",
+                    source_host="bogus",
+                )
+            )
+            rows = [
+                json.loads(line)
+                for line in (home / recall_log.LOG_FILENAME)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(len(rows), 2)
+            mem_r, kb_r = rows
+            self.assertEqual(mem_r["source_host"], "agy")
+            self.assertEqual(mem_r["channel"], "agy")
+            self.assertEqual(recall_log.classify_recall_source(mem_r), "mem")
+            self.assertTrue(recall_log.validate_current_recall_record(mem_r))
+            self.assertEqual(
+                recall_log.mem_recall_opportunity_key(mem_r),
+                mem_r["opportunity_id"],
+            )
+            self.assertEqual(kb_r["source_host"], "agy")
+            self.assertEqual(recall_log.classify_recall_source(kb_r), "kb")
+            self.assertTrue(recall_log.validate_current_recall_record(kb_r))
+
+            bad_kb = dict(kb_r, source_host="bogus")
+            bad_mem = dict(mem_r, source_host="bogus")
+            self.assertIsNone(recall_log.classify_recall_source(bad_kb))
+            self.assertIsNone(recall_log.classify_recall_source(bad_mem))
+            self.assertFalse(recall_log.validate_current_recall_record(bad_kb))
+            self.assertFalse(recall_log.validate_current_recall_record(bad_mem))
+
     def test_writer_contract_errors_are_nonfatal_and_do_not_append(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             home = Path(temp_dir)

@@ -11,13 +11,26 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
 
 
+def _load_sibling(name: str, script: str | None = None):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        loader = sys.modules.get("sulde.loader") or importlib.import_module("sulde.loader")
+        return loader.load_module(Path(__file__).resolve().with_name(script or f"{name}.py"), name=name)
+
+
 LAUNCH_DESCRIPTION_SCHEMA = "sulde-launch-description-v1"
+LAUNCH_DESCRIPTION_V2 = "sulde-launch-description-v2"
 LAUNCH_DESCRIPTION_ARTIFACT_SCHEMA = "sulde-launch-description-artifact-v1"
 LAUNCH_DESCRIPTION_FIELDS = frozenset(
     {
@@ -90,9 +103,19 @@ def build_launch_description(
     dependency_checks: list[dict[str, str]],
     durable_report_relative_path: str | None = None,
     require_durable_report: bool = False,
+    engineering_handoff_sha256: str | None = None,
+    runtime_adapter: dict[str, Any] | None = None,
+    route_domains: list[str] | None = None,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Build one validated, digest-only launch description."""
-    if provider not in ("claude", "codex"):
+    if runtime_adapter is not None:
+        _ra = _load_sibling("runtime_adapters", "runtime_adapters.py")
+        PROVIDER, validate_identity = _ra.PROVIDER, _ra.validate_identity
+        validate_identity(runtime_adapter)
+        if provider != PROVIDER:
+            raise LaunchDescriptionError("adapter provider mismatch")
+    elif provider not in ("claude", "codex", "agy"):
         raise LaunchDescriptionError(f"unsupported provider: {provider!r}")
     if provider_source not in PROVIDER_SOURCES:
         raise LaunchDescriptionError(f"unsupported provider source: {provider_source!r}")
@@ -168,15 +191,56 @@ def build_launch_description(
         },
         "dependency_checks": [dict(item) for item in checks],
     }
+    if engineering_handoff_sha256 is not None:
+        description["engineering_handoff_sha256"] = _require_sha256(engineering_handoff_sha256, "handoff digest")
+    if route_domains is not None:
+        if not isinstance(route_domains, list) or any(not isinstance(d, str) or not d.strip() for d in route_domains):
+            raise LaunchDescriptionError("launch description route_domains is invalid")
+        description["route_domains"] = list(route_domains)
+    if backend is not None:
+        if not isinstance(backend, str) or not backend.strip():
+            raise LaunchDescriptionError("launch description backend is invalid")
+        description["backend"] = backend.strip()
+    if runtime_adapter is not None:
+        description.update(schema=LAUNCH_DESCRIPTION_V2, runtime_adapter=runtime_adapter)
     return description
 
 
-def launch_description_digest(description: dict[str, Any]) -> str:
-    if (
-        not isinstance(description, dict)
-        or set(description) != LAUNCH_DESCRIPTION_FIELDS
-    ):
+def _validate_description_fields(description: dict[str, Any]) -> None:
+    if not isinstance(description, dict):
+        raise LaunchDescriptionError("launch description must be an object")
+    fields = LAUNCH_DESCRIPTION_FIELDS
+    if description.get("schema") == LAUNCH_DESCRIPTION_V2:
+        _ra = _load_sibling("runtime_adapters", "runtime_adapters.py")
+        PROVIDER, validate_identity = _ra.PROVIDER, _ra.validate_identity
+        fields = fields | {"runtime_adapter"}
+        try:
+            validate_identity(description["runtime_adapter"])
+        except (KeyError, ValueError, TypeError) as error:
+            raise LaunchDescriptionError("adapter identity invalid") from error
+        if description.get("provider") != PROVIDER:
+            raise LaunchDescriptionError("adapter namespace mismatch")
+    elif description.get("schema") != LAUNCH_DESCRIPTION_SCHEMA:
+        raise LaunchDescriptionError("unsupported launch schema")
+    elif description.get("provider") not in {"claude", "codex", "agy"}:
+        raise LaunchDescriptionError("v1 requires a built-in provider namespace")
+    keys = set(description)
+    optional = {"engineering_handoff_sha256", "route_domains", "backend"}
+    if not fields <= keys or not (keys - fields) <= optional:
         raise LaunchDescriptionError("launch description fields are invalid")
+    if "route_domains" in description and (
+        not isinstance(description["route_domains"], list)
+        or any(not isinstance(d, str) or not d.strip() for d in description["route_domains"])
+    ):
+        raise LaunchDescriptionError("launch description route_domains is invalid")
+    if "backend" in description and (not isinstance(description["backend"], str) or not description["backend"].strip()):
+        raise LaunchDescriptionError("launch description backend is invalid")
+
+
+def launch_description_digest(description: dict[str, Any]) -> str:
+    _validate_description_fields(description)
+    if "engineering_handoff_sha256" in description:
+        _require_sha256(description["engineering_handoff_sha256"], "handoff digest")
     return _digest(description)
 
 
@@ -235,11 +299,7 @@ def launch_description_identity(description: dict[str, Any]) -> str:
     provider, effort, brief, task, binding, report contract — must stay
     identical for the same slug across attempts.
     """
-    if (
-        not isinstance(description, dict)
-        or set(description) != LAUNCH_DESCRIPTION_FIELDS
-    ):
-        raise LaunchDescriptionError("launch description fields are invalid")
+    _validate_description_fields(description)
     identity = {
         key: value
         for key, value in description.items()

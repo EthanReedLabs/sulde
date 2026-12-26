@@ -8,13 +8,16 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 
 from memory_home_reconcile import (  # noqa: E402
+    MemoryReconcileError,
     RETIREMENT_FILE,
+    _safe_database,
     plan,
     reconcile,
 )
@@ -101,10 +104,59 @@ class MemoryHomeReconcileTests(unittest.TestCase):
 
     def test_plan_is_read_only_and_reports_identity_delta(self) -> None:
         before = self.neutral.read_bytes()
+        legacy_before = self.legacy.read_bytes()
         result = plan(self.legacy, self.neutral)
         self.assertEqual(result["missing_entries"], 1)
         self.assertTrue(result["reconcile_required"])
         self.assertEqual(self.neutral.read_bytes(), before)
+        self.assertEqual(self.legacy.read_bytes(), legacy_before)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows database ownership")
+    def test_native_database_validation_preserves_identity_acl_and_bytes(self) -> None:
+        import windows_secure_store as store
+
+        descriptor = os.open(self.legacy, os.O_RDONLY | os.O_BINARY)
+        try:
+            before = store.private_file_stamp(descriptor)
+            contents = self.legacy.read_bytes()
+            self.assertEqual(_safe_database(self.legacy, label="fixture"), self.legacy)
+            self.assertEqual(store.private_file_stamp(descriptor), before)
+            self.assertEqual(self.legacy.read_bytes(), contents)
+        finally:
+            os.close(descriptor)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows database ownership")
+    def test_native_database_rejects_effective_owner_mismatch(self) -> None:
+        import windows_secure_store as store
+
+        with mock.patch.object(store, "current_sid", return_value="S-1-5-21-1-2-3-999"):
+            with self.assertRaises(MemoryReconcileError):
+                _safe_database(self.legacy, label="fixture")
+
+    @unittest.skipUnless(os.name == "nt", "native Windows database ownership")
+    def test_native_database_preserves_archive_acl_without_imposing_journal_policy(self) -> None:
+        import windows_secure_store as store
+        from tests.windows_acl_fixture import set_dacl
+
+        contents = self.legacy.read_bytes()
+        set_dacl(self.legacy, f"D:P(A;;FA;;;{store.current_sid()})(A;;FR;;;WD)")
+        # POSIX accepts an owner-controlled regular database regardless of read
+        # grants. A Windows archive has the same policy, not a private ledger's.
+        self.assertEqual(_safe_database(self.legacy, label="fixture"), self.legacy)
+        self.assertEqual(self.legacy.read_bytes(), contents)
+        directory = store.Directory(self.legacy.parent)
+        try:
+            # The stricter journal profile still rejects the original DACL:
+            # database validation did not repair, replace or privatise it.
+            with self.assertRaisesRegex(PermissionError, "untrusted access"):
+                directory.open(self.legacy.name, os.O_RDONLY)
+        finally:
+            directory.close()
+
+    @unittest.skipUnless(os.name == "nt", "native Windows database ownership")
+    def test_native_database_rejects_directory(self) -> None:
+        with self.assertRaises(MemoryReconcileError):
+            _safe_database(self.legacy.parent, label="fixture")
 
     @unittest.skipIf(os.name == "nt", "POSIX retirement mode contract")
     def test_reconcile_merges_deduplicates_backs_up_and_retires_legacy(self) -> None:

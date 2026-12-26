@@ -113,6 +113,8 @@ def run_checks(plugin_root: Path, project_root: Path | None = None) -> list[Chec
 
     required = (
         ".claude-plugin/plugin.json",
+        "sulde/__init__.py",
+        "knowledge/MANIFEST.json",
         "hooks/hooks.json",
         "hooks/run-hook.sh",
         "bin/sulde",
@@ -161,12 +163,10 @@ def run_checks(plugin_root: Path, project_root: Path | None = None) -> list[Chec
         problems: list[str] = []
         if not isinstance(events, dict) or not required_events.issubset(events):
             problems.append("required hook events missing")
-        if "run-hook.sh" not in rendered:
+        uses_py_launcher = "hooks/run_hook.py" in rendered
+        uses_sh_launcher = "run-hook.sh" in rendered and '"shell": "bash"' in rendered
+        if not (uses_py_launcher or uses_sh_launcher):
             problems.append("hook launcher is not used")
-        if "python3 " in rendered:
-            problems.append("hook manifest bypasses the cross-platform launcher")
-        if '"shell": "bash"' not in rendered:
-            problems.append("hook shell contract is not explicit")
         checks.append(
             _check(
                 "hooks",

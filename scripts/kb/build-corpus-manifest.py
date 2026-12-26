@@ -9,16 +9,19 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools" / "kb-index"))
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
 
-from common import git_tracked_documents
-from corpus_manifest import (
-    MANIFEST_RELATIVE,
-    build_manifest,
-    load_manifest,
-    render_manifest,
-    write_manifest,
-)
+git_tracked_documents = _load_runtime_module("tools/kb-index/common.py", name="common").git_tracked_documents
+_manifest = _load_runtime_module("tools/kb-index/corpus_manifest.py", name="corpus_manifest")
+MANIFEST_RELATIVE = _manifest.MANIFEST_RELATIVE
+build_manifest = _manifest.build_manifest
+load_manifest = _manifest.load_manifest
+render_manifest = _manifest.render_manifest
+write_manifest = _manifest.write_manifest
 
 
 def main() -> int:

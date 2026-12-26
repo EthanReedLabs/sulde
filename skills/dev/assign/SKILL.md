@@ -95,10 +95,17 @@ user-invocable: true
 宣称完成；通过后提交集中独立复核，不自行 accepted。范围外发现单独登记。
 
 1. 根据 assignee 确定 git alias 与用户名(`.sulde-config.yaml: team[]`)
-2. 切换或创建对应分支
+2. 续接时复用原任务分支与 worktree；仅独立新任务按项目规范创建，不每轮返修重建
 3. Read 当前 frontend `CLAUDE.md` 确认 stack-specific 规则
 4. 执行任务(按 task md 步骤)
 5. 改完代码 **不要自动 commit** — 等 §5 verify strict 通过再 commit
+
+任务范围包含提交/合入/清理时，Agent 负责其连续收尾：核实际 worktree 的 staged、
+unstaged、untracked 与 ignored 内容；已验证改动提交，独有证据放到待删除目录外，
+未完/他人工作保留明确责任。合入只包含 commit，之后生成的报告/探针仍须处置。
+复用 `spec/task-authoring.md` 的 release/finalize 资源观察和普通 Git 回读，分别交代
+提交、合入、资源与业务结果。旧 helper 不可用或无 session mapping 不要求解锁/重开，
+用原报告继续；不得 force 删除新增文件或他人活动分支。任务仅到候选/只读时不自行合并清理。
 
 ## §4 项目源码 / 模块布局
 
@@ -138,7 +145,7 @@ verify 通过 + handoff 写完后:
 
 1. 用 task md `assignee` 字段对应的 `git as-<alias>` commit(`.sulde-config.yaml: team[].alias`)
 2. commit message 中文(若项目用中文)/ 英文(若项目用英文)
-3. **禁止** 在代码 / commit message / handoff 内出现 `AI / Claude / GPT / LLM / generated / auto-generated` 字样(pre-commit hook `check_ai_traces.sh` 会拦)
+3. 按项目习惯准确说明改动与证据，不伪装作者来源。保留 API 名、模型名、许可证和生成声明；发布诊断只提示配置匹配，不按 AI 关键词判代码质量或否决提交。
 4. **push 由 Agent 执行** — 任务合同已明确远端和目标分支时直接完成；否则先展示宿主原生 Allow/Deny，Allow 后由 Agent 执行。不得把 Git 命令交给用户代跑
 
 ## §8 git 身份切换示例
@@ -148,11 +155,11 @@ verify 通过 + handoff 写完后:
 #   team:
 #     - alias: as-a
 #       name: Alice
-#       email: alice@team.com
+#       email: alice@example.com
 #       frontend: android
 
 # 切身份:
-git config user.name "Alice" && git config user.email "alice@team.com"
+git config user.name "Alice" && git config user.email "alice@example.com"
 # 或用 alias(项目跑过 /sulde-add-team-member 后 alias 已注入):
 git as-a commit -m "feat: ..."
 ```

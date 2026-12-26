@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,47 @@ def load_configurator_module():
 
 
 class ConfigureGlobalCliTest(unittest.TestCase):
+    def test_task_guidance_uses_template_source_without_knowledge_and_preserves_user_rules(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sulde global guidance ") as directory:
+            temporary = Path(directory).resolve()
+            runtime = temporary / "runtime without knowledge"
+            for relative in ("templates/global/claude-rules.md", "templates/global/codex-agents-rules.md",
+                             "spec/task-authoring.md"):
+                target = runtime / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / relative, target)
+            targets = (temporary / "CLAUDE.md", temporary / "AGENTS.md")
+            before = "User rule before Sulde.\n\n"
+            after = "\nUser rule after Sulde.\n"
+            for target in targets:
+                target.write_text(before + "<!-- sulde:rules:begin -->\nlegacy guidance\n"
+                                  "<!-- sulde:rules:end -->\n" + after, encoding="utf-8")
+            command = [sys.executable, "-B", str(CONFIGURATOR), "--claude-md", str(targets[0]),
+                       "--agents-md", str(targets[1]), "--kb-home", str(temporary / "absent-kb")]
+            environment = {**os.environ, "SULDE_PLUGIN_ROOT": str(runtime)}
+            installed = subprocess.run([*command, "--install"], env=environment, capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=10)
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            snapshots = []
+            for target in targets:
+                text = target.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith(before))
+                self.assertTrue(text.endswith(after))
+                self.assertNotIn("legacy guidance", text)
+                self.assertNotIn("{TASK_AUTHORING}", text)
+                reference = next(line for line in text.splitlines() if line.startswith("编码前按任务读取 `"))
+                source = Path(reference.split("`")[1])
+                self.assertEqual(source, runtime / "spec/task-authoring.md")
+                self.assertEqual(source.read_bytes(), (ROOT / "spec/task-authoring.md").read_bytes())
+                snapshots.append((target.read_bytes(), target.stat().st_mtime_ns))
+            for action in ("--install", "--check"):
+                result = subprocess.run([*command, action], env=environment, capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([(target.read_bytes(), target.stat().st_mtime_ns) for target in targets], snapshots)
+            self.assertFalse((runtime / "knowledge").exists())
+            self.assertFalse((temporary / "absent-kb").exists())
+
     def test_canonical_kb_home_renders_product_wide_launcher(self) -> None:
         module = load_configurator_module()
         with tempfile.TemporaryDirectory() as temp_dir:

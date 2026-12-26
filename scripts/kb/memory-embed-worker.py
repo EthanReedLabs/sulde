@@ -8,20 +8,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from sulde_paths import launcher_home
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return (
-        Path(configured).expanduser()
-        if configured
-        else Path.home() / ".sulde" / "data" / "kb"
-    )
+try:
+    from sulde.paths import kb_home, launcher_home
+except ImportError:
+    from sulde_paths import kb_home, launcher_home
 
 
 def main() -> int:

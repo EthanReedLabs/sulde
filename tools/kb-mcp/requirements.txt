@@ -3,3 +3,4 @@
 fastembed
 jieba
 PyYAML>=6.0
+cryptography

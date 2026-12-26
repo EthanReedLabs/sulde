@@ -34,22 +34,12 @@ class TerminalInvariantTests(unittest.TestCase):
         result = handle.settle(stop_reason="completed", output=stdout)
         cleanup = handle.dispose()
         self.guardian = {
-            "schema": "sulde-guardian-summary-v1",
-            "policy_unchanged": True,
-            "integrity_ok": True,
-            "status": "active",
-            "pending_proposal": False,
-            "active_skills": 0,
-            "open_events": 0,
-            "pending_verifications": 0,
-            "effect_unknown": 0,
-            "interventions_open": 0,
-            "corrections_open": 0,
-            "approvals_open": 0,
-            "authorized_events": 0,
+            "schema": "sulde-managed-advisory-summary-v1",
+            "mode": "advisory",
+            "authorizing": False,
+            "legacy_state_consulted": False,
             "integrity_breaches": 0,
-            "denials": 0,
-            "inconclusive_outcomes": 7,
+            "findings": 2,
             "execution": {
                 "run_id": result.run_id,
                 "returncode": result.returncode,
@@ -62,26 +52,20 @@ class TerminalInvariantTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def test_all_subsystems_must_be_quiescent_but_historical_unknown_is_not_debt(self) -> None:
+    def test_advisory_summary_validates_schema_authority_and_integrity(self) -> None:
         self.assertEqual(
             terminal_invariant_failures(self.guardian, self.ledger), []
         )
 
-        for field in (
-            "active_skills",
-            "open_events",
-            "pending_verifications",
-            "effect_unknown",
-            "interventions_open",
-            "corrections_open",
-            "approvals_open",
-            "authorized_events",
-            "integrity_breaches",
-            "denials",
+        for label, mutation in (
+            ("legacy_schema", {"schema": "sulde-guardian-summary-v1"}),
+            ("authorizing_true", {"authorizing": True}),
+            ("legacy_state_consulted", {"legacy_state_consulted": True}),
+            ("integrity_breaches", {"integrity_breaches": 1}),
         ):
-            with self.subTest(field=field):
+            with self.subTest(case=label):
                 candidate = copy.deepcopy(self.guardian)
-                candidate[field] = 1
+                candidate.update(mutation)
                 self.assertTrue(
                     terminal_invariant_failures(candidate, self.ledger)
                 )

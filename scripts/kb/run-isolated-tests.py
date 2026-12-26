@@ -9,6 +9,7 @@ to the real per-user KB, and separately verifies signed concurrent host appends.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
@@ -192,15 +193,15 @@ def filesystem_snapshot(root: Path) -> tuple[tuple[object, ...], ...]:
         try:
             entries = sorted(current.iterdir(), key=lambda item: item.name)
         except OSError as error:
-            rows.append((str(current.relative_to(root)), "unreadable", type(error).__name__))
+            rows.append((current.relative_to(root).as_posix(), "unreadable", type(error).__name__))
             continue
         for entry in entries:
             try:
                 metadata = entry.lstat()
             except OSError as error:
-                rows.append((str(entry.relative_to(root)), "unreadable", type(error).__name__))
+                rows.append((entry.relative_to(root).as_posix(), "unreadable", type(error).__name__))
                 continue
-            relative = str(entry.relative_to(root))
+            relative = entry.relative_to(root).as_posix()
             if entry.is_symlink():
                 try:
                     target = os.readlink(entry)
@@ -287,6 +288,7 @@ def isolated_environment(
             "SULDE_TEST_MODE": "1",
             "SULDE_HOOK_OBSERVATION_SOURCE": "synthetic_smoke",
             "SULDE_ISOLATED_TEST_PRODUCTION_ROOT": str(production_kb),
+            "SULDE_ISOLATED_TEST_ROOT": str(temporary_root.resolve()),
             "SULDE_ISOLATED_TEST_RUN_ID": secrets.token_hex(16),
             "SULDE_ISOLATED_TEST_VIOLATION_LOG": str(guard_log),
             "SULDE_NOTIFY": "off",
@@ -297,6 +299,21 @@ def isolated_environment(
             "PYTHONIOENCODING": "utf-8",
         }
     )
+    if os.name == "nt":
+        # MXC deliberately disallows creating hard links. Prepare this exact
+        # disposable alias pair in the owner, then test real leaf rejection
+        # inside the unchanged OS boundary (never fake a link-count result).
+        fixture = temporary_root / "hardlink-fixture"
+        fixture.mkdir(mode=0o700)
+        original = fixture / "original.py"
+        original.write_bytes(b"untouched")
+        try:
+            os.link(original, fixture / "alias.py")
+        except OSError as error:
+            environment["SULDE_TEST_HARDLINK_FIXTURE_ERROR"] = (
+                type(error).__name__ + ":" + str(getattr(error, "winerror", None)))
+        else:
+            environment["SULDE_TEST_HARDLINK_FIXTURE"] = str(fixture.resolve())
     return environment
 
 
@@ -540,7 +557,7 @@ def _append_log_baseline(
             metadata = path.lstat()
             if not stat.S_ISREG(metadata.st_mode) or path.is_symlink():
                 return {"exists": True, "valid": False, "reason": "not a regular file"}
-            flags = os.O_RDONLY
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             descriptor = os.open(path, flags)
@@ -730,7 +747,7 @@ def _read_appended_log(
     for _attempt in range(4):
         descriptor = -1
         try:
-            flags = os.O_RDONLY
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             descriptor = os.open(path, flags)
@@ -745,6 +762,13 @@ def _read_appended_log(
                     return None, f"{label} mode changed"
                 if getattr(opened, "st_uid", None) != baseline.get("uid"):
                     return None, f"{label} owner changed"
+            elif os.name == "nt":
+                from windows_secure_store import Directory
+                directory = Directory(path.parent)
+                try:
+                    directory.validate_leaf(descriptor, path.name)
+                finally:
+                    directory.close()
             elif stat.S_IMODE(opened.st_mode) & 0o077:
                 return None, f"new {label} is not private"
             if opened.st_size < old_size:
@@ -842,30 +866,6 @@ def _host_capabilities_module():
     return module
 
 
-def _intent_guardian_module():
-    global _INTENT_GUARDIAN_MODULE
-    if _INTENT_GUARDIAN_MODULE is not None:
-        return _INTENT_GUARDIAN_MODULE
-    directory = str(Path(__file__).resolve().parent)
-    inserted = directory not in sys.path
-    if inserted:
-        sys.path.insert(0, directory)
-    try:
-        path = Path(directory) / "intent_guardian.py"
-        name = "_sulde_isolated_runner_intent_guardian"
-        spec = importlib.util.spec_from_file_location(name, path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError("cannot load intent guardian verifier")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    finally:
-        if inserted:
-            sys.path.remove(directory)
-    _INTENT_GUARDIAN_MODULE = module
-    return module
-
-
 def _parse_utc(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -887,7 +887,7 @@ def _stable_json_file(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> dict[s
             metadata = path.lstat()
             if path.is_symlink() or not stat.S_ISREG(metadata.st_mode):
                 return {"exists": True, "valid": False, "reason": "not a regular file"}
-            flags = os.O_RDONLY
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             descriptor = os.open(path, flags)
@@ -1468,6 +1468,13 @@ def os_isolated_test_command(command: list[str], production_kb: Path) -> list[st
     # leave their /private counterparts writable. Enforce this at the boundary,
     # not just in main(), because tests and other callers also use this helper.
     production_kb = production_kb.expanduser().resolve()
+    if sys.platform == "win32":
+        executable = os.environ.get("SULDE_TEST_SANDBOX_CODEX") or shutil.which("codex.exe")
+        if not executable or not Path(executable).is_file() or Path(executable).suffix.lower() != ".exe":
+            raise RuntimeError("Windows test isolation requires a native Codex executable; set SULDE_TEST_SANDBOX_CODEX")
+        return [sys.executable, "-I", "-B", str(ROOT / "scripts/kb/windows_test_isolation.py"),
+                "--codex", str(Path(executable).resolve()), "--protected-root", str(production_kb),
+                "--", *command]
     if sys.platform == "darwin":
         executable = shutil.which("sandbox-exec")
         if executable is None:
@@ -1554,6 +1561,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("tests", nargs="*", help="optional unittest module/class/test names")
     parser.add_argument("--start", default="tests", help="unittest discovery directory")
     parser.add_argument("--pattern", default="test_*.py", help="unittest discovery pattern")
+    parser.add_argument("--case-results", type=Path, help="exclusive unittest case observation output")
+    parser.add_argument("--sealed-plan", type=Path, help="explicit fixed requirement-projection-v1 plan")
+    parser.add_argument("--no-reuse", action="store_true", help="execute the explicit sealed target again")
     parser.add_argument(
         "--production-diagnostics",
         action="store_true",
@@ -1565,8 +1575,125 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def archive_case_results(source: Path, destination: Path) -> None:
+    """Export immutable collector bytes without granting the sandbox more writes.
+
+    The collector owns its disposable output; the outer runner owns only the
+    explicitly requested archive. Pages precede the root index, as at capture.
+    This transports observations (including failures), never grants authority.
+    """
+    from verification_plan import CASE_PAGE_BYTES, CASE_TOTAL_BYTES, _publish
+    from engineering_contract import canonical_bytes
+
+    def read_observation(path: Path, limit: int) -> tuple[bytes, dict]:
+        if path.is_symlink():
+            raise ValueError("case observation cannot be a symlink")
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            raw = stream.read(limit + 1)
+            after = os.fstat(stream.fileno())
+        if (len(raw) > limit or not stat.S_ISREG(before.st_mode)
+                or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
+                   (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+            raise ValueError("case observation changed or exceeded its bound")
+        value = json.loads(raw)
+        if canonical_bytes(value) + b"\n" != raw:
+            raise ValueError("case observation is not the original canonical bytes")
+        return raw, value
+
+    if source.name != destination.name or destination.exists() or destination.is_symlink():
+        raise ValueError("case archive requires the same unused output name")
+    raw, collection = read_observation(source, 65536)
+    if type(collection) is not dict or type(collection.get("case_pages", {})) is not dict:
+        raise ValueError("invalid case collection object")
+    pages = collection.get("case_pages", {}).get("pages", [])
+    if type(pages) is not list or len(pages) > 128:
+        raise ValueError("invalid case page index")
+    records, total = [], len(raw)
+    for index, page in enumerate(pages):
+        name = source.name + ".pages/" + f"{index:04d}.json"
+        if type(page) is not dict or page.get("path") != name or source.with_name(source.name + ".pages").is_symlink():
+            raise ValueError("case page path differs from the collector layout")
+        payload, value = read_observation(source.parent / name, CASE_PAGE_BYTES)
+        total += len(payload)
+        if (total > CASE_TOTAL_BYTES or len(payload) != page.get("bytes")
+                or hashlib.sha256(payload).hexdigest() != page.get("sha256")):
+            raise ValueError("case page digest or capture bound differs")
+        records.append((name, payload, value))
+    if pages:
+        destination.with_name(destination.name + ".pages").mkdir(mode=0o700)
+    for name, payload, value in records:
+        target = destination.parent / name
+        _publish(target, value)
+        if target.read_bytes() != payload:
+            raise ValueError("case page archive readback differs")
+    _publish(destination, collection)
+    if destination.read_bytes() != raw:
+        raise ValueError("case archive readback differs")
+
+
+def retain_case_results(source: Path, temporary_root: Path) -> Path:
+    """Retain this exact disposable collector directory after export failure."""
+    source_parent, owner = source.parent.resolve(), temporary_root.resolve()
+    if source_parent.parent != owner or source_parent.name != "case-results":
+        raise ValueError("case recovery must belong to the exact disposable owner")
+    recovery = Path(tempfile.mkdtemp(prefix="sulde-case-recovery-", dir=owner.parent)).resolve()
+    target = recovery / "case-results"
+    os.replace(source_parent, target)
+    return target
+
+
+@contextmanager
+def isolated_test_directory():
+    """Own one disposable root; uncertain recovery retains it, never auto-GCs it."""
+    parent = Path(tempfile.gettempdir()).resolve()
+    root = Path(tempfile.mkdtemp(prefix="sulde-tests-", dir=parent)).resolve()
+    before = root.stat()
+    identity = before.st_dev, before.st_ino
+    retained = False
+    def retain():
+        nonlocal retained
+        retained = True
+        return root
+    try:
+        yield root, retain
+    finally:
+        if not retained:
+            # Only the exact absolute object created here is disposable. A
+            # changed alias/identity is not authority to remove its replacement.
+            after = root.lstat()
+            if (root.parent != parent or root.resolve() != root
+                    or (after.st_dev, after.st_ino) != identity
+                    or getattr(after, "st_file_attributes", 0) & 0x400):
+                raise RuntimeError(f"isolated test owner changed; retained: {root}")
+            shutil.rmtree(root)
+
+
+def preflight_python_environment() -> dict:
+    """Check the actual runner before creating isolation or starting a suite."""
+    release = str(ROOT / "scripts/release")
+    if release not in sys.path:
+        sys.path.insert(0, release)
+    from python_environment import invoking_environment
+    return invoking_environment()
+
+
 def main() -> int:
     args = parse_args()
+    if args.sealed_plan is not None:
+        if args.tests or args.case_results or args.production_diagnostics:
+            raise ValueError("sealed target cannot be combined with ordinary test options")
+        from sealed_projection import file_bytes, run
+        selected = json.loads(file_bytes(args.sealed_plan, 65536))
+        project, destination = Path(selected.pop("project_root")), Path(selected.pop("evidence_dir"))
+        code, result = run(selected, root=project, evidence_dir=destination, reuse=not args.no_reuse)
+        print(json.dumps(result, ensure_ascii=False))
+        return code
+    try:
+        preflight_python_environment()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"isolated test environment failed: {error}", file=sys.stderr)
+        return 3
     real_home = Path.home().expanduser().resolve()
     production_kb = Path(
         os.environ.get(
@@ -1594,8 +1721,13 @@ def main() -> int:
         "codex": os.environ.get("CODEX_THREAD_ID", ""),
         "claude": os.environ.get("CLAUDE_SESSION_ID", ""),
     }
-    with tempfile.TemporaryDirectory(prefix="sulde-tests-") as temporary_name:
-        temporary_root = Path(temporary_name)
+    with isolated_test_directory() as (temporary_root, retain_temporary_root):
+        case_destination = args.case_results.absolute() if args.case_results is not None else None
+        isolated_cases = None
+        if case_destination is not None and os.name == "nt":
+            case_directory = temporary_root / "case-results"
+            case_directory.mkdir(mode=0o700)
+            isolated_cases = case_directory / case_destination.name
         environment = isolated_environment(
             temporary_root,
             production_kb=production_kb,
@@ -1628,8 +1760,12 @@ def main() -> int:
                 )
                 return 3
         try:
+            test_command = unittest_command(args.tests, start=args.start, pattern=args.pattern)
+            if args.case_results is not None:
+                test_command = [sys.executable, "-B", str(ROOT / "scripts/kb/verification_plan.py"),
+                                "--collect-unittest", str(isolated_cases or case_destination), *test_command[3:]]
             child_command = os_isolated_test_command(
-                unittest_command(args.tests, start=args.start, pattern=args.pattern),
+                test_command,
                 production_kb,
             )
         except RuntimeError as error:
@@ -1644,6 +1780,20 @@ def main() -> int:
         ended_at = datetime.now(timezone.utc)
         after = filesystem_snapshot(production_kb) if args.production_diagnostics else ()
         violations = process_guard_violations(environment)
+        if isolated_cases is not None and isolated_cases.is_file():
+            try:
+                archive_case_results(isolated_cases, case_destination)
+            except (OSError, ValueError) as error:
+                print(f"isolated test case archive failed: {error}", file=sys.stderr)
+                try:
+                    retained = retain_case_results(isolated_cases, temporary_root)
+                except (OSError, ValueError) as recovery_error:
+                    print(f"isolated test case retention failed: {recovery_error}", file=sys.stderr)
+                    retained_owner = retain_temporary_root()
+                    print(f"isolated test original evidence retained: {retained_owner / 'case-results'}", file=sys.stderr)
+                else:
+                    print(f"isolated test case evidence retained: {retained}", file=sys.stderr)
+                return completed.returncode or 3
         safe, accepted, reason = True, 0, ""
         if args.production_diagnostics:
             safe, accepted, reason = production_mutation_verdict(

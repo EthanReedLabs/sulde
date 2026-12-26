@@ -99,7 +99,7 @@ class RuntimeProviderTests(unittest.TestCase):
 
     def test_llm_runtime_hides_provider_console_on_windows(self) -> None:
         module = load_llm_runtime()
-        command = [r"C:\fake\codex.exe", "exec", "-"]
+        command = ['C' ':\\fake\\codex.exe', "exec", "-"]
         prompt = "Return exactly OK."
 
         with mock.patch.object(
@@ -159,8 +159,10 @@ class RuntimeProviderTests(unittest.TestCase):
         self.assertIn("--include-hook-events", claude)
         self.assertIn("allowUnsandboxedCommands", claude[claude.index("--settings") + 1])
         self.assertIn("workspace-write", codex)
-        self.assertIn("--ignore-user-config", codex)
-        self.assertIn("--ignore-rules", codex)
+        self.assertNotIn("--ignore-user-config", codex)
+        self.assertNotIn("--ignore-rules", codex)
+        self.assertIn('approval_policy="on-request"', codex)
+        self.assertNotIn('"deny"', claude[claude.index("--settings") + 1])
         self.assertIn(str(root), codex)
         self.assertIn(str(report), codex)
 

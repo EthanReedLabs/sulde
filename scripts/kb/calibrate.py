@@ -17,11 +17,18 @@ CURRENT_SCORE_MIN = 0.55
 CURRENT_MARGIN = 0.10
 MIN_SAMPLES = 20
 PROJECT_MIN_SAMPLES = 10
-META_PROJECT_MARKER = "sulde-cc-pro"
+META_PROJECT_MARKER = "sulde"
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "hooks" / "lib"))
-from recall_log import LOG_FILENAME, classify_recall_source  # noqa: E402
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+
+_recall_log = _load_runtime_module("hooks/lib/recall_log.py", name="recall_log")
+LOG_FILENAME = _recall_log.LOG_FILENAME
+classify_recall_source = _recall_log.classify_recall_source
 
 
 def state_dir() -> Path:
@@ -255,7 +262,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     parser.add_argument("--home", type=Path, default=state_dir(), help="KB runtime state directory")
-    parser.add_argument("--include-meta", action="store_true", help="include sulde-cc-pro meta-work in threshold recommendations")
+    parser.add_argument("--include-meta", action="store_true", help="include sulde meta-work in threshold recommendations")
     args = parser.parse_args()
     report = analyze(
         read_jsonl(args.home / LOG_FILENAME),

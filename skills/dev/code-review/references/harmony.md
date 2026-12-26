@@ -13,7 +13,8 @@
 | Resource 引用 | `$r('app.{type}.{key}')` 必存在 `resources/base/element/*.json` |
 | 路由注册 | `pages/Foo.ets` 必在 `main_pages.json` 注册 |
 | oh-package.json5 | 依赖版本固定 |
-| git 身份 + 分支 + AI 痕迹 | 同其他 stack |
+| 项目规则 | 核对本项目的身份、分支和架构约定；下列检查仅在适用时采用 |
+| 来源与表达 | 保留 API/模型名、许可证和生成声明；不按关键词判质量 |
 | commons/coreui 改动 | 必走协调端 task md |
 
 ## §2 代码质量 / 性能 checklist(队友 2)

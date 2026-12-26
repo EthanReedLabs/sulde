@@ -1,175 +1,92 @@
 ---
 name: code-review
-description: 代码审查 / Code Review / CR / 审一下分支 / 检查改动 / 合并前审查 / 评估代码质量 / review branch — 启动 2 人审查团队(架构合规 + 代码质量)审查指定分支相对 develop 的所有改动。当用户说"审一下 dev/xxx""code review""看下这个分支""合并前先审""check 一下代码质量"时自动触发。stack 中性 — 习语 / lint 工具 / 架构契约从 references/{stack}.md 读。
+description: 审查当前任务、分支或 diff 的架构、行为与工程质量；依据适用项目规则和真实调用链提出有证据的发现。只读审查，默认不启动额外模型或团队。
 user-invocable: true
 ---
 
-# 代码审查团队
+# 项目依据驱动的代码审查
 
-启动一个 2 人审查团队,分别从架构合规和代码质量两个维度审查指定分支。
+审查不修改代码、不提交、不自动合并。用户同时授权修复时，沿原任务范围实施，
+不把普通发现变成额外审批门。默认由当前宿主执行；只有任务明确要求并行审查时才委派，
+冻结角色、范围和成本，不强制型号、推理档位或上下文大小。
 
-**stack 决定后必先 Read 对应 references**:
+## 1. 确认审查对象
 
-| Frontend stack | 必 Read |
+记录目标 revision/worktree、任务批准的基线和实际差异。分支提交差异、暂存和未暂存
+差异分列，不能用提交 diff 掩盖未提交修改。不要假定所有项目的基线都叫 develop；
+已有明确基线无需再问。缺少基线时先查询项目约定；不能确定则披露范围限制。
+
+`git diff <approved-base>...<candidate> --stat` 是提交关系的线索，不等于完整工作区。
+读取改变的行为和直接消费者、调用入口、状态转换、资源生命周期及错误路径；
+按风险扩展，不要求一次加载全仓或凑阅读比例。已有图先核对来源，关键边回读源码；
+无图用现有检索工具，动态注册、外部缺端保留未知。
+
+## 2. 确认适用依据
+
+优先当前任务和项目规则，再参考生产使用的实例。旧实现不是规范，冲突需说明。
+适用 stack 的补充材料相对于本 Skill 所在目录读取，不依赖另一宿主用户目录：
+
+| Stack | 补充材料 |
 |---|---|
-| `mobile-android` | `references/android.md` |
-| `mobile-ios` | `references/ios.md` |
-| `mobile-flutter` | `references/flutter.md` |
-| `mobile-harmony` | `references/harmony.md` |
+| Android | references/android.md |
+| iOS | references/ios.md |
+| Flutter | references/flutter.md |
+| HarmonyOS | references/harmony.md |
 
----
+这些表是诊断线索；MVI/TCA、模块名、重试参数、人员映射等只有本项目实际采用才适用。
+没有约定不擅自把个人偏好升级为项目规则，普通项目不必补齐模板文档才能被审查。
+编码改动按仓库 `spec/task-authoring.md` 的四条 D01 工程不变量及 D01–D08 映射，
+选择适用项；已读且未变的依据可复用。不要求八项逐一走流程或补新表单。
 
-## §1 思考模式(强制)
+## 3. 两个审查维度，不等于两次模型调用
 
-**执行 `/code-review` 时必须启用 think hard 思考模式。** 代码审查需要细致分析,但不需要 ultrathink 那么重。两个 subagent 各用 think hard。
+**P0 否决检查项（问题定性先行）**：
+- 在检查行级风格与局部 diff 之前，先对照仓库 `spec/problem-triage.md` 核对 **7 类问题定性**与 **3 个方案前必答问题**（滚动发版/多副本/重启/跨平台是否复发；是否涉及跨服务协议契约/资金与状态失血/组件所有权错配；可观测性与防复发回归测试是否同批交付）。
+- 明确区分 **「最小充分设计」≠「最小文件 Diff」**：若问题命中 `spec/problem-triage.md` 的 **②/③/④/⑥/⑦ 类系统债**（架构拓扑、跨组件契约漂移、资金/数据一致性、可观测性盲区、全局横切基线缺失），而候选方案仅以调超时、加 sleep、静默吞错或极小文件 diff 补丁结案，属于 **P0 明确规则阻断发现（P0 否决）**，独立评审者**不得签发 PASS**，必须退回（`FAIL` / `❌ block`）要求补齐根因 ADR、单一事实源契约或全局基线。
+- 对照仓库 `spec/verification-taxonomy.md`（`sulde-verification-taxonomy-v1`）核验 `V1–V7` 分层验证与 `S3` 独立干净上下文审计证据；出现以下任一情形同样触发 **P0 否决（`FAIL` / `❌ block`，不得签发 PASS）**：用双方手写假 Mock 自证“双绿”冒充真实 `V3` 接缝验证（`fake_mock_for_v3_seam`）、漏跑命中问题定性或 `state_paths`/DDL 升格要求的 `V3–V7` 系统验证层（`missed_systemic_verification_layer`）、删改/放宽旧断言或篡改业务 DOM 凑假绿/假截图（`tampered_assertion_or_dom_green`）、泄漏密钥/私密路径或 PII（`sensitive_data_or_pii_leak`）。
+- 零模型耦合与非授权旁路边界：具体审查模型完全由外部宿主或编排器指定（`model_selection_owner: external_host_or_orchestrator`），本 Skill 不预设任何具体模型名；P0 否决仅属于人工或独立评审结论，不转化为 Hook 工具拦截或运行时执行否决权（`advisory-v1`）。
 
-```
-think hard。
+架构与行为：
+- 生产者、适配器与消费者的数据结构/版本是否一致，实际入口是否触达改动。
+- 状态与副作用边界、依赖方向、失败/取消/恢复语义是否符合本项目约定。
+- 预计影响与实际差异是否相符；少改可能是合理简化，也可能漏消费者，分别举证。
+- 采用最小充分设计。抽象的隔离、不变量或实际消费者是否能解释成本；
+  单一消费者不自动等于冗余，不因行数少就认定质量好。
+- 预期业务失败是否采用项目既有明确结果并被调用方处理；精简前后是否保留公共契约、
+  取消、异常、外部结果未知与资源释放，不能以统一返回空值隐藏故障。
+- 同一操作的重复校验是否由明确的所有者在稳定区间合并、调用方复用；回调、重入、
+  通知、异步或状态变化后的有效性如何保证。无 await 不等于稳定，收益看完整调用链。
+- 入口 → 状态/动作 → 结果消费 → 失败/恢复/取消 → 释放是否闭环；必要消费者不能遗漏。
+  未知副作用先回读再考虑重试，不把未完成记录变成后续工作的自锁。
+- AI Agent / LLM / RAG / Tool-Use / MCP 三层防注入审查（适用于含模型调用、检索增强、工具编排或 MCP 服务的业务改动，详见 `skills/agent-security/SKILL.md` 与 `spec/agent-injection-defense.md`）：核查 ① 不可信外部/RAG/网页/子 Agent 文本是否经会话级 CSPRNG Nonce 数据槽隔离、Trojan Source 隐写清洗与闭合标签转义而非裸拼进 Prompt（`ap-0259`）；② 只读问答/检索阶段是否在执行器与沙箱边界通过阶段最小工具集、参数白名单与双语法 Shell 核查限制高危写/执行能力，且不中途改写工具 Schema 破坏 Prefix KV Cache（`ap-0260`）；③ 是否存在「不可信输入 + 内部私数 + 外发/Webhook/支付/权限写」致命三要素无闸门直连而缺少独立服务端带外策略闸门或原生人工确认卡（`ap-0261`），命中高危缺口时按明确规则问题输出整改项（仅属只读评审结论，不转化为 Hook 运行时否决权）。
 
-4 阶段审查流程:
+质量与维护：
+- 并发可见性、资源释放、错误处理、隐式空值假设和实际性能风险。
+- 防测试膨胀与回归真实性（见 `spec/verification-taxonomy.md` §8、`ap-0262`）：核对 `Test LoC vs Prod LoC`（目标 `<= 1.2x`，超过 `max(120, 2x)` 属红线须有书面依据）；测试聚焦高回归成本面（解析器、鉴权安全边界、账务数据完整性、并发不变量、状态迁移）且仅落在单一最便宜归属层，拒绝 UI 文案/样式/常量快照和跨层重复测；期望值必须独立硬编码（禁止调用被测生产函数计算期望值），关键回归须满足 **Revert-Must-Fail**（回滚生产修复后测试必红）。
+- 结构化披露与夹具卫生（`ap-0262`）：非平凡改动须核验 `Performance: None, because ...`（落地到启动、渲染、IPC、磁盘或复杂度）与 `Revert Residue:`（列明 plain `git revert` 无法回滚的 DB 迁移、持久化状态或回滚脚本）；严禁测试截图进入 Git 历史，所有测试夹具须 100% 合成脱敏。
+- AI 评测与批量流水线防作弊核查（见 `spec/verification-taxonomy.md` §9、`sulde/advisory/ai_eval_qa.py`、`ap-0263`）：核验盲测探针先注入变异再单调重编号 `#01..#K` 且双门控 `probe_recall >= 0.90` 与 `clean_window_fp_rate <= 0.05`（拦截全报刷召回、标签与种子泄漏）；核验长文摘录采用 `[block_id, item_idx]` 或 `slot_offset` 指针确定性回填并完成邻域归一化核对、真值锚点与连续未覆盖缺口扫描；核验先盲审再对照程序线索（`cue_inflation <= 0.10`）及 Pilot Exam 禁降基线阈值与物理上限三路分流（仅属 `advisory-v1` 评审结论，不扩充冻结的 4 条 P0 否决键）。
+- 重试是否符合幂等、预算与项目策略，不强套固定退避数字。
+- 名称沿用领域词汇，注释解释原因/限制而非复述语法；不添加无用包装和推测性通用层。
+- 保留 API 文档、许可证、生成来源、安全检查、兼容分支及必要日志。
+  AIClient、Claude/GPT 等合法名称和真实归属不是质量缺陷，不做来源检测或拟人化评分。
+- 发布范围是否包含私有数据；配置命中只能提示，不能替代上下文判断或否决 Git。
 
-阶段 1【并行加载改动】
-  - `git diff develop...{分支} --stat` 获取改动文件列表
-  - 并行 Read 所有改动的文件(利用 1M context 一次性加载)
-  - 同时 Read 关联的依赖文件(Store + Adapter + Spec / Reducer + Feature 等)
+## 4. 发现与证据
 
-阶段 2【按维度审查】
-  - 队友 1:架构合规(模块依赖 / state machine 约束 / git 身份)
-  - 队友 2:代码质量(内存 / 并发 / 错误处理 / 性能)
-  - 各自输出问题清单 + 严重程度(阻断 / 需修复 / 建议)
+每个发现给出位置、适用依据、影响、证据状态与最小选择，分为：
+1. 明确规则问题：可核实违反当前要求/不变量，附正常和反例。
+2. 设计疑点：存在代价/风险但证据未充分，列验证方式，不宣称根因确定。
+3. 可选偏好：非正确性要求，可以不采纳，不作为交付阻断。
+4. 未知：缺端、缺运行事实、覆盖不足，准确限定结论。
 
-阶段 3【交叉验证】
-  - 互相检查对方遗漏的点
-  - 重复问题去重
+可没有问题，不凑数量。区分旧缺陷、候选回归、有效修复与夹具失败；
+引用不等于阅读，单测不等于端到端行为，输入送达不等于 Agent 已遵循。
+设计判断用来源和取舍说明；行为结论用实际断言支持。将适用 D01 项映射到原任务目标，
+必要时复用已有 D03/D07/D05 证据；缺失的证据和不适用项说明原因，不编造质量分或验收。
 
-阶段 4【写报告】
-  - 写入 `.ai-workspace/reviews/{分支}-{日期}.md`
-  - 不修改代码,只输出报告
-```
+## 5. 交还
 
----
-
-## §2 启动方式
-
-```
-/code-review {branch-name}
-```
-
-或交互式:用户输入 `/code-review` 后,问"审查哪个分支?"。
-
----
-
-## §3 执行步骤
-
-1. **确认分支名**
-2. **抓 diff**:`git diff develop...{branch} --stat` + `--name-only`
-3. **并行 Read** 全部改动文件 + 关联上下文(Store / Reducer / Repository / 等)
-4. **spawn 2 人审查团队** via Agent 工具:
-   - 队友 1:架构合规
-   - 队友 2:代码质量 + 性能
-5. **汇总报告**:`.ai-workspace/reviews/{branch}-{date}.md`
-6. **不修改代码**(本 skill 只审查,修复另派 task)
-
----
-
-## §4 队友分工
-
-### 队友 1:架构合规审查
-
-通用维度(stack 通用):
-- **state machine 约束**:state transition / reducer pure / side effect 隔离(stack 特定见 references §1)
-- **模块依赖方向**:Feature 不依赖其他 Feature,只依赖 Spec / Port / core-ui
-- **分支 → 作者 alias** 一致性(commit author 与 `.sulde-config.yaml: team[]` mapping 匹配)
-- **AI 痕迹**:代码中无 `AI / Claude / GPT / LLM / generated / auto-generated`
-- **非源码文件未泄漏**:`.ai-workspace/` 类文件不应在源码目录
-- **commit message 拟人化**:无 Phase / 批次 / P0 / emoji / 数字罗列
-
-stack 特定架构契约见 references/{stack}.md §1。
-
-### 队友 2:代码质量 + 性能审查
-
-通用维度:
-- **内存管理**:未释放的资源 / 引用泄漏 / 监听器未注销
-- **并发安全**:async 边界 / 主线程违规 / 状态可见性
-- **错误处理**:统一错误类型 / 未处理 error 分支 / silent error
-- **资源清理**:页面退出时 release / 监听器在合适位置 cancel
-- **重试策略**:可重试错误用指数退避(2/4/8s)
-- **null safety / Optional**:强解 / 隐式假设
-- **性能反模式**:同步 IO 在主线程 / 大列表无 diff / 大图无压缩
-
-stack 特定常见反模式 + lint 命令见 references/{stack}.md §2-§3。
-
----
-
-## §5 spawn prompt 模板
-
-```
-你是 {project} {stack} 项目的代码审查员,角色 = {合规 | 质量}。
-
-待审查分支:{branch-name}
-diff:`git diff develop...{branch} --name-only`(已并行 Read 全部文件)
-
-项目源码位置:当前工作目录(pwd)
-模块依赖:见 `<docs-hub>/00_shared-rules/data-sources.md` + `<docs-hub>/编码原则集.md`
-
-你的审查维度:{合规 | 质量}
-stack-specific 检查表:Read `${CLAUDE_PLUGIN_ROOT}/skills/dev/code-review/references/{stack}.md` §{1|2}
-
-4 阶段:
-1. 并行加载 + 关联依赖 Read
-2. 按维度逐文件审,每发现问题输出 `file:line | 严重程度 | 描述 | 建议`
-3. 自我交叉验证(漏点排查)
-4. 输出报告段(不修代码)
-
-严重程度:
-- 🔴 阻断 — merge 前必修(架构违规 / 数据丢失风险 / crash 风险)
-- 🟡 需修复 — merge 前修(可读性差 / 性能差 / 错误处理缺)
-- 🟢 建议 — 可后续 PR 优化
-```
-
----
-
-## §6 审查报告格式
-
-`.ai-workspace/reviews/{branch}-{date}.md`:
-
-```markdown
-# Code Review: {branch}
-
-时间: {date}
-diff: `git diff develop...{branch} --stat`
-改动文件: {N} files / +{ins} -{del}
-
-## 队友 1 - 架构合规
-
-### 🔴 阻断
-| file:line | 描述 | 建议 |
-|---|---|---|
-| ... | ... | ... |
-
-### 🟡 需修复
-...
-
-### 🟢 建议
-...
-
-## 队友 2 - 代码质量
-
-(同结构)
-
-## 总结
-
-- 阻断: {N} 项 → 必修后才能 merge
-- 需修复: {N} 项 → merge 前处理
-- 建议: {N} 项 → 后续 PR
-
-下一步: {继续修 | 阻断需用户拍板 | 可 merge}
-```
-
----
-
-## §7 与 /assign / /postmortem 的关系
-
-- `/code-review` 只产出**报告**,不修代码
-- 报告里的 🔴 / 🟡 项 → 由协调端写 fix task md,用 /assign 跑(详 writing-task-md SKILL)
-- 修完任 fix 后,**bug 类问题必跑 /postmortem 4 问漏斗**,登记 ADR / 加 lint rule
+按任务指定位置写一次汇总：范围/源身份、发现、证据、未覆盖项、建议下一步。
+没有报告路径时直接回复，不擅自落私有审计数据。评审只是建议和记录，不新增执行否决权。
+范围外发现保留后续候选；不能为了消除所有疑点无限扩大本轮完成标准。
+有价值经验先放任务 handoff 的沉淀候选，经单写者判重后入库，不自动写正式知识。

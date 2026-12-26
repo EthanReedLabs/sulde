@@ -1,0 +1,31 @@
+{
+  "schema": "sulde-golden-replay-manifest-v1",
+  "schema_version": 1,
+  "canonical_line_ending": "LF",
+  "thresholds": {
+    "max_fp_rate": 0.05,
+    "min_positive_recall": 0.90
+  },
+  "files": {
+    "01_noise_negatives.json": {
+      "sha256": "08c6a65ec62bd42949090135bf11d6ac71e2421b7d53b858f20e9f159e28204a",
+      "bytes": 6593,
+      "case_count": 12
+    },
+    "02_high_value_positives.json": {
+      "sha256": "7f91d49737af3246fef82372be9d9b48acb263bf54ffce33119bfc4629684197",
+      "bytes": 8205,
+      "case_count": 15
+    },
+    "03_perf_and_resilience.json": {
+      "sha256": "42841a9c19a5149c008b610c7738ec08aa49ebd0c5cf60d328a5f8db83d126df",
+      "bytes": 4140,
+      "case_count": 4
+    },
+    "04_anti_goodhart_probes.json": {
+      "sha256": "5d1542d3f1652d5fbe06e6e1316f574122f1b9a26e005f2c882115ed4f109e49",
+      "bytes": 1340,
+      "case_count": 3
+    }
+  }
+}

@@ -5,28 +5,38 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
-import runpy
+import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
+
+try:
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-kb_cli = SimpleNamespace(
-    **runpy.run_path(str(REPO_ROOT / "hooks" / "lib" / "kb_cli.py"))
-)
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
-_llm_diagnostics = runpy.run_path(str(Path(__file__).with_name("llm_diagnostics.py")))
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
+_llm_diagnostics = vars(_load_module(Path(__file__).with_name("llm_diagnostics.py"), name="llm_diagnostics"))
 WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 MAX_ENTRIES = 300
 MAX_CHARS = 40_000
@@ -83,6 +93,13 @@ class Entry:
     id: int
     role: str
     content: str
+    project: str = "unknown"
+    session_id: str = "unknown"
+    source_host: str = "unknown"
+    ts: str = "unknown"
+    content_hash: str = ""
+    task_id: str = "unknown"
+    task_version: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -93,13 +110,6 @@ class Window:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def append_log(home: Path, message: str) -> None:
@@ -127,96 +137,135 @@ def load_last_id(path: Path) -> int:
     return int(load_state(path)["last_id"])
 
 
-def select_window(database: Path, last_id: int) -> Window:
-    if not database.is_file():
-        raise DistillError(f"memory database not found: {database}")
-    try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
+def _state_runtime():
+    # Keep --help usable in a minimal scheduler bootstrap. No model or DB opens
+    # just because the script is imported.
+    return _load_module(Path(__file__).with_name("distill_state.py"), name="distill_state")
+
+
+def _entry(row: dict[str, Any]) -> Entry:
+    return Entry(int(row["id"]), str(row["role"]), str(row["content"]),
+                 *(str(row.get(key) or "unknown") for key in
+                   ("project", "session_id", "source_host", "ts")),
+                 str(row.get("content_hash") or ""),
+                 str(row.get("task_id") or "unknown"), str(row.get("task_version") or "unknown"))
+
+
+def source_metadata(connection, store, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Preserve known task provenance; never infer it from remembered prose."""
+    if not rows:
+        return rows
+    table = "memory.mem_entry_sources" if store.pg else "mem_entry_sources"
+    if not store.pg and not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mem_entry_sources'").fetchone():
+        return rows
+    placeholders = ",".join("?" for _ in rows)
+    metadata = {}
+    for item in connection.execute(store.sql(
+            f"SELECT entry_id,source_json FROM {table} WHERE entry_id IN ({placeholders})"),
+            [row["id"] for row in rows]):
         try:
-            rows = connection.execute(
-                """
-                SELECT id, role, content
-                FROM mem_entries
-                WHERE id > ? AND role IN (?, ?, ?)
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (last_id, *ROLES, MAX_ENTRIES + 1),
-            ).fetchall()
+            value = json.loads(item["source_json"])
+            if not isinstance(value, dict):
+                raise ValueError("invalid source metadata")
+            metadata[int(item["entry_id"])] = value
+        except (ValueError, TypeError):
+            raise DistillError("invalid source metadata; source not grouped") from None
+    for row in rows:
+        known = metadata.get(int(row["id"]), {})
+        scope = known.get("scope", {})
+        if not isinstance(scope, dict) or (scope.get("project") and scope["project"] != row["project"]):
+            raise DistillError("source scope conflicts with captured project")
+        for key, nested in (("task_id", "task_id"), ("task_version", "version")):
+            value, legacy = scope.get(nested), known.get(key)
+            if value is not None and legacy is not None and str(value) != str(legacy):
+                raise DistillError("source task scope has conflicting versions")
+            if value is not None or legacy is not None:
+                row[key] = str(value if value is not None else legacy)
+    return rows
 
-            selected_desc: list[Entry] = []
-            total_chars = 0
-            for row in rows:
-                if len(selected_desc) >= MAX_ENTRIES:
-                    break
-                content = str(row["content"])
-                if total_chars + len(content) > MAX_CHARS:
-                    break
-                selected_desc.append(Entry(int(row["id"]), str(row["role"]), content))
-                total_chars += len(content)
 
-            skipped = None
-            if selected_desc:
-                oldest_selected = selected_desc[-1].id
-                bounds = connection.execute(
-                    """
-                    SELECT MIN(id), MAX(id)
-                    FROM mem_entries
-                    WHERE id > ? AND id < ? AND role IN (?, ?, ?)
-                    """,
-                    (last_id, oldest_selected, *ROLES),
-                ).fetchone()
-                if bounds[0] is not None:
-                    skipped = (int(bounds[0]), int(bounds[1]))
-            return Window(list(reversed(selected_desc)), skipped)
-        finally:
-            connection.close()
-    except sqlite3.Error as error:
-        raise DistillError(f"cannot read memory database: {error}") from error
+def read_rows(database: Path, start: int, *, end: int | None = None,
+              newest: bool = False, limit: int = MAX_ENTRIES + 1) -> list[dict[str, Any]]:
+    store = _state_runtime().Store(database.parent, initialize=False)
+    connection = store.connect(readonly=True)
+    try:
+        table = "memory.mem_entries" if store.pg else "mem_entries"
+        query = f"SELECT * FROM {table} WHERE id>? AND role IN (?,?,?)"
+        parameters: list[Any] = [start, *ROLES]
+        if end is not None:
+            query += " AND id<=?"
+            parameters.append(end)
+        query += " ORDER BY id " + ("DESC" if newest else "ASC") + " LIMIT ?"
+        parameters.append(limit)
+        return source_metadata(connection, store, [dict(row) for row in connection.execute(store.sql(query), parameters)])
+    finally:
+        connection.close()
+
+
+def select_window(database: Path, last_id: int) -> Window:
+    try:
+        rows = read_rows(database, last_id, newest=True)
+        selected: list[Entry] = []
+        chars = 0
+        for row in rows:
+            if len(selected) >= MAX_ENTRIES:
+                break
+            entry = _entry(row)
+            if chars + len(entry.content) > MAX_CHARS:
+                if not selected:
+                    # Persist this source as deferred, without a model call or
+                    # silent truncation; smaller historical sources can proceed.
+                    selected.append(entry)
+                break
+            selected.append(entry)
+            chars += len(entry.content)
+        skipped = None
+        if selected:
+            # Metadata-only bounds; the complete skipped range is persisted in
+            # the same transaction as the scan cursor before it can advance.
+            store = _state_runtime().Store(database.parent, initialize=False)
+            connection = store.connect(readonly=True)
+            try:
+                table = "memory.mem_entries" if store.pg else "mem_entries"
+                bound = connection.execute(store.sql(
+                    f"SELECT MIN(id) AS first_id,MAX(id) AS last_id FROM {table} "
+                    "WHERE id>? AND id<? AND role IN (?,?,?)"),
+                    (last_id, selected[-1].id, *ROLES)).fetchone()
+                if bound["first_id"] is not None:
+                    skipped = (int(bound["first_id"]), int(bound["last_id"]))
+            finally:
+                connection.close()
+        return Window(list(reversed(selected)), skipped)
+    except (OSError, sqlite3.Error) as error:
+        raise DistillError(f"cannot read memory window: {type(error).__name__}") from None
 
 
 def select_backfill_window(database: Path, cursor: int, end: int) -> Window:
-    if not database.is_file():
-        raise DistillError(f"memory database not found: {database}")
-    try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
-        try:
-            rows = connection.execute(
-                """
-                SELECT id, role, content
-                FROM mem_entries
-                WHERE id > ? AND id <= ? AND role IN (?, ?, ?)
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (cursor, end, *ROLES, MAX_ENTRIES + 1),
-            ).fetchall()
-            selected: list[Entry] = []
-            total_chars = 0
-            for row in rows:
-                if len(selected) >= MAX_ENTRIES:
-                    break
-                content = str(row["content"])
-                if total_chars + len(content) > MAX_CHARS:
-                    if not selected:
-                        raise DistillError(
-                            f"entry {int(row['id'])} exceeds the {MAX_CHARS}-character window"
-                        )
-                    break
-                selected.append(Entry(int(row["id"]), str(row["role"]), content))
-                total_chars += len(content)
-            return Window(selected, None)
-        finally:
-            connection.close()
-    except sqlite3.Error as error:
-        raise DistillError(f"cannot read memory database: {error}") from error
+    selected: list[Entry] = []
+    chars = 0
+    for row in read_rows(database, cursor, end=end):
+        if len(selected) >= MAX_ENTRIES:
+            break
+        entry = _entry(row)
+        if chars + len(entry.content) > MAX_CHARS:
+            if not selected:
+                selected.append(entry)
+            break
+        selected.append(entry)
+        chars += len(entry.content)
+    return Window(selected, None)
+
+
+def _entry_row(entry: Entry) -> dict[str, Any]:
+    return {name: getattr(entry, name) for name in Entry.__dataclass_fields__}
 
 
 def build_prompt(entries: list[Entry], retry: bool = False) -> str:
     rendered = "\n\n".join(
-        f"[id={entry.id} role={entry.role}]\n{entry.content}" for entry in entries
+        f"[id={entry.id} role={entry.role} source="
+        + json.dumps({key: getattr(entry, key) for key in ("project", "session_id", "source_host", "ts", "task_id", "task_version")}, ensure_ascii=False, sort_keys=True)
+        + f"]\n{entry.content}" for entry in entries
     )
     instructions = EXTRACTION_INSTRUCTIONS.replace(
         "__ENTITY_TYPES__", "|".join(ENTITY_TYPES)
@@ -255,6 +304,7 @@ def run_llm(command_template: str, prompt: str) -> str:
             errors="replace",
             capture_output=True,
             check=False,
+            timeout=300,
             creationflags=WINDOWS_CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
@@ -401,32 +451,35 @@ def append_candidates(path: Path, lessons: list[dict[str, Any]]) -> None:
     if not lessons:
         return
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(f"\n## {datetime.now().astimezone().date().isoformat()}\n\n")
-        for lesson in lessons:
-            ids = ", ".join(str(item) for item in lesson["evidence_entry_ids"]) or "无"
-            handle.write("### Layer1 问题卡\n\n")
-            handle.write(f"- **问题类型**：{lesson['problem_type']}\n")
-            handle.write(f"- **任务与触发场景**：{_one_line(lesson['task_context'])}\n")
-            handle.write(f"- **症状与差异**：{_one_line(lesson['symptom'])}\n")
-            handle.write(f"- **根因与证据缺口**：{_one_line(lesson['root_cause'])}\n")
-            handle.write(f"- **证据状态**：{lesson['evidence_status']}\n")
-            handle.write(f"- **一手证据 entry_id**：{ids}\n")
-            for label, key in (
-                ("路由正例", "route_positive"),
-                ("路由反例", "route_negative"),
-                ("执行合格例", "outcome_positive"),
-                ("执行失败例", "outcome_negative"),
-            ):
-                sample = lesson[key]
-                handle.write(
-                    f"- **{label}**（{sample['source']}）：{_one_line(sample['text'])}\n"
-                )
-                handle.write(f"  - **判定原因**：{_one_line(sample['reason'])}\n")
-            handle.write(
-                f"- **沉淀候选**：{_one_line(lesson['text'])}"
-                "（待 /sediment 处理）\n\n"
-            )
+        render_candidates(handle, lessons)
 
+
+def render_candidates(handle, lessons: list[dict[str, Any]]) -> None:
+    handle.write(f"\n## {datetime.now().astimezone().date().isoformat()}\n\n")
+    for lesson in lessons:
+        ids = ", ".join(str(item) for item in lesson["evidence_entry_ids"]) or "无"
+        handle.write("### Layer1 问题卡\n\n")
+        handle.write(f"- **问题类型**：{lesson['problem_type']}\n")
+        handle.write(f"- **任务与触发场景**：{_one_line(lesson['task_context'])}\n")
+        handle.write(f"- **症状与差异**：{_one_line(lesson['symptom'])}\n")
+        handle.write(f"- **根因与证据缺口**：{_one_line(lesson['root_cause'])}\n")
+        handle.write(f"- **证据状态**：{lesson['evidence_status']}\n")
+        handle.write(f"- **一手证据 entry_id**：{ids}\n")
+        for label, key in (
+            ("路由正例", "route_positive"),
+            ("路由反例", "route_negative"),
+            ("执行合格例", "outcome_positive"),
+            ("执行失败例", "outcome_negative"),
+        ):
+            sample = lesson[key]
+            handle.write(
+                f"- **{label}**（{sample['source']}）：{_one_line(sample['text'])}\n"
+            )
+            handle.write(f"  - **判定原因**：{_one_line(sample['reason'])}\n")
+        handle.write(
+            f"- **沉淀候选**：{_one_line(lesson['text'])}"
+            "（待 /sediment 处理）\n\n"
+        )
 
 def write_state(path: Path, payload: dict[str, Any]) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -447,16 +500,16 @@ def write_state(path: Path, payload: dict[str, Any]) -> None:
 
 def notify(message: str) -> None:
     try:
-        notifier = runpy.run_path(
-            str(REPO_ROOT / "hooks" / "lib" / "kb_notify.py")
-        )
-        notifier["run"]({"message": message})
+        notifier = _load_runtime_module("hooks/lib/kb_notify.py", name="kb_notify")
+        notifier.run({"message": message})
     except Exception:
         return
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--status", action="store_true",
+                        help="read durable coverage as JSON; no initialization, model or delivery")
     parser.add_argument(
         "--llm-cmd",
         default=DEFAULT_LLM_CMD,
@@ -482,6 +535,9 @@ def parse_args() -> argparse.Namespace:
         start, end = args.backfill
         if start < 0 or end < 0 or start > end:
             parser.error("--backfill requires 0 <= START <= END")
+    if args.status and (args.backfill is not None or args.backfill_batches
+                        or args.llm_cmd != DEFAULT_LLM_CMD):
+        parser.error("--status cannot be combined with processing options")
     return args
 
 
@@ -497,9 +553,7 @@ def record_rejected_annotation(home: Path, parsed: dict[str, Any], reason: str) 
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def distill_window(
-    home: Path, llm_cmd: str, window: Window
-) -> tuple[dict[str, int], int, str | None]:
+def extract_window(home: Path, llm_cmd: str, window: Window) -> dict[str, Any]:
     parsed: dict[str, Any] | None = None
     parse_errors: list[str] = []
     for attempt in range(2):
@@ -527,6 +581,15 @@ def distill_window(
                 f"inconclusive：窗口内没有可回读的一手 entry_id；{lesson['root_cause']}"
             )
 
+    return parsed
+
+
+def distill_window(
+    home: Path, llm_cmd: str, window: Window
+) -> tuple[dict[str, int], int, str | None]:
+    # Legacy in-process callers retain their contract. The scheduled entry uses
+    # durable extraction before these independently recoverable projections.
+    parsed = extract_window(home, llm_cmd, window)
     rejection: str | None = None
     try:
         counts = annotate(parsed)
@@ -571,92 +634,285 @@ def load_backfill(state: dict[str, Any]) -> tuple[int, int]:
     return cursor, end
 
 
-def run_backfill_phase(args: argparse.Namespace, home: Path, state_path: Path) -> int:
-    """补蒸追加阶段:--backfill 初始化游标;仅 --backfill-batches 时凭状态续跑。"""
-    state = load_state(state_path)
-    if "backfill" not in state:
-        if args.backfill is None:
-            if args.backfill_batches:
-                append_log(home, "backfill skipped: no backfill state and no --backfill range")
-            return 0
-        start, end = args.backfill
-        state["backfill"] = {"cursor": start, "end": end}
-        state["ts"] = utc_now()
-        write_state(state_path, state)
+def project_candidates(path: Path, work_key: str, lessons: list[dict[str, Any]], *, repair_invalid: bool = False) -> None:
+    """Preserve existing reviews while publishing one stable work block."""
+    output = io.StringIO()
+    if lessons:
+        render_candidates(output, lessons)
+    block = output.getvalue()
+    marker = f"<!-- distill-work:{work_key} sha256:{hashlib.sha256(block.encode()).hexdigest()} -->"
+    lock_path = path.with_name(".distill-candidates.lock")
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        if lock_path.stat().st_size == 0:
+            lock.write("0")
+            lock.flush()
+        lock.seek(0)
+        lock_exclusive_nonblocking(lock)
+        try:
+            try:
+                previous = path.read_text(encoding="utf-8") if path.exists() else ""
+            except UnicodeError:
+                if not repair_invalid:
+                    raise
+                original = path.read_bytes()
+                preserved = path.with_name("distill-candidates.invalid." + hashlib.sha256(original).hexdigest() + ".md")
+                if not preserved.exists():
+                    with preserved.open("xb") as handle:
+                        preserved.chmod(0o600)
+                        handle.write(original)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                elif preserved.read_bytes() != original:
+                    raise DistillError("invalid projection preservation conflict")
+                previous = ""  # Invalid original bytes remain available above.
+            # Work identity, rather than date-dependent rendering, owns delivery.
+            if f"<!-- distill-work:{work_key} " in previous:
+                return
+            descriptor, temporary = tempfile.mkstemp(prefix=".distill-candidates.", dir=path.parent)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.write(previous + block + "\n" + marker + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        finally:
+            unlock(lock)
 
-    batches = args.backfill_batches or (1 if args.backfill is not None else 0)
-    for _ in range(batches):
-        cursor, end = load_backfill(state)
-        if cursor >= end:
-            print("补蒸完成")
-            return 0
-        window = select_backfill_window(home / "memory.db", cursor, end)
-        entry_count = len(window.entries)
-        char_count = sum(len(entry.content) for entry in window.entries)
-        append_log(
-            home,
-            f"backfill window cursor={cursor} end={end} "
-            f"entries={entry_count} chars={char_count}",
-        )
-        if not window.entries:
-            state["backfill"] = {"cursor": end, "end": end}
-            state["ts"] = utc_now()
-            write_state(state_path, state)
-            append_log(home, f"backfill no eligible entries; cursor={end}")
+
+def rebuild_candidate_projection(home: Path, max_jobs: int = 100, include_job=None) -> dict[str, Any]:
+    """Recover source candidates from committed results, never publication truth.
+
+    Existing handwritten lines remain intact. State/operation readers downstream
+    still decide whether a rediscovered source needs qualification/publication.
+    No graph or model call occurs, including for previously delivered results.
+    """
+    if type(max_jobs) is not int or not 1 <= max_jobs <= 1000:
+        raise DistillError("projection recovery budget must be 1..1000 jobs")
+    home = Path(home)
+    runtime = _state_runtime()
+    store = runtime.Store(home, initialize=False)
+    result = {"status": "recovered_source_projection", "restored": 0, "existing": 0, "filtered": 0,
+              "source_scan_complete": True, "publication_verified": False}
+    if not store.pg and not os.path.lexists(home / "memory.db"):
+        return {**result, "status": "no_durable_source"}
+    path = home / "distill-candidates.md"
+    try:
+        previous = path.read_text(encoding="utf-8") if path.exists() else ""
+    except UnicodeError:
+        previous = ""
+    seen = set(re.findall(r"<!-- distill-work:([0-9a-f]{64}) ", previous))
+    # Include already present markers so subsequent bounded invocations can
+    # continue beyond a reconstructed prefix without repeating its model work.
+    limit = min(10_000, max_jobs + len(seen) + 1)
+    try:
+        jobs = store.completed(limit=limit, include_delivered=True)
+    except Exception as error:
+        missing = getattr(error, "sqlstate", None) in {"42P01", "3F000"} if store.pg else (
+            isinstance(error, sqlite3.OperationalError) and "no such table" in str(error))
+        if not missing:
+            raise
+        return {**result, "status": "no_durable_source"}
+    result["source_scan_complete"] = len(jobs) < limit
+    for job in jobs:
+        if job["work_key"] in seen:
+            result["existing"] += 1
             continue
+        if include_job is not None and not include_job(job):
+            result["filtered"] += 1
+            continue
+        if result["restored"] >= max_jobs:
+            result["source_scan_complete"] = False
+            break
+        project_candidates(path, job["work_key"], job["result"]["lessons"], repair_invalid=True)
+        result["restored"] += 1
+    return result
 
-        counts, lesson_count, rejection = distill_window(home, args.llm_cmd, window)
-        max_id = window.entries[-1].id
-        state["backfill"] = {"cursor": max_id, "end": end}
-        state["ts"] = utc_now()
-        write_state(state_path, state)
-        notify_result(counts, lesson_count, rejection)
-        append_log(
-            home,
-            f"backfill result entities={counts['entities_inserted']} "
-            f"edges={counts['inserted']} lessons={lesson_count} cursor={max_id}"
-            + (f" rejected={rejection}" if rejection else ""),
-        )
-    return 0
+
+def deliver_results(home: Path, store) -> None:
+    for job in store.completed():
+        key, payload, delivery = job["work_key"], job["result"], job["delivery"]
+        if not delivery.get("graph"):
+            # Persist started before the call; a crash/unknown response cannot
+            # cause an automatic graph write replay on the next scheduled run.
+            if store.delivery(key, expected=delivery, graph="started"):
+                try:
+                    counts = annotate(payload)
+                except AnnotationRejected as error:
+                    record_rejected_annotation(home, payload, str(error))
+                    store.delivery(key, graph="rejected")
+                except Exception as error:
+                    store.delivery(key, graph="unknown")
+                    append_log(home, f"graph unknown work={key} error={type(error).__name__}; no automatic replay")
+                else:
+                    store.delivery(key, graph="committed", graph_counts=counts)
+        # A graph failure does not hide durable lesson candidates.
+        try:
+            project_candidates(home / "distill-candidates.md", key, payload["lessons"])
+        except (OSError, ValueError) as error:
+            append_log(home, f"candidate projection deferred work={key} error={type(error).__name__}")
+        else:
+            store.delivery(key, markdown="done")
+
+
+def job_window(home: Path, store, job: dict[str, Any]) -> Window:
+    refs = job["sources"]
+    connection = store.connect(readonly=True)
+    try:
+        table = "memory.mem_entries" if store.pg else "mem_entries"
+        placeholders = ",".join("?" for _ in refs)
+        rows = source_metadata(connection, store, [dict(row) for row in connection.execute(store.sql(
+            f"SELECT * FROM {table} WHERE id IN ({placeholders}) ORDER BY id"),
+            [ref["id"] for ref in refs])])
+    finally:
+        connection.close()
+    runtime = _state_runtime()
+    if [runtime.source(row) for row in rows] != refs:
+        raise DistillError("source snapshot changed or missing; extraction not attempted")
+    expected_scope = tuple(json.loads(job["scope_json"]))
+    if any(runtime.scope(row) != expected_scope for row in rows):
+        raise DistillError("source scope changed; extraction not attempted")
+    return Window([_entry(row) for row in rows], None)
+
+
+def coverage_status(home: Path) -> dict[str, Any]:
+    """Inspect the selected queue without creating a store or repairing projections."""
+    store = _state_runtime().Store(home, initialize=False)
+    if store.storage is None or store.target is None:
+        raise DistillError("storage resolver unavailable; no fallback selected")
+    report = {"schema": "sulde-distill-coverage-status-v1", "backend": "postgres" if store.pg else "sqlite",
+              "status": "uninitialized", "authority": "unknown", "coverage": "unknown", "summary": None,
+              "legacy_projection_present": (home / "distill-state.json").is_file()}
+    if not store.pg:
+        database = home / "memory.db"
+        try:
+            mode = database.stat().st_mode
+        except FileNotFoundError:
+            if database.is_symlink():
+                raise DistillError("memory database is an unresolved link") from None
+            return report
+        if not stat.S_ISREG(mode):
+            raise DistillError("memory database path is not a regular file")
+    try:
+        summary = store.summary(include_stages=True)
+    except Exception as error:
+        missing = (getattr(error, "sqlstate", None) in {"42P01", "3F000"} if store.pg else
+                   isinstance(error, sqlite3.OperationalError) and "no such table" in str(error))
+        if not missing:
+            raise
+        connection = store.connect(readonly=True)
+        try:
+            if store.pg:
+                rows = connection.execute("SELECT table_name AS name FROM information_schema.tables "
+                                          "WHERE table_schema='curation'")
+            else:
+                rows = connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            present = {row["name"] for row in rows} & {"distill_meta", "distill_jobs", "distill_coverage"}
+        finally:
+            connection.close()
+        if present:
+            raise DistillError("incomplete distillation schema; read-only status did not repair it") from error
+        return report
+    # Use the publication worker's own policy parser; inspecting never runs it.
+    worker = _load_module(Path(__file__).with_name("sediment_state.py"), name="sediment_state")
+    try:
+        policy = worker.publication_policy(home)
+        if policy and any(policy.get(k) != getattr(store.target, k) for k in ("backend", "store_id", "routing_epoch")):
+            raise DistillError("publication target differs from current storage")
+        enabled = policy is not None
+        publication = {"status": "enabled" if enabled else "disabled", "work_started": False}
+    except Exception as error:
+        publication = {"status": "unavailable", "error": type(error).__name__, "work_started": False}
+    summary["stages"]["publication"] = publication
+    return {**report, "status": "ready", "authority": "durable_queue",
+            "meaning": "readable snapshot; not proof of completed distillation or knowledge publication",
+            "coverage": "registered_sources_only", "summary": summary}
 
 
 def main() -> int:
     args = parse_args()
     home = kb_home()
+    if args.status:
+        try:
+            report = coverage_status(home)
+        except Exception as error:
+            report = {"schema": "sulde-distill-coverage-status-v1", "status": "unavailable",
+                      "authority": "unknown", "coverage": "unknown", "summary": None,
+                      "error": type(error).__name__}
+        print(json.dumps(report, ensure_ascii=False))
+        return 2 if report["status"] == "unavailable" else 0
     home.mkdir(parents=True, exist_ok=True)
     state_path = home / "distill-state.json"
     try:
-        state = load_state(state_path)
-        last_id = int(state["last_id"])
-        window = select_window(home / "memory.db", last_id)
-        entry_count = len(window.entries)
-        char_count = sum(len(entry.content) for entry in window.entries)
-        skipped_text = (
-            f" skipped={window.skipped[0]}-{window.skipped[1]}"
-            if window.skipped
-            else " skipped=none"
-        )
-        append_log(home, f"window entries={entry_count} chars={char_count}{skipped_text}")
-        if entry_count < MIN_ENTRIES:
-            append_log(home, f"no work: fewer than {MIN_ENTRIES} entries; watermark unchanged")
-
-        if entry_count >= MIN_ENTRIES:
-            counts, lesson_count, rejection = distill_window(home, args.llm_cmd, window)
-            max_id = window.entries[-1].id
-            state["last_id"] = max_id
-            state["ts"] = utc_now()
-            write_state(state_path, state)
-            notify_result(counts, lesson_count, rejection)
-            append_log(
-                home,
-                f"result entities={counts['entities_inserted']} edges={counts['inserted']} "
-                f"lessons={lesson_count} last_id={max_id}"
-                + (f" rejected={rejection}" if rejection else ""),
-            )
-        return run_backfill_phase(args, home, state_path)
-    except (DistillError, OSError, UnicodeError) as error:
-        append_log(home, f"failure: {error}; watermark unchanged")
-        print(f"auto-distill: {error}", file=sys.stderr)
+        runtime = _state_runtime()
+        store = runtime.Store(home)
+        try:
+            legacy = load_state(state_path)
+        except DistillError:
+            # A failed compatibility projection cannot strand durable work.
+            # Preserve the unparseable bytes for diagnosis before rebuilding it.
+            raw = state_path.read_bytes()
+            snapshot = home / ("distill-state.invalid." + hashlib.sha256(raw).hexdigest() + ".json")
+            if not snapshot.exists():
+                with snapshot.open("xb") as handle:
+                    snapshot.chmod(0o600)
+                    handle.write(raw)
+            legacy = {"last_id": 0}
+            append_log(home, "invalid state projection preserved; durable queue remains authoritative")
+        cursor = store.initialize_cursor(int(legacy["last_id"]))
+        window = select_window(home / "memory.db", cursor)
+        if window.entries:
+            skipped = ((window.skipped[0] - 1, window.skipped[1]) if window.skipped else None)
+            store.enqueue_rows([_entry_row(entry) for entry in window.entries],
+                               scan_to=window.entries[-1].id, skipped=skipped,
+                               max_entries=MAX_ENTRIES, max_chars=MAX_CHARS)
+        # Existing explicit historical ranges are imported once. Their old JSON
+        # cursor cannot silently replace the durable queue on subsequent runs.
+        if args.backfill is not None:
+            store.register_range(*args.backfill)
+        elif "backfill" in legacy and not store.ranges(include_complete=True):
+            store.register_range(*load_backfill(legacy))
+        for range_key, start, end in store.ranges()[:max(1, args.backfill_batches)]:
+            historical = select_backfill_window(home / "memory.db", start, end)
+            store.enqueue_rows([_entry_row(entry) for entry in historical.entries], lane="backfill",
+                               max_entries=MAX_ENTRIES, max_chars=MAX_CHARS)
+            store.advance_range(range_key, historical.entries[-1].id if historical.entries else end, end)
+        failures = 0
+        budget = 1 + (args.backfill_batches or (1 if args.backfill is not None else 0))
+        for index in range(budget):
+            preferred = store.preferred_lane() if index == 0 else "backfill"
+            job = store.claim(lane=preferred) or store.claim(lane="recent" if preferred == "backfill" else "backfill")
+            if job is None:
+                break
+            key, token = job["work_key"], job["lease_token"]
+            try:
+                selected = job_window(home, store, job)
+                # Small project/session tails are reviewed by the next scheduled
+                # bounded slot; MIN_ENTRIES is no longer a permanent discard gate.
+                parsed = extract_window(home, args.llm_cmd, selected)
+                store.finish(key, token, parsed)
+                append_log(home, f"extraction persisted work={key} entries={len(selected.entries)} lessons={len(parsed['lessons'])}")
+            except Exception as error:
+                failures += 1
+                store.fail(key, token, type(error).__name__)
+                append_log(home, f"processing failed work={key} error={type(error).__name__}; source stays queued for bounded recovery")
+        deliver_results(home, store)
+        summary = store.summary()
+        # This is explicitly a compatibility projection, not coverage authority.
+        state = {**legacy, "schema": "sulde-distill-state-v2", "last_id": summary["processed_id"],
+                 "scan_id": summary["scan_id"], "jobs": summary["jobs"],
+                 "pending_ranges": summary["pending_ranges"],
+                 "coverage": summary["coverage"], "coverage_scope": summary["coverage_scope"],
+                 "legacy_coverage_unknown_through": summary["legacy_coverage_unknown_through"], "ts": utc_now()}
+        write_state(state_path, state)
+        append_log(home, "coverage " + json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        return 2 if failures else 0
+    except Exception as error:
+        # Errors report processing failure; they never broaden business authority.
+        append_log(home, f"failure: {type(error).__name__}; durable queue retained")
+        print(f"auto-distill: processing failed ({type(error).__name__})", file=sys.stderr)
         return 2
 
 

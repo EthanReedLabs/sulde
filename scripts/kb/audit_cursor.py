@@ -16,6 +16,9 @@ import re
 import stat
 from typing import Any
 
+if os.name == "nt":
+    import windows_secure_store as _windows_store
+
 
 CURSOR_SCHEMA = "sulde-audit-cursor-v2"
 EMPTY_CHAIN_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -33,6 +36,10 @@ class AuditCursorConflict(AuditCursorError):
 
 class AuditPrefixMismatch(AuditCursorError):
     """A persisted content-addressed prefix segment no longer matches the log."""
+
+
+class AuditRowLimitError(AuditCursorError):
+    """One row cannot fit the explicitly bounded consumer chunk."""
 
 
 @dataclass(frozen=True)
@@ -196,6 +203,9 @@ class CursorRead:
     integrity_bytes_read: int = 0
     recovered_from_authority: bool = False
     diagnostics: tuple[str, ...] = ()
+    remaining_bytes: int = 0
+    incomplete_tail: bool = False
+    overhead_bytes_read: int = 0
 
 
 _DirectoryIdentity = tuple[int, int, int, int]
@@ -215,6 +225,18 @@ def cursor_digest(cursor: AuditCursor) -> str:
 
 def load_cursor(path: Path) -> AuditCursor:
     """Load one canonical cursor through a controlled parent dirfd."""
+    if os.name == "nt":
+        directory = None
+        try:
+            directory = _windows_store.Directory(path.parent)
+            cursor, _payload = _load_cursor_at(directory, path.name)
+            directory.validate()
+            return cursor
+        except OSError as error:
+            raise AuditCursorError(f"cursor cannot be read: {type(error).__name__}") from error
+        finally:
+            if directory is not None:
+                directory.close()
     parent_descriptor = -1
     try:
         parent_descriptor, parent_binding = _secure_parent(path.parent, create=False)
@@ -235,18 +257,26 @@ def scan_increment(
     cursor: AuditCursor | None = None,
     max_bytes: int = 8 * 1024 * 1024,
     enforce_event_generation: bool = True,
+    chunked: bool = False,
+    max_rows: int | None = None,
+    expected_stamp: tuple[int, ...] | None = None,
+    verified_prefix: dict[str, Any] | None = None,
 ) -> CursorRead:
     """Read only complete rows after *cursor* and return the next checkpoint.
 
     A missing cursor bootstraps from byte zero.  A supplied cursor is an
     authoritative checkpoint: replacement, truncation, boundary rewrite,
     sequence discontinuity, generation drift, or an incomplete tail fails
-    closed.  ``max_bytes`` bounds both bootstrap and recovery work.
+    closed. ``chunked`` leaves a partial line uncommitted and bounds new rows.
+    Prefix integrity remains strict. A completed verify_prefix_increment result
+    can be reused only for its exact cursor and unchanged file snapshot.
     """
     if not runtime_generation:
         raise AuditCursorError("runtime generation must be non-empty")
     if max_bytes <= 0:
         raise AuditCursorError("max_bytes must be positive")
+    if max_rows is not None and (type(max_rows) is not int or max_rows <= 0):
+        raise AuditCursorError("max_rows must be positive")
     return _scan_increment(
         log_path,
         runtime_generation=runtime_generation,
@@ -255,6 +285,10 @@ def scan_increment(
         enforce_event_generation=enforce_event_generation,
         detach_prefix=False,
         diagnostics=(),
+        chunked=chunked,
+        max_rows=max_rows,
+        expected_stamp=expected_stamp,
+        verified_prefix=verified_prefix,
     )
 
 
@@ -267,14 +301,25 @@ def _scan_increment(
     enforce_event_generation: bool,
     detach_prefix: bool,
     diagnostics: tuple[str, ...],
+    chunked: bool = False,
+    max_rows: int | None = None,
+    expected_stamp: tuple[int, ...] | None = None,
+    verified_prefix: dict[str, Any] | None = None,
 ) -> CursorRead:
     descriptor = -1
+    windows_parent = None
     try:
-        descriptor = os.open(
-            log_path,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-        )
+        if os.name == "nt":
+            windows_parent = _windows_store.Directory(log_path.parent, private=False)
+            descriptor = windows_parent.open(log_path.name, os.O_RDONLY, private=False)
+        else:
+            descriptor = os.open(
+                log_path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+            )
         opened = os.fstat(descriptor)
+        if expected_stamp is not None and _recovery_stamp(opened) != expected_stamp:
+            raise AuditCursorError("audit log changed after identity verification")
         if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
             raise AuditCursorError("audit log is not a single-link regular file")
         start = 0
@@ -288,6 +333,7 @@ def _scan_increment(
         prefix_start = 0
         prefix_segments: tuple[PrefixSegment, ...] = ()
         integrity_bytes_read = 0
+        overhead_bytes_read = 0
         if cursor is not None:
             if cursor.runtime_generation != runtime_generation:
                 raise AuditCursorError("runtime generation changed")
@@ -302,8 +348,16 @@ def _scan_increment(
                 prefix_start = cursor.offset
                 prefix_segments = ()
             else:
-                integrity_bytes_read = _verify_prefix_checkpoint(descriptor, cursor)
+                if verified_prefix is not None:
+                    if (not verified_prefix.get("complete")
+                            or verified_prefix.get("binding") != cursor_digest(cursor)
+                            or tuple(verified_prefix.get("stamp", ())) != _recovery_stamp(opened)):
+                        raise AuditCursorError("verified prefix no longer matches source and cursor")
+                else:
+                    integrity_bytes_read = _verify_prefix_checkpoint(descriptor, cursor)
                 _verify_checkpoint_boundary(descriptor, cursor)
+                if chunked:
+                    overhead_bytes_read += cursor.offset - cursor.last_line_start
                 prefix_start = cursor.prefix_start
                 prefix_segments = cursor.prefix_segments
             start = cursor.offset
@@ -315,16 +369,34 @@ def _scan_increment(
             revision = cursor.revision
             projection = json.loads(json.dumps(cursor.projection))
         append_size = opened.st_size - start
-        if append_size > max_bytes:
+        if append_size > max_bytes and not chunked:
             raise AuditCursorError("audit append exceeds bounded recovery window")
         os.lseek(descriptor, start, os.SEEK_SET)
-        payload = _read_exact(descriptor, append_size)
+        payload = _read_exact(descriptor, min(append_size, max_bytes) if chunked else append_size)
         closed = os.fstat(descriptor)
         if _identity(opened) != _identity(closed):
             raise AuditCursorError("audit log changed while it was read")
-        if payload and not payload.endswith(b"\n"):
+        incomplete_tail = bool(payload and not payload.endswith(b"\n") and len(payload) == append_size)
+        if payload and not payload.endswith(b"\n") and not chunked:
             raise AuditCursorError("audit log has an incomplete trailing row")
-        raw_rows = tuple(payload.splitlines())
+        bytes_read = len(payload)
+        if chunked:
+            payload = payload[:payload.rfind(b"\n") + 1]
+            if not payload and append_size >= max_bytes:
+                raise AuditRowLimitError("audit row exceeds bounded chunk window")
+            if max_rows is not None:
+                complete_size = len(payload)
+                boundary = 0
+                for _ in range(max_rows):
+                    end = payload.find(b"\n", boundary)
+                    if end < 0:
+                        break
+                    boundary = end + 1
+                payload = payload[:boundary]
+                incomplete_tail = incomplete_tail and len(payload) == complete_size
+        # JSONL delimiters are LF bytes. Keep any CR in the raw row so its
+        # digest and next-row offset agree with the binary checkpoint reader.
+        raw_rows = tuple(payload.split(b"\n")[:-1]) if payload else ()
         rows: list[dict[str, Any]] = []
         position = start
         for raw in raw_rows:
@@ -370,7 +442,9 @@ def _scan_increment(
                 rebuild_start = retained[-1].start
                 retained.pop()
             os.lseek(descriptor, rebuild_start, os.SEEK_SET)
-            rebuilt_payload = _read_exact(descriptor, opened.st_size - rebuild_start)
+            rebuilt_payload = _read_exact(descriptor, start - rebuild_start) + payload
+            if chunked:
+                overhead_bytes_read += start - rebuild_start
             prefix_segments = tuple(retained) + _segments_from_bytes(
                 rebuilt_payload,
                 start=rebuild_start,
@@ -378,7 +452,7 @@ def _scan_increment(
         next_cursor = AuditCursor(
             log_device=opened.st_dev,
             log_inode=opened.st_ino,
-            offset=opened.st_size,
+            offset=position,
             last_event_hash=last_event_hash,
             last_sequence=last_sequence,
             runtime_generation=runtime_generation,
@@ -394,20 +468,29 @@ def _scan_increment(
             revision=revision + 1,
             projection=projection,
         )
+        if _identity(opened) != _identity(os.fstat(descriptor)):
+            raise AuditCursorError("audit log changed before checkpoint creation")
+        if _identity(opened) != _identity(log_path.stat(follow_symlinks=False)):
+            raise AuditCursorError("audit log pathname changed while it was read")
         return CursorRead(
             next_cursor,
             tuple(rows),
             raw_rows,
-            append_size,
+            bytes_read,
             integrity_bytes_read=integrity_bytes_read,
             recovered_from_authority=detach_prefix,
             diagnostics=diagnostics,
+            remaining_bytes=opened.st_size - position,
+            incomplete_tail=incomplete_tail,
+            overhead_bytes_read=overhead_bytes_read,
         )
     except OSError as error:
         raise AuditCursorError(f"audit log cannot be read: {type(error).__name__}") from error
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+        if windows_parent is not None:
+            windows_parent.close()
 
 
 def with_projection(cursor: AuditCursor, projection: dict[str, Any]) -> AuditCursor:
@@ -426,6 +509,7 @@ def save_cursor(
     cursor: AuditCursor,
     *,
     expected_digest: str | None,
+    blocking: bool = True,
 ) -> str:
     """Atomically persist *cursor* if the on-disk generation still matches.
 
@@ -433,6 +517,8 @@ def save_cursor(
     an existing cursor pass ``cursor_digest(load_cursor(path))``.  The lock is
     advisory for cooperating writers; the digest comparison is the CAS truth.
     """
+    if os.name == "nt":
+        return _save_cursor_windows(path, cursor, expected_digest=expected_digest, blocking=blocking)
     parent_descriptor = -1
     lock_descriptor = -1
     try:
@@ -446,7 +532,7 @@ def save_cursor(
             os.fsync(lock_descriptor)
             os.fsync(parent_descriptor)
             _verify_parent_binding(parent_descriptor, parent_binding)
-        _lock(lock_descriptor)
+        _lock(lock_descriptor, blocking=blocking)
         _verify_parent_binding(parent_descriptor, parent_binding)
         exists = _entry_exists(parent_descriptor, path.name)
         if expected_digest is None:
@@ -500,6 +586,120 @@ def save_cursor(
             os.close(lock_descriptor)
         if parent_descriptor >= 0:
             os.close(parent_descriptor)
+
+
+def _save_cursor_windows(path, cursor, *, expected_digest, blocking):
+    directory = None
+    descriptor = -1
+    acquired = False
+    try:
+        directory = _windows_store.ensure_private_directory(path.parent)
+        lock_name = f".{path.name}.lock"
+        descriptor = directory.open(lock_name, os.O_RDWR | os.O_CREAT)
+        os.fsync(descriptor)
+        directory.flush()
+        _windows_store.lock(descriptor, blocking=blocking)
+        acquired = True
+        directory.validate_leaf(descriptor, lock_name)
+        try:
+            current, _payload = _load_cursor_at(directory, path.name)
+        except FileNotFoundError:
+            current = None
+        if expected_digest is None:
+            if current is not None:
+                raise AuditCursorConflict("cursor appeared during create CAS")
+        elif current is None:
+            raise AuditCursorConflict("cursor disappeared during update CAS")
+        elif cursor_digest(current) != expected_digest:
+            raise AuditCursorConflict("cursor compare-and-swap lost")
+        payload = _encoded(cursor)
+        directory.validate_leaf(descriptor, lock_name)
+        directory.publish(path.name, payload, replace=current is not None)
+        directory.validate_leaf(descriptor, lock_name)
+        return hashlib.sha256(payload).hexdigest()
+    except OSError as error:
+        raise AuditCursorError(f"cursor cannot be persisted safely: {type(error).__name__}") from error
+    finally:
+        try:
+            if acquired:
+                _windows_store.unlock(descriptor)
+        finally:
+            try:
+                if descriptor >= 0:
+                    os.close(descriptor)
+            finally:
+                if directory is not None:
+                    directory.close()
+
+
+def _recovery_stamp(metadata: os.stat_result) -> tuple[int, ...]:
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def verify_prefix_increment(log_path: Path, checkpoint: AuditCursor, *,
+                            max_bytes: int, progress: dict[str, Any] | None = None,
+                            recover_device: bool = False):
+    """Verify an exact file snapshot in resumable, whole-prefix segments.
+
+    The caller stores progress separately from its successful cursor, then CAS
+    publishes the returned cursor only after consuming a stable read. A source
+    change invalidates progress. Inode replacement and detached prefixes cannot
+    be recovered by this route. No byte or projection is reset.
+    """
+    if type(max_bytes) is not int or max_bytes < PREFIX_SEGMENT_BYTES:
+        raise AuditCursorError("identity recovery needs one prefix segment budget")
+    parent, descriptor = None, -1
+    try:
+        if os.name == "nt":
+            parent = _windows_store.Directory(log_path.parent, private=False)
+            descriptor = parent.open(log_path.name, os.O_RDONLY, private=False)
+        else:
+            descriptor = os.open(log_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        opened = os.fstat(descriptor)
+        stamp = _recovery_stamp(opened)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or opened.st_ino != checkpoint.log_inode):
+            raise AuditCursorError("audit log inode changed")
+        if opened.st_size < checkpoint.offset:
+            raise AuditCursorError("audit log was truncated")
+        if checkpoint.offset == 0 or checkpoint.prefix_start != 0:
+            raise AuditCursorError("identity recovery requires a complete nonempty prefix")
+        if opened.st_dev != checkpoint.log_device and not recover_device:
+            raise AuditCursorError("audit log device changed")
+        binding = cursor_digest(checkpoint)
+        # Prior segments may be reused only while the recorded cursor and the
+        # source snapshot are unchanged; source metadata is read back each time.
+        if progress and (progress.get("binding") != binding or progress.get("stamp") != list(stamp)):
+            progress = None
+        index = progress.get("next_segment", 0) if progress else 0
+        if type(index) is not int or not 0 <= index <= len(checkpoint.prefix_segments):
+            raise AuditCursorError("identity recovery progress is invalid")
+        consumed = 0
+        while index < len(checkpoint.prefix_segments):
+            segment = checkpoint.prefix_segments[index]
+            if consumed + segment.length > max_bytes:
+                break
+            os.lseek(descriptor, segment.start, os.SEEK_SET)
+            payload = _read_exact(descriptor, segment.length)
+            if hashlib.sha256(payload).hexdigest() != segment.sha256:
+                raise AuditPrefixMismatch("identity recovery prefix differs")
+            consumed += segment.length
+            index += 1
+        if (_recovery_stamp(os.fstat(descriptor)) != stamp
+                or _recovery_stamp(log_path.stat(follow_symlinks=False)) != stamp):
+            raise AuditCursorError("audit log changed during identity recovery")
+        complete = index == len(checkpoint.prefix_segments)
+        verified_cursor = replace(checkpoint, log_device=opened.st_dev, _storage_sha256="")
+        return {"cursor": verified_cursor if complete else None,
+                "progress": {"binding": binding, "stamp": list(stamp), "next_segment": index},
+                "verified_prefix": {"binding": cursor_digest(verified_cursor), "stamp": list(stamp), "complete": complete},
+                "stamp": stamp, "bytes_read": consumed, "complete": complete}
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if parent is not None:
+            parent.close()
 
 
 def recover_from_checkpoint(
@@ -694,18 +894,26 @@ def _verify_parent_binding(descriptor: int, binding: _ParentBinding) -> None:
 def _load_cursor_at(parent_descriptor: int, name: str) -> tuple[AuditCursor, bytes]:
     if not name or name in {".", ".."} or "/" in name or "\\" in name:
         raise AuditCursorError("cursor name is invalid")
-    descriptor = os.open(
-        name,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-        dir_fd=parent_descriptor,
-    )
+    if os.name == "nt":
+        descriptor = parent_descriptor.open(name, os.O_RDONLY)
+    else:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_descriptor,
+        )
     try:
         opened = os.fstat(descriptor)
-        _validate_private_file(opened, label="cursor")
+        if os.name == "nt":
+            parent_descriptor.validate_leaf(descriptor, name)
+        else:
+            _validate_private_file(opened, label="cursor")
         payload = _read_exact(descriptor, opened.st_size)
         closed = os.fstat(descriptor)
         if _identity(opened) != _identity(closed):
             raise AuditCursorError("cursor changed while it was read")
+        if os.name == "nt":
+            parent_descriptor.validate_leaf(descriptor, name)
         try:
             value = json.loads(payload.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError) as error:
@@ -747,12 +955,13 @@ def _open_private_lock(parent_descriptor: int, name: str) -> tuple[int, bool]:
     return descriptor, created
 
 
-def _identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+def _identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
     return (
         metadata.st_dev,
         metadata.st_ino,
         metadata.st_size,
         metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
     )
 
 
@@ -828,15 +1037,15 @@ def _event_hash(row: dict[str, Any], row_hash: str) -> str:
     return row_hash
 
 
-def _lock(descriptor: int) -> None:
+def _lock(descriptor: int, *, blocking: bool = True) -> None:
     if os.name == "nt":
         import msvcrt
 
-        msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        msvcrt.locking(descriptor, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
     else:
         import fcntl
 
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 def _unlock(descriptor: int) -> None:

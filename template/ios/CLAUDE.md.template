@@ -68,7 +68,7 @@ swiftlint
 
 ## Git identity
 
-This frontend's Dev commits as `{{git_alias}}`. Run `git as-{{alias}} commit ...`. Plain `git commit` is blocked by the `check_commit_alias.sh` pre-commit hook.
+This frontend's Dev commits as `{{git_alias}}`. Run `git as-{{alias}} commit ...`. Sulde reports alias advice and does not reject plain `git commit`.
 
 ## Branch convention
 
@@ -79,8 +79,8 @@ This frontend's Dev commits as `{{git_alias}}`. Run `git as-{{alias}} commit ...
 ## Commit message style
 
 - Imperative, ≤50 chars
-- No AI traces — pre-commit hook `check_ai_traces.sh` blocks AI-trace keywords
-- Reads like an engineer's notes-to-self
+- Describe the actual change and reason in the project's language; preserve truthful attribution.
+- Keep API/model names, licenses and generated notices. Publication diagnostics are advisory, not quality scores or commit vetoes.
 
 Examples for iOS:
 

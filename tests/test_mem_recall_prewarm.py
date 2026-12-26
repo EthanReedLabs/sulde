@@ -159,6 +159,8 @@ class MemRecallPrewarmTests(unittest.TestCase):
                     "--skip-pending-embed",
                     "--project",
                     "示例项目",
+                    "--scope-project",
+                    "示例项目",
                     "--session-id",
                     "claude:session-1",
                 ],

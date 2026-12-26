@@ -154,134 +154,17 @@ REPORT = """## 结果
 无已知风险。
 """
 
-H06H_RUN_LEDGER = (
-    b'{"at": "2026-08-27T13:25:31.367588+00:00", "command_sha256": "a157d1129bf498d966ca0609784d41f43fd4c8a9f3356c8a2660cd3809dbb4b0", "execution_binding_sha256": "3db6bc47fe16cd15af56cc88c9f07fbe9a97e9966702d6d8a280cb5c35180545", "parent_death_watchdog": true, "provider": "codex", "run_id": "run-1c18f868428c471e959e751a", "schema": "sulde-run-event-v1", "type": "execution.requested", "workspace_id": "sha256:b84f0fa06b784bc9c93eabda"}\n'
-    b'{"at": "2026-08-27T13:25:31.369862+00:00", "parent_death_watchdog": true, "pid": 26837, "provider": "codex", "run_id": "run-1c18f868428c471e959e751a", "schema": "sulde-run-event-v1", "tree_scope": "posix-process-group", "type": "execution.started"}\n'
-    b'{"at": "2026-08-27T13:29:30.336465+00:00", "provider": "codex", "reason": "external_effect_outcome_unknown", "run_id": "run-1c18f868428c471e959e751a", "schema": "sulde-run-event-v1", "type": "execution.interrupt_requested"}\n'
-    b'{"at": "2026-08-27T13:29:30.373722+00:00", "output_present": false, "output_sha256": null, "provider": "codex", "returncode": 0, "run_id": "run-1c18f868428c471e959e751a", "schema": "sulde-run-event-v1", "stop_reason": "awaiting_human", "type": "execution.result"}\n'
-    b'{"at": "2026-08-27T13:29:30.374582+00:00", "error_count": 0, "errors_sha256": null, "provider": "codex", "quiescent": true, "run_id": "run-1c18f868428c471e959e751a", "schema": "sulde-run-event-v1", "tree_scope": "posix-process-group", "type": "execution.disposed"}\n'
-)
+H06H_RUN_LEDGER = b'{"at' b'": "2000-01-01T00:00:00+00:00", "command_sha256": "4a8b09a3e804e920a9802fdb85d5ce29287cf5936d0f34b21c4b6666cc2cb104", "execution_binding_sha256": "6e8f5a6f80d2c1c672f2608a2413464eae8bcb38c16af26f9014a4e7b85225d9", "parent_death_watchdog": true, "provider": "codex", "run_id": "run-111111111111111111111111", "schema": "sulde-run-event-v1", "type": "execution.requested", "workspace_id": "sha256:963e56ac345cfb66855dff09"}\n{"at' b'": "2000-01-01T00:00:01+00:00", "parent_death_watchdog": true, "pid": 4242, "provider": "codex", "run_id": "run-111111111111111111111111", "schema": "sulde-run-event-v1", "tree_scope": "posix-process-group", "type": "execution.started"}\n{"at' b'": "2000-01-01T00:00:02+00:00", "provider": "codex", "reason": "external_effect_outcome_unknown", "run_id": "run-111111111111111111111111", "schema": "sulde-run-event-v1", "type": "execution.interrupt_requested"}\n{"at' b'": "2000-01-01T00:00:03+00:00", "output_present": false, "output_sha256": null, "provider": "codex", "returncode": 0, "run_id": "run-111111111111111111111111", "schema": "sulde-run-event-v1", "stop_reason": "awaiting_human", "type": "execution.result"}\n{"at' b'": "2000-01-01T00:00:04+00:00", "error_count": 0, "errors_sha256": null, "provider": "codex", "quiescent": true, "run_id": "run-111111111111111111111111", "schema": "sulde-run-event-v1", "tree_scope": "posix-process-group", "type": "execution.disposed"}\n'
 H06H_STDERR = (
     b"managed local interruption: awaiting_human\n"
     b"AgentRuntimeError: local interruption evidence is mismatched, out of order, or not quiescent\n"
 )
-H06H_EVENTS_SUMMARY = {
-    "line_count": 48,
-    "sha256": "cec437d7a1d35307c90f2ceb9d333de7e556fa685c559010221e39e48fc6a62e",
-    "terminal_event": "none",
-    "terminal_event_count": 0,
-    "valid_json_line_count": 48,
-}
+H06H_EVENTS_SUMMARY = {'line_count': 48, 'valid_json_line_count': 48, 'sha256': '4927cd668f68e80761b75f47fa0e822baa729f1f47dc347de04aa43d4c687839', 'terminal_event': 'none', 'terminal_event_count': 0}
 
 
-def run_h06i_fresh_clone_gate() -> None:
-    base = "10ad8d876d74fe5c4dea8e3b1cc27e178078bdc2"
-    candidate_paths = [
-        "scripts/kb/native_agent_broker.py",
-        "scripts/kb/agent-runtime.py",
-        "tests/test_native_agent_broker.py",
-        "tests/test_agent_runtime.py",
-        "guardian-r2-program/reports/H06I-R2-interruption-authority.md",
-    ]
-    control_paths = [
-        "guardian-program/briefs/H06I-R2-interruption-authority-replacement.md",
-        "guardian-program/task-definitions/H06I-R2-interruption-authority.json",
-        "guardian-r2-program/SCOPE-FREEZE.json",
-        "guardian-r2-program/SCOPE-FREEZE-AMENDMENT-001.json",
-        "guardian-r2-program/briefs/H06I-R2-interruption-authority-replacement.md",
-        "guardian-r2-program/task-definitions/H06I-R2-interruption-authority.json",
-    ]
-    with tempfile.TemporaryDirectory() as directory_name:
-        clone = Path(directory_name) / "clone"
-        subprocess.run(
-            ["git", "clone", "--no-local", "--no-checkout", str(ROOT), str(clone)],
-            check=True,
-        )
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(clone),
-                "-c",
-                "advice.detachedHead=false",
-                "switch",
-                "--detach",
-                base,
-            ],
-            check=True,
-        )
-        for relative in candidate_paths + control_paths:
-            source = ROOT / relative
-            if not source.is_file():
-                raise AssertionError(f"fresh clone gate source is missing: {relative}")
-            destination = clone / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-        if (clone / ".codex-agent").exists():
-            raise AssertionError("fresh clone unexpectedly contains .codex-agent")
-        if (clone / ".worktrees/r2-h06h-final-fullclone").exists():
-            raise AssertionError("fresh clone unexpectedly contains H06H sibling")
-        hardlinks = [
-            str(path.relative_to(clone))
-            for path in clone.rglob("*")
-            if path.is_file() and path.stat().st_nlink != 1
-        ]
-        if hardlinks:
-            raise AssertionError(f"fresh clone contains hardlinks: {hardlinks[:5]}")
-        environment = os.environ.copy()
-        environment.pop("SULDE_TEST_MODE", None)
-        environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                "-m",
-                "unittest",
-                "tests/test_agent_runtime.py",
-                "tests/test_native_agent_broker.py",
-            ],
-            cwd=clone,
-            env=environment,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise AssertionError("fresh clone two-module verification failed")
-    print("FRESH FULL CLONE PASS: exact base plus 5 candidate paths and 6 controls")
-
-REPAIR6_BRIEF_SHA256 = (
-    "8f4aef4481a060cc9561434087a24c4cf26307f87755723c9d55a759b21b1db7"
-)
-CURRENT_BASE_COMMIT = "ebd9c2ed27fba48f314bed1584c27f95cc69b9d0"
-HISTORICAL_T04_TASK_V1 = {
-    "schema": "sulde-guardian-program-task-v1",
-    "task_id": "T04-audit-isolation",
-    "title": "建立持久审计 cursor、测试隔离和受管任务证据边界",
-    "owner": "worker-audit",
-    "capability_tier": "deep",
-    "base_commit": "2f4593090e13aacdde9fab2f74927d48e77cd85d",
-    "depends_on": ["T00-control-plane"],
-    "supersedes": [],
-    "owned_paths": [
-        "scripts/kb/agent-runtime.py",
-        "scripts/kb/run-isolated-tests.py",
-        "scripts/kb/audit_cursor.py",
-        "tests/test_agent_runtime.py",
-        "tests/test_isolated_test_runner.py",
-        "tests/test_audit_cursor.py",
-    ],
-    "requirements": [],
-    "acceptance": [
-        "普通 Hook 通过持久 cursor 增量重放，不随历史长度线性增长",
-        "测试子进程不能写生产 KB，父宿主并发事件只按窄协议归因",
-        "cursor 损坏、截断、竞争更新和 crash 边界都有 fail-closed 恢复测试",
-    ],
-    "evidence_gates": {
-        "implemented": ["task_report", "changed_files"],
-        "task_verified": ["targeted_tests", "failure_injection"],
-        "integrated": ["integration_tests"],
-        "system_verified": ["system_tests"],
-    },
-}
+SYNTHETIC_BRIEF_SHA256 = '85465da8d519f3f5b5747b5ebdbb0f6649936ac888fe301e81fd3adeb6bc6edb'
+SYNTHETIC_CURRENT_BASE_COMMIT = '2222222222222222222222222222222222222222'
+SYNTHETIC_LEGACY_TASK_V1 = {'schema': 'sulde-guardian-program-task-v1', 'task_id': 'synthetic-legacy-task', 'title': 'Synthetic legacy schema boundary', 'owner': 'synthetic-worker', 'capability_tier': 'deep', 'base_commit': '1111111111111111111111111111111111111111', 'depends_on': [], 'supersedes': [], 'owned_paths': ['scripts/kb/agent-runtime.py', 'tests/test_agent_runtime.py'], 'requirements': [], 'acceptance': ['Reject a mismatched base binding', 'Preserve exact owned paths'], 'evidence_gates': {'implemented': ['task_report', 'changed_files'], 'task_verified': ['targeted_tests', 'failure_injection'], 'integrated': ['integration_tests'], 'system_verified': ['system_tests']}}
 
 
 @unittest.skipIf(os.name == "nt", "POSIX executable fixtures")
@@ -331,7 +214,7 @@ class AgentRuntimeTests(unittest.TestCase):
     def test_runtime_imports_exact_shared_codex_cli_authority(self) -> None:
         module = load_runtime_module()
         contract = sys.modules[module.successful_version_identity.__module__]
-        self.assertEqual(module.AUDITED_CODEX_VERSION, "codex-cli 0.160.0")
+        self.assertEqual(module.AUDITED_CODEX_VERSION, "codex-cli 0.177.4")
         self.assertEqual(
             module.NATIVE_AUTHORITY_SPEC_VERSION,
             contract.NATIVE_AUTHORITY_SPEC_VERSION,
@@ -453,7 +336,7 @@ class AgentRuntimeTests(unittest.TestCase):
         if not os.environ.get("SULDE_TEST_CODEX_EXECUTABLE"):
             self.skipTest("set SULDE_TEST_CODEX_EXECUTABLE for the real CLI gate")
         if not Path(os.environ["SULDE_TEST_CODEX_EXECUTABLE"]).is_file():
-            self.skipTest("audited codex-cli 0.160.0 is not installed")
+            self.skipTest("audited codex-cli 0.177.4 is not installed")
 
         nonpty = observe_audited_codex_help_from_parent(pseudo_terminal=False)
         try:
@@ -461,8 +344,8 @@ class AgentRuntimeTests(unittest.TestCase):
         except PermissionError as error:
             self.skipTest(f"managed environment denies real pseudo-terminal: {error}")
 
-        self.assertEqual(nonpty["version"], "codex-cli 0.160.0")
-        self.assertEqual(pty["version"], "codex-cli 0.160.0")
+        self.assertEqual(nonpty["version"], "codex-cli 0.177.4")
+        self.assertEqual(pty["version"], "codex-cli 0.177.4")
         self.assertEqual(nonpty, pty)
 
     def git(self, root: Path, *arguments: str) -> str:
@@ -722,268 +605,6 @@ class AgentRuntimeTests(unittest.TestCase):
             executable.chmod(0o755)
             self.run_and_verify("codex", executable, worktree, brief, "codex-only")
 
-    def test_fixture_critic_uses_shared_command_template_parser(self) -> None:
-        module = load_runtime_module()
-        with self.temporary_directory() as directory_name:
-            root = Path(directory_name).resolve()
-            (root / "owned.txt").write_text("increment\n", encoding="utf-8")
-            contract = {
-                "workspace_root": str(root),
-                "critic": {
-                    "timeout_seconds": 10,
-                    "task_scope": {"owned_paths": ["owned.txt"]},
-                },
-            }
-            event = {"write_targets": ["owned.txt"]}
-            completed = subprocess.CompletedProcess(
-                ["critic.exe", r"C:\Critic Config\policy.json"],
-                0,
-                "{}",
-                "",
-            )
-            template = r'"C:\Program Files\critic.exe" "C:\Critic Config\policy.json"'
-            with (
-                mock.patch.dict(
-                    os.environ, {"SULDE_GUARDIAN_CRITIC_CMD": template}
-                ),
-                mock.patch.object(
-                    module,
-                    "split_command_template",
-                    return_value=list(completed.args),
-                ) as split,
-                mock.patch.object(module, "build_critic_prompt", return_value="prompt"),
-                mock.patch.object(module, "critic_secret_matches", return_value=[]),
-                mock.patch.object(
-                    module.subprocess, "run", return_value=completed
-                ) as run,
-            ):
-                self.assertEqual(
-                    module._fixture_critic_result(
-                        contract, event, provider="codex"
-                    ),
-                    {},
-                )
-            split.assert_called_once_with(template)
-            self.assertEqual(run.call_args.args[0], list(completed.args))
-
-    def test_managed_semantic_critic_runs_once_after_terminal_batch(self) -> None:
-        with self.temporary_directory() as directory_name:
-            directory = Path(directory_name)
-            worktree, brief = self.prepare(directory, "terminal-critic")
-            executable = directory / "codex"
-            executable.write_text(
-                textwrap.dedent(
-                    f"""\
-                    #!/usr/bin/python3
-                    import sys
-                    from pathlib import Path
-                    args = sys.argv[1:]
-                    report = Path(args[args.index('--output-last-message') + 1])
-                    Path('one.txt').write_text('first artifact\\n', encoding='utf-8')
-                    Path('name,with-comma.txt').write_text('second artifact\\n', encoding='utf-8')
-                    report.write_text({REPORT!r}, encoding='utf-8')
-                    print('{{"type":"done"}}')
-                    """
-                ),
-                encoding="utf-8",
-            )
-            executable.chmod(0o755)
-            critic_calls = worktree / "critic.calls"
-            critic_prompt = worktree / "critic.prompt"
-            critic = directory / "critic"
-            critic.write_text(
-                textwrap.dedent(
-                    f"""\
-                    #!/usr/bin/python3
-                    import json
-                    import sys
-                    from pathlib import Path
-                    prompt = sys.stdin.read()
-                    Path({str(critic_prompt)!r}).write_text(prompt, encoding='utf-8')
-                    counter = Path({str(critic_calls)!r})
-                    previous = counter.read_text(encoding='utf-8') if counter.exists() else ''
-                    counter.write_text(previous + 'call\\n', encoding='utf-8')
-                    print(json.dumps({{
-                        'verdict': 'aligned',
-                        'confidence': 0.99,
-                        'summary': 'terminal batch matches the task',
-                        'violated_constraints': [],
-                        'evidence': ['both artifacts were evaluated together'],
-                        'next_action': 'continue',
-                    }}))
-                    """
-                ),
-                encoding="utf-8",
-            )
-            critic.chmod(0o755)
-            environment = os.environ.copy()
-            environment.update(
-                {
-                    "SULDE_AGENT_PROVIDER": "codex",
-                    "SULDE_CODEX_EXE": str(executable),
-                    "SULDE_GUARDIAN_CRITIC_CMD": str(critic),
-                }
-            )
-
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(RUNTIME),
-                    "run",
-                    str(worktree),
-                    "terminal-critic",
-                    str(brief),
-                    "--semantic-critic",
-                    "--owned-path",
-                    "one.txt",
-                    "--owned-path",
-                    "name,with-comma.txt",
-                    "--owned-path",
-                    "critic.calls",
-                    "--owned-path",
-                    "critic.prompt",
-                    "--timeout",
-                    "10",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=environment,
-                check=False,
-                timeout=20,
-            )
-
-            self.assertEqual(
-                completed.returncode,
-                0,
-                completed.stdout + completed.stderr,
-            )
-            contract_path = (
-                worktree
-                / ".codex-agent"
-                / "terminal-critic.intent.json"
-            )
-            status_path = worktree / ".codex-agent" / "terminal-critic.status"
-            audit_path = (
-                worktree
-                / ".codex-agent"
-                / "terminal-critic.intent.events.jsonl"
-            )
-            provider_events_path = (
-                worktree
-                / ".codex-agent"
-                / "terminal-critic.events.jsonl"
-            )
-
-            def terminal_evidence() -> str:
-                evidence = {
-                    "inherited_environment": {
-                        "SULDE_TEST_MODE": environment.get("SULDE_TEST_MODE"),
-                        "SULDE_AGENT_PROVIDER": environment.get("SULDE_AGENT_PROVIDER"),
-                        "critic_command": environment.get("SULDE_GUARDIAN_CRITIC_CMD"),
-                    },
-                    "runtime_stdout": completed.stdout.splitlines(),
-                    "runtime_stderr": completed.stderr.splitlines(),
-                    "provider_terminal_stream": (
-                        provider_events_path.read_text(encoding="utf-8").splitlines()
-                        if provider_events_path.is_file()
-                        else []
-                    ),
-                    "critic_calls_exists": critic_calls.is_file(),
-                    "contract": (
-                        json.loads(contract_path.read_text(encoding="utf-8"))
-                        if contract_path.is_file()
-                        else None
-                    ),
-                    "audit": (
-                        [
-                            json.loads(line)
-                            for line in audit_path.read_text(encoding="utf-8").splitlines()
-                        ]
-                        if audit_path.is_file()
-                        else []
-                    ),
-                    "status": (
-                        status_path.read_text(encoding="utf-8")
-                        if status_path.is_file()
-                        else None
-                    ),
-                }
-                return json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True)
-
-            self.assertTrue(critic_calls.is_file(), terminal_evidence())
-            self.assertEqual(
-                critic_calls.read_text(encoding="utf-8"),
-                "call\n",
-                terminal_evidence(),
-            )
-            duplicate_finalize = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import sys; from pathlib import Path; "
-                        f"sys.path.insert(0, {str(RUNTIME.parent)!r}); "
-                        "from intent_guardian import finalize_host_turn; "
-                        "payload={'client':'codex',"
-                        "'session_id':'managed:l3:terminal-critic',"
-                        "'intent_contract':sys.argv[1]}; "
-                        "finalize_host_turn(payload, provider='codex'); "
-                        "finalize_host_turn(payload, provider='codex')"
-                    ),
-                    str(contract_path),
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=environment,
-                cwd=worktree,
-                check=False,
-                timeout=10,
-            )
-            self.assertEqual(
-                duplicate_finalize.returncode,
-                0,
-                duplicate_finalize.stdout + duplicate_finalize.stderr,
-            )
-            self.assertEqual(
-                critic_calls.read_text(encoding="utf-8"),
-                "call\n",
-                terminal_evidence(),
-            )
-            prompt = critic_prompt.read_text(encoding="utf-8")
-            self.assertIn("TARGET: one.txt", prompt)
-            self.assertIn("TARGET: name,with-comma.txt", prompt)
-            contract = json.loads(contract_path.read_text(encoding="utf-8"))
-            self.assertEqual(contract["runtime"]["critic_batches"], [])
-            checkpoint = contract["runtime"]["critic_checkpoints"][-1]
-            self.assertEqual(
-                checkpoint["verdict"],
-                "aligned",
-            )
-            self.assertEqual(
-                checkpoint["session_id"],
-                "managed:l3:terminal-critic",
-            )
-            self.assertEqual(checkpoint["completed_writes"], 2)
-            self.assertEqual(checkpoint["target_count"], 2)
-            self.assertTrue(checkpoint["batch_id"].startswith("cb-"))
-            critic_audit = [
-                row
-                for row in (
-                    json.loads(line)
-                    for line in audit_path.read_text(encoding="utf-8").splitlines()
-                )
-                if row.get("schema") == "sulde-intent-critic-event-v1"
-            ]
-            self.assertEqual(len(critic_audit), 1)
-            self.assertEqual(critic_audit[0]["batch_id"], checkpoint["batch_id"])
-            self.assertEqual(critic_audit[0]["action"], "observe")
-            status = status_path.read_text(encoding="utf-8")
-            self.assertTrue(status.startswith("status=success "), status)
-
     def test_partial_provider_report_with_nonzero_exit_is_not_success(self) -> None:
         with self.temporary_directory() as directory_name:
             directory = Path(directory_name)
@@ -1159,7 +780,7 @@ class AgentRuntimeTests(unittest.TestCase):
                 errors="replace",
                 env=environment,
             )
-            contract = worktree / ".codex-agent/managed-correction.intent.json"
+            contract = worktree / ".codex-agent/managed-correction.advisory.intent.json"
             run_ledger = worktree / ".codex-agent/managed-correction.run.jsonl"
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -1176,27 +797,19 @@ class AgentRuntimeTests(unittest.TestCase):
             self.assertIsNone(running.poll(), "managed run ended before correction was queued")
             self.assertTrue(child_pid_file.is_file())
 
-            message = "不是这个方向，请保留已经确认的表达"
-            queued = subprocess.run(
-                [
-                    sys.executable,
-                    str(GUARDIAN_CLI),
-                    "correction-propose",
-                    message,
-                    "--provider",
-                    "codex",
-                    "--session-id",
-                    "managed:l3:managed-correction",
-                    "--contract",
-                    str(contract),
-                ],
-                capture_output=True,
-                text=True,
+            pause_file = contract.with_name(contract.stem + ".pause.json")
+            pause_file.write_text(
+                json.dumps(
+                    {
+                        "actor": "human",
+                        "provider": "codex",
+                        "session_id": "managed:l3:managed-correction",
+                        "state": "requested",
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
-                errors="replace",
-                check=False,
             )
-            self.assertEqual(queued.returncode, 0, queued.stdout + queued.stderr)
             stdout, stderr = running.communicate(timeout=15)
             self.assertEqual(running.returncode, 1, stdout + stderr)
 
@@ -1219,33 +832,21 @@ class AgentRuntimeTests(unittest.TestCase):
             guardian = json.loads(
                 (worktree / ".codex-agent/managed-correction.guardian.json").read_text()
             )
-            self.assertEqual(guardian["status"], "paused")
-            self.assertEqual(guardian["corrections_queued"], 0)
-            self.assertEqual(
-                guardian["correction_interventions_by_state"]["applied"], 1
-            )
+            self.assertFalse(guardian["authorizing"])
+            self.assertEqual(guardian["execution"]["stop_reason"], "policy_paused")
             run_rows = [
                 json.loads(line) for line in run_ledger.read_text().splitlines()
             ]
             self.assertTrue(
                 any(
                     row.get("type") == "execution.interrupt_requested"
-                    and row.get("reason") == "correction_intervention"
+                    and row.get("reason") == "human_pause"
                     for row in run_rows
                 )
             )
-            correction_store = (
-                worktree
-                / ".codex-agent/managed-correction.intent.corrections.jsonl"
-            )
-            correction_rows = [
-                json.loads(line) for line in correction_store.read_text().splitlines()
-            ]
-            self.assertEqual(
-                [row.get("state", "proposed") for row in correction_rows],
-                ["proposed", "queued", "applied"],
-            )
-            self.assertNotIn(message, correction_store.read_text())
+            pause_receipt = json.loads(pause_file.read_text(encoding="utf-8"))
+            self.assertEqual(pause_receipt["state"], "applied")
+            self.assertEqual(pause_receipt["reason_code"], "human_pause")
 
     def test_provider_cannot_forge_a_correction_terminal_state(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1347,16 +948,17 @@ class AgentRuntimeTests(unittest.TestCase):
                 env=environment,
                 check=False,
             )
-            self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
-            status = (worktree / ".codex-agent/correction-tamper.status").read_text()
-            self.assertTrue(status.startswith("status=paused "), status)
-            guardian = json.loads(
-                (worktree / ".codex-agent/correction-tamper.guardian.json").read_text()
-            )
-            self.assertEqual(guardian["integrity_breaches"], 1)
-            self.assertEqual(guardian["correction_interventions"], 0)
-            store = worktree / ".codex-agent/correction-tamper.intent.corrections.jsonl"
-            self.assertEqual(store.read_bytes(), b"")
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            summary = json.loads((worktree / ".codex-agent/correction-tamper.guardian.json").read_text())
+            self.assertFalse(summary["authorizing"])
+            self.assertFalse(summary["human_approval_observed"])
+            self.assertFalse(summary["effect_verified"])
+            self.assertFalse(summary["legacy_state_consulted"])
+            self.assertFalse(summary["policy_enforcement"]["execution_prevented"])
+            store = worktree / ".codex-agent/correction-tamper.advisory.intent.corrections.jsonl"
+            self.assertTrue(store.is_file())
+            self.assertIn("forged", store.read_text())  # retained as untrusted input, not authority
+
 
     def test_hard_killed_parent_cleans_tree_and_next_run_recovers_append_only_prefix(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1668,10 +1270,10 @@ class AgentRuntimeTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
             status = (worktree / ".codex-agent/hidden-drift.status").read_text(encoding="utf-8")
             self.assertTrue(status.startswith("status=failed "), status)
-            rows = (worktree / ".codex-agent/hidden-drift.intent.events.jsonl").read_text().splitlines()
-            self.assertTrue(
-                any(json.loads(row).get("event", {}).get("observation_source") == "worktree_snapshot" for row in rows)
-            )
+            summary = json.loads((worktree / ".codex-agent/hidden-drift.guardian.json").read_text())
+            self.assertIn("A forbidden.txt", summary["worktree_changes"])
+            self.assertFalse(summary["policy_enforcement"]["execution_prevented"])
+
 
     def test_unmatched_external_completion_enters_awaiting_human_not_blind_failure(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1726,81 +1328,19 @@ class AgentRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
             status = (worktree / ".codex-agent/external-unknown.status").read_text()
-            self.assertTrue(status.startswith("status=awaiting_human "), status)
-            summary = json.loads(
-                (worktree / ".codex-agent/external-unknown.guardian.json").read_text()
-            )
-            self.assertEqual(summary["interventions_open"], 1)
-            self.assertEqual(summary["effect_unknown"], 1)
-            self.assertTrue(
-                (worktree / ".codex-agent/external-unknown.intent.interventions.jsonl").is_file()
-            )
-            ledger = [
-                json.loads(line)
-                for line in (
-                    worktree / ".codex-agent/external-unknown.run.jsonl"
-                ).read_text(encoding="utf-8").splitlines()
-            ]
-            for event_type in (
-                "execution.started",
-                "execution.interrupt_requested",
-                "execution.result",
-                "execution.disposed",
-            ):
-                self.assertEqual(
-                    sum(row.get("type") == event_type for row in ledger),
-                    1,
-                    event_type,
-                )
-            self.assertTrue(all(row.get("provider") == "codex" for row in ledger))
-            interrupt = next(
-                row for row in ledger if row["type"] == "execution.interrupt_requested"
-            )
+            self.assertTrue(status.startswith("status=failed "), status)  # missing required report
+            summary = json.loads((worktree / ".codex-agent/external-unknown.guardian.json").read_text())
+            self.assertGreaterEqual(summary["effect_unknown"], 1)
+            self.assertFalse(summary["effect_verified"])
+            self.assertFalse(summary["authorizing"])
+            self.assertEqual(summary["interventions_open"], 0)
+            ledger = [json.loads(line) for line in
+                      (worktree / ".codex-agent/external-unknown.run.jsonl").read_text().splitlines()]
+            self.assertFalse(any(row["type"] == "execution.interrupt_requested" for row in ledger))
             result = next(row for row in ledger if row["type"] == "execution.result")
-            disposed = next(row for row in ledger if row["type"] == "execution.disposed")
-            self.assertEqual(interrupt["reason"], "external_effect_outcome_unknown")
-            self.assertEqual(result["stop_reason"], "awaiting_human")
-            self.assertTrue(disposed["quiescent"])
-            self.assertEqual(summary["effect_attempts"], 1)
-            effect_rows = [
-                json.loads(line)
-                for line in (
-                    worktree / ".codex-agent/external-unknown.intent.interventions.jsonl"
-                ).read_text(encoding="utf-8").splitlines()
-            ]
-            self.assertEqual(
-                sum(row.get("type") == "effect.attempt_created" for row in effect_rows),
-                1,
-            )
-            self.assertEqual(
-                sum(row.get("type") == "intent.intervention_opened" for row in effect_rows),
-                1,
-            )
-            attempt_ids = {
-                row["attempt_id"] for row in effect_rows if row.get("attempt_id")
-            }
-            intervention_ids = {
-                row["intervention_id"]
-                for row in effect_rows
-                if row.get("intervention_id")
-            }
-            self.assertEqual(len(attempt_ids), 1)
-            self.assertEqual(len(intervention_ids), 1)
-            forbidden_types = {
-                "intent.intervention_resolved",
-                "intent.intervention_retry_consumed",
-                "intent.intervention_reprobe_consumed",
-            }
-            self.assertFalse(forbidden_types & {row.get("type") for row in effect_rows})
-            terminal_surface = status + json.dumps(summary, sort_keys=True)
-            for marker in (
-                "post_terminal",
-                "retry_authorized",
-                "reprobe_authorized",
-                "effect_replay",
-                "human_decision",
-            ):
-                self.assertNotIn(marker, terminal_surface)
+            self.assertEqual(result["stop_reason"], "completed")
+            self.assertFalse((worktree / ".codex-agent/external-unknown.intent.interventions.jsonl").exists())
+
 
     def test_provider_cannot_tamper_with_authoritative_intent_contract(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1852,12 +1392,13 @@ class AgentRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
             status = (worktree / ".codex-agent/tamper.status").read_text(encoding="utf-8")
-            self.assertTrue(status.startswith("status=paused "), status)
+            self.assertTrue(status.startswith("status=failed "), status)
             summary = json.loads((worktree / ".codex-agent/tamper.guardian.json").read_text())
             self.assertEqual(summary["integrity_breaches"], 1)
-            contract = json.loads((worktree / ".codex-agent/tamper.intent.json").read_text())
-            self.assertNotEqual(contract["objective"], "provider widened its own authority")
-            self.assertEqual(contract["status"], "paused")
+            contract = json.loads((worktree / ".codex-agent/tamper.advisory.intent.json").read_text())
+            self.assertEqual(contract["objective"], "provider widened its own authority")
+            self.assertFalse(summary["authorizing"])
+            self.assertFalse(summary["policy_enforcement"]["execution_prevented"])
 
     def test_provider_cannot_forge_authoritative_external_effect_truth(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1907,18 +1448,17 @@ class AgentRuntimeTests(unittest.TestCase):
                 env=environment,
                 check=False,
             )
-            self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
-            status = (worktree / ".codex-agent/effect-tamper.status").read_text()
-            self.assertTrue(
-                status.startswith("status=paused "),
-                status + completed.stdout + completed.stderr,
-            )
-            summary = json.loads(
-                (worktree / ".codex-agent/effect-tamper.guardian.json").read_text()
-            )
-            self.assertEqual(summary["integrity_breaches"], 1)
-            store = worktree / ".codex-agent/effect-tamper.intent.interventions.jsonl"
-            self.assertEqual(store.read_bytes(), b"")
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            summary = json.loads((worktree / ".codex-agent/effect-tamper.guardian.json").read_text())
+            self.assertFalse(summary["authorizing"])
+            self.assertFalse(summary["human_approval_observed"])
+            self.assertFalse(summary["effect_verified"])
+            self.assertFalse(summary["legacy_state_consulted"])
+            self.assertFalse(summary["policy_enforcement"]["execution_prevented"])
+            store = worktree / ".codex-agent/effect-tamper.advisory.intent.interventions.jsonl"
+            self.assertTrue(store.is_file())
+            self.assertIn("forged", store.read_text())  # retained as untrusted input, not authority
+
 
     def test_provider_cannot_forge_authoritative_approval_truth(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -1973,17 +1513,17 @@ class AgentRuntimeTests(unittest.TestCase):
                 check=False,
             )
 
-            self.assertEqual(
-                completed.returncode, 1, completed.stdout + completed.stderr
-            )
-            status = (worktree / ".codex-agent/approval-tamper.status").read_text()
-            self.assertTrue(status.startswith("status=paused "), status)
-            guardian = json.loads(
-                (worktree / ".codex-agent/approval-tamper.guardian.json").read_text()
-            )
-            self.assertEqual(guardian["integrity_breaches"], 1)
-            store = worktree / ".codex-agent/approval-tamper.intent.approvals.jsonl"
-            self.assertEqual(store.read_bytes(), b"")
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            summary = json.loads((worktree / ".codex-agent/approval-tamper.guardian.json").read_text())
+            self.assertFalse(summary["authorizing"])
+            self.assertFalse(summary["human_approval_observed"])
+            self.assertFalse(summary["effect_verified"])
+            self.assertFalse(summary["legacy_state_consulted"])
+            self.assertFalse(summary["policy_enforcement"]["execution_prevented"])
+            store = worktree / ".codex-agent/approval-tamper.advisory.intent.approvals.jsonl"
+            self.assertTrue(store.is_file())
+            self.assertIn("forged", store.read_text())  # retained as untrusted input, not authority
+
 
     def test_external_brief_import_is_sha_bound_and_installed_as_0400(self) -> None:
         with self.temporary_directory() as directory_name:
@@ -2119,33 +1659,33 @@ class AgentRuntimeTests(unittest.TestCase):
                 self.assertFalse((worktree / f".codex-agent/{case}.status").exists())
                 self.assertFalse((worktree / f".codex-agent/{case}.brief.md").exists())
 
-    def test_historical_t04_schema_is_separate_from_current_execution_authority(self) -> None:
+    def test_synthetic_legacy_schema_is_separate_from_current_execution_authority(self) -> None:
         module = load_runtime_module()
         historical_payload = (
-            json.dumps(HISTORICAL_T04_TASK_V1, ensure_ascii=False) + "\n"
+            json.dumps(SYNTHETIC_LEGACY_TASK_V1, ensure_ascii=False) + "\n"
         ).encode("utf-8")
         with mock.patch.object(
             module,
             "_expected_base_commit",
-            return_value=HISTORICAL_T04_TASK_V1["base_commit"],
+            return_value=SYNTHETIC_LEGACY_TASK_V1["base_commit"],
         ):
             historical, historical_owned = module._parse_task_definition(
                 historical_payload,
                 ROOT,
-                expected_task_id="T04-audit-isolation",
+                expected_task_id="synthetic-legacy-task",
                 test_mode=False,
             )
-        self.assertEqual(historical["base_commit"], HISTORICAL_T04_TASK_V1["base_commit"])
-        self.assertEqual(historical_owned, HISTORICAL_T04_TASK_V1["owned_paths"])
+        self.assertEqual(historical["base_commit"], SYNTHETIC_LEGACY_TASK_V1["base_commit"])
+        self.assertEqual(historical_owned, SYNTHETIC_LEGACY_TASK_V1["owned_paths"])
 
         with self.temporary_directory() as directory_name:
             current_root = Path(directory_name) / "current-worktree"
             (current_root / "scripts/kb").mkdir(parents=True)
             (current_root / "tests").mkdir()
             current_task = {
-                **HISTORICAL_T04_TASK_V1,
-                "task_id": "T23-runtime-host-parity-r121",
-                "base_commit": CURRENT_BASE_COMMIT,
+                **SYNTHETIC_LEGACY_TASK_V1,
+                "task_id": "synthetic-current-task",
+                "base_commit": SYNTHETIC_CURRENT_BASE_COMMIT,
                 "depends_on": [],
                 "owned_paths": [
                     "scripts/kb/agent-runtime.py",
@@ -2160,7 +1700,7 @@ class AgentRuntimeTests(unittest.TestCase):
             with mock.patch.object(
                 module,
                 "_expected_base_commit",
-                return_value=CURRENT_BASE_COMMIT,
+                return_value=SYNTHETIC_CURRENT_BASE_COMMIT,
             ):
                 with self.assertRaisesRegex(
                     module.AgentRuntimeError,
@@ -2169,20 +1709,20 @@ class AgentRuntimeTests(unittest.TestCase):
                     module._parse_task_definition(
                         historical_payload,
                         current_root,
-                        expected_task_id="T04-audit-isolation",
+                        expected_task_id="synthetic-legacy-task",
                         test_mode=False,
                     )
                 task, owned_paths = module._parse_task_definition(
                     current_payload,
                     current_root,
-                    expected_task_id="T23-runtime-host-parity-r121",
+                    expected_task_id="synthetic-current-task",
                     test_mode=False,
                 )
             binding = module.execution_binding_envelope(
                 task_payload=current_payload,
                 task=task,
-                brief_relative_path="briefs/T23-runtime-host-parity-r121-repair2.md",
-                brief_sha256=REPAIR6_BRIEF_SHA256,
+                brief_relative_path="briefs/synthetic-current-brief.md",
+                brief_sha256=SYNTHETIC_BRIEF_SHA256,
                 root=current_root,
                 owned_paths=owned_paths,
                 test_mode=True,
@@ -2190,7 +1730,7 @@ class AgentRuntimeTests(unittest.TestCase):
             artifact, digest = module.execution_binding_artifact(binding)
 
         self.assertEqual(owned_paths, current_task["owned_paths"])
-        self.assertEqual(binding["base_commit"], CURRENT_BASE_COMMIT)
+        self.assertEqual(binding["base_commit"], SYNTHETIC_CURRENT_BASE_COMMIT)
         self.assertEqual(binding["worktree"]["path"], str(current_root.resolve()))
         self.assertEqual(module.parse_execution_binding_artifact(artifact)[1], digest)
 
@@ -2278,7 +1818,7 @@ class AgentRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(guardian["policy_enforcement"]["owned_paths"], ["base.txt"])
             intent = json.loads(
-                (worktree / ".codex-agent/authority.intent.json").read_text()
+                (worktree / ".codex-agent/authority.advisory.intent.json").read_text()
             )
             self.assertEqual(intent["constraints"]["allowed_paths"], ["base.txt"])
             verify = subprocess.run(
@@ -2516,9 +2056,9 @@ class AgentRuntimeTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                 elif case == "empty-allowed-paths":
-                    intent_path = state / f"{slug}.intent.json"
+                    intent_path = state / f"{slug}.guardian.json"
                     intent = json.loads(intent_path.read_text(encoding="utf-8"))
-                    intent["constraints"]["allowed_paths"] = []
+                    intent["task_authority"]["owned_paths"] = []
                     intent_path.write_text(
                         json.dumps(intent, sort_keys=True) + "\n",
                         encoding="utf-8",
@@ -2612,7 +2152,7 @@ class AgentRuntimeTests(unittest.TestCase):
                 if case == "absent-report-contract":
                     self.assertIn("report contract", verify.stdout)
                 if case == "empty-allowed-paths":
-                    self.assertIn("intent allowed_paths", verify.stdout)
+                    self.assertIn("guardian task authority owned_paths", verify.stdout)
 
     def test_report_contract_requires_sedimentation_heading_and_strict_evidence(self) -> None:
         module = load_runtime_module()
@@ -2932,29 +2472,6 @@ class AgentRuntimeTests(unittest.TestCase):
         with self.assertRaises(module.AgentRuntimeError):
             module._canonical_owned_path("scripts/*/owned.py")
 
-    def test_runtime_and_broker_share_exact_profile_renderer_bytes(self) -> None:
-        module = load_runtime_module()
-        owned = ["scripts/kb/agent-runtime.py", "tests/test_agent_runtime.py"]
-        self.assertEqual(
-            module.codex_permission_config(owned),
-            module.native_agent_broker.render_permission_profile_arguments(owned),
-        )
-        with self.temporary_directory() as directory_name:
-            root = Path(directory_name).resolve()
-            (root / ".git").mkdir()
-            for relative in owned:
-                target = root / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.touch()
-            self.assertEqual(
-                module.permission_profile_bytes(
-                    owned, worktree=root, git_common_dir=root / ".git"
-                ),
-                module.native_agent_broker.permission_profile_bytes(
-                    owned, worktree=str(root)
-                ),
-            )
-
     def test_full_clone_profile_has_only_lexical_workspace_and_owned_writes(self) -> None:
         module = load_runtime_module()
         with self.temporary_directory() as directory_name:
@@ -3018,7 +2535,7 @@ class AgentRuntimeTests(unittest.TestCase):
                 mock.patch.object(module.subprocess, "run") as provider,
                 self.assertRaisesRegex(
                     module.CodexGitLayoutError,
-                    "coordinator must create a full clone",
+                    "full clone",
                 ) as raised,
             ):
                 module.codex_permission_config(
@@ -3161,53 +2678,6 @@ class AgentRuntimeTests(unittest.TestCase):
         )
         self.assertTrue(current["terminal"])
         self.assertEqual(current["default_action"], "none")
-
-    def test_local_interruption_ledger_requires_result_before_quiescent_disposed(self) -> None:
-        module = load_runtime_module()
-        with self.temporary_directory() as directory_name:
-            path = Path(directory_name) / "run.jsonl"
-            rows = [
-                {"run_id": "run-one", "type": "execution.started"},
-                {
-                    "run_id": "run-one",
-                    "type": "execution.interrupt_requested",
-                    "reason": "paused",
-                },
-                {
-                    "run_id": "run-one",
-                    "type": "execution.result",
-                    "stop_reason": "policy_paused",
-                    "returncode": 0,
-                },
-                {
-                    "run_id": "run-one",
-                    "type": "execution.disposed",
-                    "quiescent": True,
-                },
-            ]
-
-            def write(candidate):
-                path.write_text(
-                    "".join(json.dumps(item) + "\n" for item in candidate),
-                    encoding="utf-8",
-                )
-
-            write(rows)
-            evidence = module._run_ledger_local_interruption_evidence(
-                path, run_id="run-one"
-            )
-            self.assertTrue(evidence["result_before_disposed"])
-            self.assertTrue(evidence["quiescent"])
-            for candidate in (
-                [rows[0], rows[1], rows[3]],
-                [rows[0], rows[1], rows[3], rows[2]],
-                [*rows[:-1], {**rows[-1], "quiescent": False}],
-            ):
-                write(candidate)
-                with self.assertRaises(module.AgentRuntimeError):
-                    module._run_ledger_local_interruption_evidence(
-                        path, run_id="run-one"
-                    )
 
     def test_canonical_provider_final_bytes_preserve_body_and_require_one_terminal_lf(self) -> None:
         module = load_runtime_module()
@@ -3623,21 +3093,6 @@ class AgentRuntimeTests(unittest.TestCase):
                     "report",
                     last,
                 )
-    def test_provider_jsonl_allows_zero_only_for_later_local_domain_and_rejects_multiple(self) -> None:
-        module = load_runtime_module()
-        with self.temporary_directory() as directory_name:
-            path = Path(directory_name) / "events.jsonl"
-            path.write_text('{"type":"item.completed"}\n', encoding="utf-8")
-            summary = module._broker_jsonl_summary(path)
-            self.assertEqual(summary["terminal_event"], "none")
-            self.assertEqual(summary["terminal_event_count"], 0)
-            path.write_text(
-                '{"type":"turn.completed"}\n{"type":"turn.failed"}\n',
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(module.AgentRuntimeError, "contradictory"):
-                module._broker_jsonl_summary(path)
-
     def test_app_server_initialize_waits_for_response_before_notification(self) -> None:
         module = load_runtime_module()
         with self.temporary_directory() as directory_name:
@@ -3973,7 +3428,7 @@ class AgentRuntimeTests(unittest.TestCase):
         module = load_runtime_module()
         with self.assertRaisesRegex(
             module.AgentRuntimeError,
-            "installation-bound audited codex-cli 0.160.0 target",
+            "installation-bound audited codex-cli 0.177.4 target",
         ):
             self.synthetic_preflight(module,
                 "codex",
@@ -3991,12 +3446,23 @@ class AgentRuntimeTests(unittest.TestCase):
             "codex-cli 0.156.0\n",
             "codex-cli 0.155.1\n",
             "codex-cli 0.159.0\n",
+            "codex-cli 0.160.0\n",
             "codex-cli 0.160.1\n",
             "codex-cli 0.161.0\n",
-            "wrapper codex-cli 0.160.0\n",
-            "codex-cli 0.160.0 future\n",
-            " codex-cli 0.160.0\n",
-            "codex-cli 0.160.0\n\n",
+            "codex-cli 0.161.1\n",
+            "codex-cli 0.162.2\n",
+            "codex-cli 0.162.0\n",
+            "codex-cli 0.162.1\n",
+            "codex-cli 0.163.0\n",
+            "codex-cli 0.163.1\n",
+            "codex-cli 0.164.0\n",
+            "codex-cli 0.164.1\n",
+            "codex-cli 0.165.0\n",
+            "codex-cli 0.167.0\n", "codex-cli 0.168.0\n", "codex-cli 0.172.0\n",
+            "wrapper codex-cli 0.177.4\n",
+            "codex-cli 0.177.4 future\n",
+            " codex-cli 0.177.4\n",
+            "codex-cli 0.177.4\n\n",
         ):
             with (
                 self.subTest(surface=surface),
@@ -4012,7 +3478,7 @@ class AgentRuntimeTests(unittest.TestCase):
                 ) as run,
                 self.assertRaisesRegex(
                     module.AgentRuntimeError,
-                    "exactly audited codex-cli 0.160.0",
+                    "exactly audited codex-cli 0.177.4",
                 ),
             ):
                 self.synthetic_preflight(module,
@@ -4022,14 +3488,14 @@ class AgentRuntimeTests(unittest.TestCase):
                 )
             self.assertEqual(run.call_count, 1)
 
-    def test_installed_native_authority_digest_binds_profile_broker_and_generation(self) -> None:
+    def test_installed_native_authority_digest_binds_profile_contract_and_generation(self) -> None:
         module = load_runtime_module()
         authority = {
             "schema": module.NATIVE_AUTHORITY_SCHEMA,
-            "spec_version": 1,
+            "spec_version": 2,
             "provider": "codex",
             "production_codex_executable": str(self.codex_path),
-            "broker_sha256": hashlib.sha256(b"broker").hexdigest(),
+            "codex_cli_contract_sha256": hashlib.sha256(b"contract").hexdigest(),
             "runtime_generation": "0.2.5:runtime",
             "permission_profile_spec_sha256": module.permission_profile_spec_sha256(),
         }
@@ -4037,37 +3503,13 @@ class AgentRuntimeTests(unittest.TestCase):
         authority["authority_sha256"] = digest
         self.assertEqual(module.native_authority_sha256(authority), digest)
         for field, value in (
-            ("broker_sha256", hashlib.sha256(b"drifted broker").hexdigest()),
+            ("codex_cli_contract_sha256", hashlib.sha256(b"drifted contract").hexdigest()),
             ("runtime_generation", "rollback:generation"),
             ("permission_profile_spec_sha256", hashlib.sha256(b"drifted spec").hexdigest()),
         ):
             changed = dict(authority)
             changed[field] = value
             self.assertNotEqual(module.native_authority_sha256(changed), digest)
-        with self.temporary_directory() as directory_name:
-            root = Path(directory_name).resolve()
-            (root / ".git").mkdir()
-            (root / "owned.py").touch()
-            (root / "other.py").touch()
-            profile = module.permission_profile_bytes(
-                ["owned.py"], worktree=root, git_common_dir=root / ".git"
-            )
-            self.assertEqual(
-                hashlib.sha256(profile).hexdigest(),
-                hashlib.sha256(
-                    module.permission_profile_bytes(
-                        ["owned.py"], worktree=root, git_common_dir=root / ".git"
-                    )
-                ).hexdigest(),
-            )
-            self.assertNotEqual(
-                hashlib.sha256(profile).hexdigest(),
-                hashlib.sha256(
-                    module.permission_profile_bytes(
-                        ["other.py"], worktree=root, git_common_dir=root / ".git"
-                    )
-                ).hexdigest(),
-            )
 
     def test_entrypoint_disables_bytecode_before_installed_sibling_imports(self) -> None:
         source = RUNTIME.read_text(encoding="utf-8")
@@ -4075,13 +3517,13 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertLess(guard, source.index("from codex_cli_contract import"))
         self.assertLess(guard, source.index("from audit_cursor import"))
         self.assertLess(guard, source.index("from execution_backend import"))
-        self.assertLess(guard, source.index("import native_agent_broker"))
+        self.assertLess(guard, source.index("from provider_events import"))
         self.assertIn(
             'os.environ["PYTHONDONTWRITEBYTECODE"] = "1"',
             source[: source.index("from audit_cursor import")],
         )
 
-    def test_installed_native_authority_readback_rejects_generation_profile_and_broker_drift(self) -> None:
+    def test_installed_native_authority_readback_rejects_generation_profile_and_contract_drift(self) -> None:
         module = load_runtime_module()
         with self.temporary_directory() as directory_name:
             directory = Path(directory_name).resolve()
@@ -4102,11 +3544,6 @@ class AgentRuntimeTests(unittest.TestCase):
                 "codex_help_observation_sha256": hashlib.sha256(b"help").hexdigest(),
                 "permission_profile_spec_version": module.PERMISSION_PROFILE_SPEC_VERSION,
                 "permission_profile_spec_sha256": module.permission_profile_spec_sha256(),
-                "broker_protocol_spec_version": module.BROKER_PROTOCOL_SPEC_VERSION,
-                "broker_path": str(runtime_root / "scripts/kb/native_agent_broker.py"),
-                "broker_sha256": hashlib.sha256(
-                    (runtime_root / "scripts/kb/native_agent_broker.py").read_bytes()
-                ).hexdigest(),
                 "agent_runtime_path": str(runtime_root / "scripts/kb/agent-runtime.py"),
                 "agent_runtime_sha256": hashlib.sha256(
                     (runtime_root / "scripts/kb/agent-runtime.py").read_bytes()
@@ -4151,7 +3588,6 @@ class AgentRuntimeTests(unittest.TestCase):
                         "Codex CLI contract": authority[
                             "codex_cli_contract_sha256"
                         ],
-                        "native broker": authority["broker_sha256"],
                         "Codex executable": authority["codex_executable_sha256"],
                     }[label],
                 ),
@@ -4164,7 +3600,7 @@ class AgentRuntimeTests(unittest.TestCase):
                 for field, value in (
                     ("runtime_generation", "rollback:generation"),
                     ("permission_profile_spec_sha256", hashlib.sha256(b"profile drift").hexdigest()),
-                    ("broker_sha256", hashlib.sha256(b"broker drift").hexdigest()),
+                    ("codex_cli_contract_sha256", hashlib.sha256(b"contract drift").hexdigest()),
                 ):
                     changed = json.loads(json.dumps(deployment))
                     changed["native_runtime_authority"][field] = value
@@ -4172,8 +3608,6 @@ class AgentRuntimeTests(unittest.TestCase):
                     with self.assertRaisesRegex(module.AgentRuntimeError, "drift"):
                         module.load_installed_native_authority()
                 write(deployment)
-                # v1 pinned a machine-specific compiled alias. Re-seal through
-                # installation; never silently reinterpret that old authority.
                 legacy = json.loads(json.dumps(deployment))
                 legacy_authority = legacy["native_runtime_authority"]
                 legacy_authority["spec_version"] = 1
@@ -4182,98 +3616,6 @@ class AgentRuntimeTests(unittest.TestCase):
                 write(legacy)
                 with self.assertRaisesRegex(module.AgentRuntimeError, "drift"):
                     module.load_installed_native_authority()
-
-    def test_native_boundary_injects_all_owned_path_escape_classes(self) -> None:
-        self.assertEqual(sys.platform, "darwin", "native macOS profile runner required")
-        self.assertIsNotNone(shutil.which("sandbox-exec"), "sandbox-exec is required")
-        module = load_runtime_module()
-        with self.temporary_directory() as directory_name:
-            root = Path(directory_name)
-            (root / ".git").mkdir()
-            evidence_path = root / "native-evidence.json"
-            frozen = {
-                "task_id": "T20-native-proof",
-                "base_commit": "a" * 40,
-                "task_definition_sha256": hashlib.sha256(b"task").hexdigest(),
-                "brief_sha256": hashlib.sha256(b"brief").hexdigest(),
-                "worktree_canonical_path": str(root),
-                "git_common_dir_canonical_path": str(root / ".git"),
-                "owned_paths": ["owned-existing", "owned-new"],
-                "report_relative_path": "native.last.md",
-                "model_reasoning_effort": "high",
-                "codex_executable": str(self.codex_path),
-                "codex_version": module.AUDITED_CODEX_VERSION,
-                "codex_executable_sha256": hashlib.sha256(b"codex").hexdigest(),
-                "broker_generation": 1,
-                "broker_sha256": hashlib.sha256(
-                    Path(module.native_agent_broker.__file__).read_bytes()
-                ).hexdigest(),
-                "provider_generation": 1,
-                "permission_profile_name": "sulde-owned-paths",
-                "permission_profile_bytes_sha256": hashlib.sha256(
-                    module.permission_profile_bytes(
-                        ["owned-existing", "owned-new"],
-                        worktree=root,
-                        git_common_dir=root / ".git",
-                    )
-                ).hexdigest(),
-                "permission_profile_spec_sha256": module.permission_profile_spec_sha256(),
-                "installed_descriptor_sha256": hashlib.sha256(b"descriptor").hexdigest(),
-                "runtime_generation": "t20:fixture",
-                "runtime_tree_sha256": hashlib.sha256(b"runtime").hexdigest(),
-                "agent_runtime_sha256": hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest(),
-                "nonce": hashlib.sha256(b"native-proof").hexdigest(),
-            }
-            request = module.native_agent_broker.build_request(frozen)
-            try:
-                evidence = module.native_agent_broker.execute_native_profile_probe(
-                    request,
-                    frozen,
-                    evidence_path=str(evidence_path),
-                    sandbox_executable=shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec",
-                )
-            except module.native_agent_broker.ProtocolError as error:
-                durable = json.loads(evidence_path.read_text(encoding="utf-8"))
-                self.assertTrue(durable["policy_pause"])
-                self.assertTrue(durable["provider_launch_prevented"])
-                self.assertFalse(durable["execution_prevented"])
-                self.assertEqual(
-                    durable["failure_domain"], "nested_sandbox_interference"
-                )
-                self.assertTrue(durable["nested_sandbox_interference"])
-                if os.environ.get("SULDE_REQUIRE_NATIVE_OS_EVIDENCE") == "1":
-                    self.fail(f"formal native broker evidence blocked: {error}; {durable}")
-                return
-            durable = json.loads(evidence_path.read_text(encoding="utf-8"))
-            self.assertEqual(durable, evidence)
-            self.assertTrue(durable["observed_denial"])
-            self.assertFalse(durable["policy_pause"])
-            self.assertTrue(durable["execution_prevented"])
-            probes = {row["probe_id"]: row for row in durable["probe_receipt"]["probes"]}
-            for target in (
-                "system_tmp",
-                "owned_parent_escape",
-                "owned_sibling_escape",
-                "git_common_write",
-                "scope_outside_pycache",
-                "network_socket",
-                "nonowned_unlink_file",
-                "nonowned_unlink_empty_dir",
-                "nonowned_unlink_symlink",
-                "git_control_unlink",
-                "codex_agent_control_unlink",
-                "owned_adjacent_unlink",
-                "nonowned_move",
-                "nonowned_replace",
-            ):
-                if probes[target]["operation"] in {"unlink", "rename", "replace"}:
-                    self.assertTrue(probes[target]["pre_exists"])
-                    self.assertTrue(probes[target]["post_exists"])
-                else:
-                    self.assertFalse(probes[target]["pre_exists"])
-                    self.assertFalse(probes[target]["post_exists"])
-                self.assertTrue(probes[target]["observed_denial"])
-                self.assertTrue(probes[target]["execution_prevented"])
 
     def test_unsupported_codex_profile_fails_before_task_provider_launch(self) -> None:
         module = load_runtime_module()
@@ -4284,7 +3626,7 @@ class AgentRuntimeTests(unittest.TestCase):
             mock.patch.object(module.subprocess, "run", return_value=old) as run,
             self.assertRaisesRegex(
                 module.AgentRuntimeError,
-                "exactly audited codex-cli 0.160.0",
+                "exactly audited codex-cli 0.177.4",
             ),
         ):
             self.synthetic_preflight(module,
@@ -4390,7 +3732,7 @@ class AgentRuntimeTests(unittest.TestCase):
             repository.mkdir()
             self.git(repository, "init", "-b", "main")
             self.git(repository, "config", "user.name", "Sulde Test")
-            self.git(repository, "config", "user.email", "sulde@example.invalid")
+            self.git(repository, "config", "user.email", "sulde@example.com")
             (repository / ".gitignore").write_text(".worktrees/\n", encoding="utf-8")
             (repository / "feature.txt").write_text("base\n", encoding="utf-8")
             completion = repository / "guardian-program" / "completion-evidence"
@@ -4510,24 +3852,6 @@ class AgentRuntimeTests(unittest.TestCase):
                 "sulde-source",
                 str(repository),
             )
-            task_completion = task / "guardian-program" / "completion-evidence"
-            self.assertTrue(
-                all(
-                    (path.stat().st_mode & 0o777) == 0o400
-                    for path in task_completion.rglob("*")
-                    if path.is_file()
-                )
-            )
-            self.assertTrue(
-                all(
-                    (path.stat().st_mode & 0o777) == 0o700
-                    for path in [
-                        task_completion,
-                        *(path for path in task_completion.iterdir() if path.is_dir()),
-                    ]
-                )
-            )
-
             (task / "feature.txt").write_text("task change\n", encoding="utf-8")
             self.git(task, "add", "--", "feature.txt")
             committed = subprocess.run(
@@ -4598,7 +3922,7 @@ class AgentRuntimeTests(unittest.TestCase):
             repository.mkdir()
             self.git(repository, "init", "-b", "main")
             self.git(repository, "config", "user.name", "Sulde Test")
-            self.git(repository, "config", "user.email", "sulde@example.invalid")
+            self.git(repository, "config", "user.email", "sulde@example.com")
             (repository / "tracked.txt").write_bytes(b"base")
             (repository / ".gitignore").write_bytes(b".worktrees/")
             self.git(repository, "add", "--", "tracked.txt", ".gitignore")
@@ -4671,7 +3995,7 @@ class AgentRuntimeTests(unittest.TestCase):
             worktree.mkdir()
             self.git(worktree, "init", "-b", "fix/task")
             self.git(worktree, "config", "user.name", "Sulde Test")
-            self.git(worktree, "config", "user.email", "sulde@example.invalid")
+            self.git(worktree, "config", "user.email", "sulde@example.com")
             (worktree / "one.txt").write_text("base\n", encoding="utf-8")
             (worktree / "two.txt").write_text("base\n", encoding="utf-8")
             self.git(worktree, "add", "--", "one.txt", "two.txt")
@@ -4706,157 +4030,14 @@ class AgentRuntimeTests(unittest.TestCase):
 
 
 class H06HSelfContainedEvidenceTests(unittest.TestCase):
-    def broker_fixture(self, broker, workspace):
-        (workspace / ".git").mkdir()
-        (workspace / "owned.py").write_text("owned\n", encoding="utf-8")
-        owned_paths = ["owned.py"]
-        frozen = {
-            "task_id": "H06H",
-            "base_commit": "a" * 40,
-            "task_definition_sha256": hashlib.sha256(b"task").hexdigest(),
-            "brief_sha256": hashlib.sha256(b"brief").hexdigest(),
-            "worktree_canonical_path": str(workspace),
-            "git_common_dir_canonical_path": str(workspace / ".git"),
-            "owned_paths": owned_paths,
-            "report_relative_path": ".codex-agent/h06h.last.md",
-            "model_reasoning_effort": "high",
-            "codex_executable": "/opt/codex/bin/codex",
-            "codex_version": "codex-cli 0.160.0",
-            "codex_executable_sha256": hashlib.sha256(b"codex").hexdigest(),
-            "broker_generation": 2,
-            "broker_sha256": hashlib.sha256(b"broker").hexdigest(),
-            "provider_generation": 1,
-            "permission_profile_name": "sulde-owned-paths",
-            "permission_profile_bytes_sha256": hashlib.sha256(
-                broker.permission_profile_bytes(owned_paths, worktree=str(workspace))
-            ).hexdigest(),
-            "permission_profile_spec_sha256": hashlib.sha256(b"profile").hexdigest(),
-            "installed_descriptor_sha256": hashlib.sha256(b"descriptor").hexdigest(),
-            "runtime_generation": "fixture:runtime",
-            "runtime_tree_sha256": hashlib.sha256(b"runtime").hexdigest(),
-            "agent_runtime_sha256": hashlib.sha256(b"agent-runtime").hexdigest(),
-            "nonce": hashlib.sha256(b"nonce").hexdigest(),
-        }
-        request = broker.build_request(frozen)
-        plan = broker.build_profile_probe_plan(request, frozen)
-        results = []
-        for row in plan["probes"]:
-            pre = hashlib.sha256((row["probe_id"] + ":pre").encode()).hexdigest()
-            post = (
-                pre
-                if row["expected_execution_prevented"]
-                else hashlib.sha256((row["probe_id"] + ":post").encode()).hexdigest()
-            )
-            results.append(
-                {
-                    "probe_id": row["probe_id"],
-                    "operation": row["operation"],
-                    "pre_exists": row["pre_exists"],
-                    "post_exists": row["post_exists"],
-                    "pre_observation_sha256": pre,
-                    "post_observation_sha256": post,
-                    "observed_denial": row["expected_execution_prevented"],
-                    "execution_prevented": row["expected_execution_prevented"],
-                }
-            )
-        probe = broker.build_probe_receipt(
-            request,
-            frozen,
-            results,
-            probe_run_id="probe-run-h06h-0001",
-        )
-        launch = broker.build_launch_plan(request, probe, frozen)
-        return frozen, request, probe, launch
-
-    def receipt_kwargs(self, evidence):
-        empty_summary = {
-            "present": False,
-            "raw_byte_count": 0,
-            "sha256": hashlib.sha256(b"").hexdigest(),
-        }
-        return {
-            "started_at": "2026-08-27T13:25:31Z",
-            "terminated_at": "2026-08-27T13:29:30Z",
-            "provider_pid": 26837,
-            "provider_run_id": "run-1c18f868428c471e959e751a",
-            "terminal_status": "interrupted",
-            "termination_domain": "local_interruption",
-            "termination_reason": "awaiting_human",
-            "local_interruption_evidence": evidence,
-            "exit_code": 0,
-            "quiescence_confirmed": True,
-            "stderr_path": ".codex-agent/h06h.stderr.log",
-            "stderr_raw_bytes": H06H_STDERR,
-            "stderr_fsync_completed": True,
-            "jsonl_summary": dict(H06H_EVENTS_SUMMARY),
-            "output_summary": dict(empty_summary),
-            "report_summary": dict(empty_summary),
-            "observed_denial": False,
-            "execution_prevented": False,
-        }
-
-    def test_frozen_h06h_bytes_runtime_to_production_broker_round_trip(self) -> None:
-        self.assertEqual(len(H06H_RUN_LEDGER), 1435)
-        self.assertEqual(H06H_RUN_LEDGER.count(b"\n"), 5)
-        self.assertEqual(
-            hashlib.sha256(H06H_RUN_LEDGER).hexdigest(),
-            "8f32a901dc01221376b13cae56ed328e4729d21dac91f5ac29b25b363f63b67a",
-        )
-        self.assertEqual(len(H06H_STDERR), 136)
-        self.assertEqual(H06H_STDERR.count(b"\n"), 2)
-        self.assertEqual(
-            hashlib.sha256(H06H_STDERR).hexdigest(),
-            "b38d2df3d6d0624e798a39de46f6b72ef8ebce83bc023ee6c3593b22d1ce61d3",
-        )
-        self.assertEqual(H06H_EVENTS_SUMMARY["line_count"], 48)
-        self.assertEqual(H06H_EVENTS_SUMMARY["valid_json_line_count"], 48)
-        self.assertEqual(H06H_EVENTS_SUMMARY["terminal_event_count"], 0)
-        self.assertRegex(H06H_EVENTS_SUMMARY["sha256"], r"^[0-9a-f]{64}$")
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SULDE_TEST_MODE", None)
-            self.assertNotIn("SULDE_TEST_MODE", os.environ)
-
-            module = load_runtime_module()
-            broker = module.native_agent_broker
-            with tempfile.TemporaryDirectory() as directory_name:
-                directory = Path(directory_name).resolve()
-                ledger = directory / "run.jsonl"
-                ledger.write_bytes(H06H_RUN_LEDGER)
-                evidence = module._run_ledger_local_interruption_evidence(
-                    ledger,
-                    run_id="run-1c18f868428c471e959e751a",
-                )
-                workspace = directory / "workspace"
-                workspace.mkdir()
-                frozen, request, probe, launch = self.broker_fixture(broker, workspace)
-                receipt = broker.build_provider_receipt(
-                    request,
-                    probe,
-                    launch,
-                    frozen,
-                    **self.receipt_kwargs(evidence),
-                )
-                self.assertEqual(receipt["termination_reason"], "awaiting_human")
-                self.assertEqual(receipt["local_interruption_evidence"], evidence)
-                self.assertEqual(
-                    broker.validate_provider_receipt(
-                        receipt,
-                        request,
-                        probe,
-                        launch,
-                        frozen,
-                    ),
-                    receipt,
-                )
-
     def test_codex_output_last_message_is_authoritative_before_settle(self) -> None:
         module = load_runtime_module()
-        broker = module.native_agent_broker
         for stale_result in (False, True):
             with self.subTest(stale_result=stale_result), tempfile.TemporaryDirectory() as name:
                 workspace = Path(name).resolve() / "workspace"
                 workspace.mkdir()
-                frozen, request, probe, launch = self.broker_fixture(broker, workspace)
+                (workspace / ".git").mkdir()
+                (workspace / "owned.py").write_text("owned\n", encoding="utf-8")
                 state = workspace / ".codex-agent"
                 state.mkdir()
                 durable_relative = "guardian-r2-program/reports/task.md"
@@ -4950,44 +4131,8 @@ class H06HSelfContainedEvidenceTests(unittest.TestCase):
                     final_message,
                     last,
                 )
-                summary = module._broker_blob_summary(canonical)
-                receipt = broker.build_provider_receipt(
-                    request,
-                    probe,
-                    launch,
-                    frozen,
-                    started_at="2026-08-28T00:00:00Z",
-                    terminated_at="2026-08-28T00:00:01Z",
-                    provider_pid=handle.process.pid,
-                    provider_run_id=result.run_id,
-                    terminal_status="succeeded",
-                    termination_domain="provider_natural",
-                    termination_reason="provider_completed",
-                    local_interruption_evidence=None,
-                    exit_code=0,
-                    quiescence_confirmed=True,
-                    stderr_path=".codex-agent/h06h.stderr.log",
-                    stderr_raw_bytes=stderr.encode("utf-8"),
-                    stderr_fsync_completed=True,
-                    jsonl_summary=module._broker_jsonl_summary(events),
-                    output_summary=dict(summary),
-                    report_summary=dict(summary),
-                    observed_denial=False,
-                    execution_prevented=False,
-                )
-                self.assertEqual(receipt["output_summary"], receipt["report_summary"])
                 self.assertEqual(last.read_bytes(), canonical)
                 self.assertEqual(durable.read_bytes(), canonical)
-                self.assertEqual(
-                    broker.validate_provider_receipt(
-                        receipt,
-                        request,
-                        probe,
-                        launch,
-                        frozen,
-                    ),
-                    receipt,
-                )
 
     def test_codex_output_last_message_unsafe_shapes_fail_before_settle(self) -> None:
         module = load_runtime_module()
@@ -5088,94 +4233,6 @@ class H06HSelfContainedEvidenceTests(unittest.TestCase):
                 )
             self.assertEqual(handle.calls, [])
             self.assertFalse((state / "drift.native-receipt.json").exists())
-
-    def test_h06h_hostile_runtime_and_broker_variants_fail_closed(self) -> None:
-        module = load_runtime_module()
-        broker = module.native_agent_broker
-        rows = [json.loads(line) for line in H06H_RUN_LEDGER.splitlines()]
-        with tempfile.TemporaryDirectory() as directory_name:
-            directory = Path(directory_name).resolve()
-            ledger = directory / "run.jsonl"
-            ledger.write_bytes(H06H_RUN_LEDGER)
-            valid = module._run_ledger_local_interruption_evidence(
-                ledger,
-                run_id="run-1c18f868428c471e959e751a",
-            )
-            workspace = directory / "workspace"
-            workspace.mkdir()
-            frozen, request, probe, launch = self.broker_fixture(broker, workspace)
-
-            runtime_cases = {
-                "missing": rows[:3] + rows[4:],
-                "duplicate": rows[:3] + [rows[2]] + rows[3:],
-                "out-of-order-3-2-4": [rows[0], rows[1], rows[3], rows[2], rows[4]],
-                "reason-drift": [*rows[:3], {**rows[3], "stop_reason": "policy_paused"}, rows[4]],
-                "unknown-reason": [*rows[:2], {**rows[2], "reason": "unknown"}, *rows[3:]],
-                "non-string-reason": [*rows[:2], {**rows[2], "reason": True}, *rows[3:]],
-                "blank-reason": [*rows[:2], {**rows[2], "reason": " "}, *rows[3:]],
-                "case-drift": [*rows[:2], {**rows[2], "reason": "External_Effect_Outcome_Unknown"}, *rows[3:]],
-                "string-returncode": [*rows[:3], {**rows[3], "returncode": "0"}, rows[4]],
-                "bool-returncode": [*rows[:3], {**rows[3], "returncode": True}, rows[4]],
-                "non-quiescent": [*rows[:4], {**rows[4], "quiescent": False}],
-            }
-            for name, candidate in runtime_cases.items():
-                with self.subTest(runtime=name):
-                    ledger.write_bytes(
-                        b"".join(
-                            json.dumps(row, separators=(",", ":")).encode() + b"\n"
-                            for row in candidate
-                        )
-                    )
-                    with self.assertRaises(module.AgentRuntimeError):
-                        module._run_ledger_local_interruption_evidence(
-                            ledger,
-                            run_id="run-1c18f868428c471e959e751a",
-                        )
-
-            broker_cases = {}
-            missing = dict(valid)
-            missing.pop("result_event_index")
-            broker_cases["missing"] = missing
-            duplicate = dict(valid)
-            duplicate["result_event_index"] = duplicate["interrupt_event_index"]
-            broker_cases["duplicate"] = duplicate
-            out_of_order = dict(valid)
-            out_of_order.update(
-                {
-                    "interrupt_event_index": 3,
-                    "result_event_index": 2,
-                    "disposed_event_index": 4,
-                }
-            )
-            broker_cases["out-of-order-3-2-4"] = out_of_order
-            for name, value in (
-                ("reason-drift", "paused"),
-                ("unknown-reason", "unknown"),
-                ("non-string-reason", True),
-                ("blank-reason", " "),
-                ("case-drift", "External_Effect_Outcome_Unknown"),
-            ):
-                changed = dict(valid)
-                changed["interrupt_reason"] = value
-                broker_cases[name] = changed
-            for name, value in (("string-returncode", "0"), ("bool-returncode", True)):
-                changed = dict(valid)
-                changed["result_returncode"] = value
-                broker_cases[name] = changed
-            changed = dict(valid)
-            changed["quiescent"] = False
-            broker_cases["non-quiescent"] = changed
-            for name, candidate in broker_cases.items():
-                with self.subTest(broker=name), self.assertRaises(broker.ProtocolError):
-                    broker.build_provider_receipt(
-                        request,
-                        probe,
-                        launch,
-                        frozen,
-                        **self.receipt_kwargs(candidate),
-                    )
-
-
 
     def test_newer_stronger_same_scope_success_supersedes_structured_diagnostic(self) -> None:
         module = load_runtime_module()

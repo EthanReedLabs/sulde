@@ -11,11 +11,157 @@ All notable changes to sulde-cc are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
-- Adopt the MIT License for current project-owned source. Align Claude Code and Codex
-  plugin metadata, notices, contribution terms, and English/Chinese documentation;
-  preserve third-party terms and historical release records.
-- Restore the public Hook launcher routes and align `VERSION` with the Claude plugin's
-  `0.8.11` source version so `sulde doctor --strict` can verify a consistent checkout.
+## [0.13.7] - 2026-12-25
+
+- **新型宿主信封剥离与短审批口令零注入放行（`B-18.1`）** — 在 `sulde/advisory/host_envelope.py`、`hooks/lib/prompt_noise.py`、`sulde/advisory/problem_triage.py`、`scripts/kb/execution_method.py`、`hooks/lib/agy_adapter.py` 与 `hooks/user_prompt_submit.py` 补齐 `──── From: STRUCTWORKER_* ... ────` 结构化回调、`[Orca sent ...]` 自动化信封及边缘锚定 `> Replying to the earlier message from ...` 引用块剥离；新增纯零 I/O `is_short_approval_or_continuation()`，使 `方案 A` / `A` / `确认` / `继续` / `按照建议来实施` 等纯短审批/继续口令在 `PreInvocation` / `UserPromptSubmit` 零注入直接放行，消除短口令回合 ~700 字符分诊样板与误召。
+- **KB 毫秒级 FTS5 快路径、跨栈目录强过滤与同会话冷却窗口（`B-18.2`）** — 在 `hooks/lib/kb_recall.py` 与 `hooks/lib/stack_affinity.py` 将默认 `auto` 模式切换为进程内纯 SQLite FTS5 毫秒快路径（保留 `SULDE_KB_RECALL_MODE=cli_hybrid` 与 `v2` 正反例路由边界）；扩展非移动端项目对 `01-Android*` / `02-iOS-TCA*` / `06-HarmonyOS*` / `platform-kb/mobile-android-ios/` 等跨栈案例目录的强过滤并保持 `ap-0264..0269` 正向召回；新增 `kb_cooldowns` 同会话冷却窗口并保留 `session-recall` 既有 `mem:*` 键，抑制 `work-model/task-schema-v3` 重复刷屏。
+- **`[sulde-mem]` 当前项目强加权与已结案/过时故障时间衰减（`B-18.3`）** — 在 `hooks/lib/mem_recall_filter.py` 新增 `compute_memory_rank_multiplier()` 并接入 `hooks/lib/mem_recall.py` 与 `hooks/lib/mem_recall_ipc.py` 毫秒级快路径：提高当前 `cwd/repo` 同项目记忆排序权重，对超过 14 天的已结案故障陈述与历史提问施加平滑时间衰减，豁免 `summary` 与长期规则约束。
+- **`host-capabilities.jsonl` 规范化能力指纹哈希去重（`B-18.4`）** — 在 `scripts/kb/host_capabilities.py` 新增 `capability_fingerprint()` 与 O(1) 尾部健康探测 `_last_observation_state()`，仅在宿主能力指纹变化、刷新窗口到期、`Stop` 回合边界切换或日志为空/损坏时追加写入，根治 24h 重复能力快照磁盘/IO 膨胀；同步将全部 6 处发行版本清单收敛至 `0.13.7`。
+
+## [0.13.6] - 2026-12-21
+
+- **发行包装器子进程转发与封签运行时根自动解析修复（`P1-1`）** — 将 `scripts/release/configure-global.py::_forward_to_kb_configure()` 由进程内 `sulde.loader.load_module()` 改为零字节码子进程转发（`python -B scripts/kb/configure-global.py` 并置位 `PYTHONDONTWRITEBYTECODE=1`），消除 `load_module` 剥离 `scripts/kb` 路径导致惰性导入 `sulde_paths` 抛出 `ModuleNotFoundError` 的缺陷；新增 `_resolve_forwarded_plugin_root()` 在未显式传入 `--check-templates`/`--source-root` 且未预设 `SULDE_PLUGIN_ROOT` 时（并尊重 `SULDE_TEST_MODE=1` 隔离），从 `deployment-generation.json` 校验并解析无符号链接/重解析点祖先的有效 `runtime_root` 传入 `SULDE_PLUGIN_ROOT`，使实机 `--check --target all` / `--check --target agy` 与已封签运行时对齐；同步在 `tests/test_b17_upgrade_proof.py` 补充零 mock 子进程转发与 `runtime_root` 回归测试。
+- **黄金回放裁判 Windows 检出规范 LF 字节锁定（`P2-1`）** — 在 `.gitattributes` 追加 `tests/golden_replay/*.json text eol=lf` 与 `tests/golden_replay/replay_runner.py text eol=lf`，避免 Windows `core.autocrlf=true` 检出破坏 `tests/golden_replay/MANIFEST.json` 锁定的规范 LF SHA-256 摘要；保持 `codex-cli 0.177.4` 契约不变，将全部 6 处发行版本清单收敛至 `0.13.6`。
+
+## [0.13.5] - 2026-12-15
+
+- **反作弊 AI 评估与审查原语、验证分类 §9 与反模式 `ap-0263`（`B-16`）** — 新增纯 stdlib、零模型耦合的 `sulde/advisory/ai_eval_qa.py`（提供盲探针防泄漏、指针/源码落地证据绑定与提示线索偏置检出），在 `spec/verification-taxonomy.md` 新增 §9 反作弊 AI 质量保障契约并同步更新 `skills/dev/code-review/SKILL.md` 与 `skills/coordinator/multi-source-review/SKILL.md`，沉淀 `ap-0263` 反模式条目及知识库索引与 `tests/test_b16_ai_eval_qa.py` 离线回归。
+- **反负升级 4D Pareto 净收益门禁、低采纳淘汰棘轮与原子封签回滚（`B-17`）** — 新增 `sulde-upgrade-proof` CLI（`sulde/advisory/upgrade_proof.py`、`sulde/advisory/upgrade_proof_probes.py`、`sulde/cli/upgrade_proof.py`）与 `spec/self-evolution-governance.md` 升级门禁契约：基于 SHA-256 锁定且只读校验的黄金回放裁判执行多轮对照压测，从质量（FP/Recall）、字符预算、延迟与自检能力四维执行 Pareto 净收益判定（识别 `NET_POSITIVE`、`NEUTRAL_NO_LIFT` 与 `NEGATIVE_REGRESSION`），并基于只读脱敏遥测输出低采纳噪声淘汰候选清单；新增 `sulde/advisory/sealed_rollback.py` 与 `scripts/release/configure-global.py`（`--snapshot-prev` / `--rollback`），实现四端发行目标与 `host-features.json` 的 SHA-256 封签快照与原子回滚。
+- **SemVer `+codex` 构造元数据回退排序修复与发行清单收敛（`P2-3`）** — 修复 `scripts/release/configure-global.py::_version_key` 在提取点分段首部整数的同时解析 `+codex.<timestamp>` 构造数值令牌并以目录名确定性破平，确保 `0.13.10+codex... > 0.13.5+codex... > 0.13.4+codex... > 0.13.4`，并将默认 `--snapshot-dir` 统一对齐为 `<sulde-home>/rollback-snapshots`；保持 `codex-cli 0.177.4` 契约不变，将全部 6 处发行版本清单收敛至 `0.13.5`。
+
+## [0.13.4] - 2026-12-14
+
+- **`codex-cli 0.177.4` 正式契约审计与多端热升级就绪** — 基于实机三项只读契约实证（`--help` / `exec --help` / `app-server --help` 规范化帮助面、`--strict-config` 权限 profile 与 `hooks.PreToolUse` 解析、`app-server --strict-config --listen stdio://` `initialize` 握手），在 `scripts/kb/codex_cli_contract.py` 将受审目标升级为 `AUDITED_CODEX_VERSION = "codex-cli 0.177.4"` 并追加至 `AUDITED_ROLLOUT_VERSIONS`（完整保留 `0.166.0`–`0.172.0` 历史执行观测可读性），同步更新安装器 AST 演进账本与契约/打包/Windows 传输回归测试，统一将全部 6 处发行清单收敛至 `0.13.4` 以支持 `Python` / `Codex` / `Claude Code` / `Antigravity (agy)` 四端零中断热升级与差异化原生派单开关激活。
+
+## [0.13.3] - 2026-12-14
+
+- **三层原生派单差异化开关与跨宿主零损耗停泊（`B-15`）** — 新增纯 stdlib、零第三方依赖、亚毫秒（`<= 1ms`）策略解析器 `sulde/advisory/dispatch_toggle.py`（严格遵循 `SULDE_TASK_DISPATCH` > 项目 `.sulde-config.yaml` `features.task_dispatch` > `<SULDE_HOME>/host-features.json` `hosts.<provider>.task_dispatch` 默认 `true` 三层优先级，内置词法路径符号链接/Windows 目录联接 `mklink /J` 拒止、损坏文件 `.corrupt.bak` 回退与有界读写，并将 29 个 Skill 严格划分为 8 个派单 Skill 与 21 个保留 Skill）。
+- **三宿主差异化启停、全局规则段裁剪与热升级持久化** — `scripts/kb/configure-global.py` 新增 `--target {claude,codex,agy,all} --task-dispatch {on,off,status}`，先跨全部目标执行只读预检（Codex 封印摘要校验、插件根合法性、托管规则篡改检测与 AGY 24KB 上限）再落盘且最后写 `host-features.json`（篡改拒止零副作用）；关闭时无损停泊 8 个派单 Skill 至 `<plugin_root>/disabled-skills/**/SKILL.md.disabled`、原子重封 Codex `deployment-generation.json` 与 Claude 双根并同步裁剪全局规则 `<!-- sulde:task-dispatch:begin/end -->` 段（保留有效 `sha256` 标记及监督/工程不变量/宿主独立/记忆段落）；`scripts/release/stage_plugin.py` 与三端安装器（`install_{agy,codex,claude}_plugin.py`）支持 `--task-dispatch {auto,on,off}`（默认 `auto` 仅读 Layer-3 `host-features.json` 防热升级回弹，且 `install_agy_plugin.py` 保持预打包 `artifact_root` 不可变）。
+- **Hook 静默分流、派单入口诊断与只读状态投影** — `hooks/lib/skill_trigger.py` 在派单关闭时静默抑制派单 Skill 触发并 100% 保留知识库/记忆/7 类分诊/安全提示/代码审查/意图守护（严守 `advisory-v1` 零执行否决权）；`scripts/kb/model-dispatch.py`、`sulde/advisory/worker_brief.py` 与 `scripts/kb/agent-runtime.py`（`provision`/`run`）输出结构化 `task_dispatch_disabled` 诊断与按层重开指引（保留 `verify`/`commit`/`merge` 避免在途 worktree 孤立）；`scripts/kb/sulde-status.py` 新增约 215B 只读 `task_dispatch` 投影且不影响 `ok`/`warn` 健康态。
+
+## [0.13.2] - 2026-12-13
+
+- **记忆入库净化、KB FTS5 快路径、问题水位线与精简 Worker 简报（`B-10`）** — 新增纯零 I/O `tools/kb-index/memory_ingest_hygiene.py` 并在 `hooks/lib/mem_capture.py`、`scripts/kb/agy-harvest.py`、`scripts/kb/codex-harvest.py` 与 `hooks/lib/mem_recall_filter.py` 贯通入库信封剥离、空正文/旁白过滤、历史污染行屏蔽与 30 分钟清洗哈希去重；在 `hooks/lib/kb_recall.py` 引入只读 SQLite FTS5 快路径，在 `scripts/kb/life_problem_view.py` 落地问题水位线机制，并将派单 `worker-brief` 模板压缩至 `<= 400` 字符。
+- **双层影子注入遥测与三宿主安全防护发现（`B-11` + L3 包装器解包加固）** — 新增纯 stdlib、零 I/O 的 `sulde/advisory/shadow_injection_telemetry.py`（L1 隐写/伪造标签/越狱检测与随机 nonce Spotlighting、L2 POSIX/PowerShell 双语法只读命令 fail-closed 分类、L3 受保护目录/非回环外联/未带 `--ignore-scripts` 包安装检测，且对 `env`/`command`/`time`/`nice`/`timeout` 等包装器与复合多阶段命令无短路完整解包），严守 `advisory-v1` 零工具执行否决权与零宿主模型耦合；新增 `spec/agent-injection-defense.md`、三宿主统一发现的 `skills/agent-security/SKILL.md`、`sulde/advisory/agent_security_hint.py` 与 `ap-0259..ap-0261`，并将影子遥测只读摘要接入 `sulde-status --json --read-only`。
+- **Ring 1 反自欺黄金回放裁判与严格只读自演进审计（`B-12` Phase E1）** — 新增 SHA-256 锁定清单的 Ring 1 `tests/golden_replay/` 黄金回放裁判（验证 `fp_rate`、`positive_recall` 与 `anti_goodhart=3/3`），新增严格只读零写入的 `sulde/advisory/evo_audit.py`、`sulde/cli/evo_audit.py`（`sulde-evo-audit` CLI 入口）与活契约规范 `spec/self-evolution-governance.md`（`execution_authority="none_advisory_v1"`、`model_coupling="none_external_only"`）。
+- **Prune-on-Fix 反 AI 拙劣代码门禁与 Windows 钩子/审计性能修复（`B-13` + `Evo-T3`）** — 新增跨语言 AST + 词法扫描器 `sulde/hygiene/anti_slop.py`（`--anti-slop` 并纳入 `sulde-hygiene` `--ratchet` 默认包）与反模式 `ap-0262`（可执行 `test_net_loc <= prod_net_loc * 1.2` 与 Revert-Must-Fail 契约），并修复 Windows 钩子与 `sulde-evo-audit` 性能瓶颈与跨项目标签归因。
+- **线上观测缺口收口与 `Orca restarted.` 边界剥离（`B-14` + `B-14.1`）** — 在 `sulde/advisory/host_envelope.py` 与 `hooks/lib/prompt_noise.py` 落地按发送方分流的 box-mail 剥离（`ORCA:*` 全剥离、`TERM_*` 保留正文并移除尾注）及 290 字符 `Orca restarted.` 边界锚定首尾剥离（支持零换行粘连与围栏保护 `not _inside_open_fence`，正文与围栏内摘录逐字节保留）；在 `scripts/kb/task_issue_delivery.py` 对只读工具失败输出“只读调用未产生写入副作用”并抑制写回放告警，同时保留写/Shell 失败保护；压缩常规 `PreInvocation` 上限至 `<= 900` 字符并优化 `--read-only` 状态查询至 `< 1s` 档位。
+
+## [0.13.1] - 2026-12-03
+
+- **宿主系统信封全链路 O(N) 剥离与防误伤净化（`sulde/advisory/host_envelope.py`）** — 新增纯 stdlib、零 I/O 边界锚定解析器 `strip_host_envelope()`（仅剥离首尾已知 `[Orca: ...]`、`[Orca rules update: ...]`、`[Your SOUL.md ...]`、`[Your MEMORY.md ...]`、`[Your memory/...]`、`[Since your last message: ...]`、`[System notification - not user input]`、紧邻配对 `<<<...>>>` 及 `<ADDITIONAL_METADATA>`，正文 `[ERROR]`、`arr[0]`、堆栈与用户引用 100% 逐字节保留；纯信封静默返回空串），统一接入 `PreInvocation`（`hooks/lib/agy_adapter.py`、`hooks/lib/agy_dedup.py`）、`hooks/user_prompt_submit.py`、`hooks/lib/prompt_noise.py`（保留子集拷贝顶层回退）、`hooks/lib/mem_recall_filter.py`、`hooks/lib/kb_recall.py`、`hooks/lib/mem_recall.py`（日志记录剥离后 `query_head`）、`sulde/advisory/problem_triage.py` 与 `scripts/kb/execution_method.py`（所有入口均先剥离信封再截断 `[:8192]`，`execution_method_prompt()` 保持 `< 1500 B`）。
+- **`sulde-status` 摘要瘦身（`< 32 KB`）、并行极速化（`< 2.0s`）与 `hooks` 稳态回绕语义** — 在 `scripts/kb/life_problem_view.py`、`scripts/kb/life_health.py` 与 `scripts/kb/sulde-status.py` 新增默认紧凑摘要视图（`--verbose` 恢复全量明细、顶层键 100% 一致，默认体积压缩 `94.1%` 至 `< 32 KB`）与 `hooks.ring_state="wrapped_idle"` / `active_congestion=false` 区分稳态回绕与实时拥塞；并在 `scripts/kb/sulde-status.py`、`scripts/kb/operational_readiness.py`（只读 COM `Schedule.Service` 主路径 + `Get-ScheduledTask`/`Get-ScheduledTaskInfo` 回退）、`scripts/kb/launcher_contract.py`（剪枝 `os.walk` + 批读并发哈希，保留 100% symlink/`.git`/`__pycache__`/`.pyc` 校验）与 `scripts/kb/freshness_health.py` 实现无降级并行化，将 `sulde-status --json --read-only` 从 `4.758s / 488 KB` 降至 `~1.44s / ~28.6 KB`。
+- **全局 CLI 裸跑 100% 零 `.pyc` 包装（`sulde_no_bytecode.pth` + `setup.py`）** — 在 `sulde/__init__.py` 置位 `sys.dont_write_bytecode = True` 的同时，通过 `setup.py` 将作用域限定的 1 行 `sulde_no_bytecode.pth`（防空 `sys.argv`、仅拦截 `sulde*` 入口且尊重 `SULDE_ALLOW_BYTECODE=1`）打入 wheel `site-packages/`，彻底消除 CPython 首次编译 `__init__.py` 写入 `.pyc` 的时序缺口且不影响非 Sulde Python 进程。
+- **后台批量向量嵌入 SQLite 锁分离与 `SULDE_EMBED_THREADS` CPU 限流** — `tools/kb-index/memory.py` 将 ONNX 向量物化与分词预计算移出 SQLite 写事务后以 4 条 `executemany` 毫秒提交，并新增 `_model(..., threads=...)` 缓存键隔离与 `TypeError` 兼容降级；`tools/kb-index/memory_freshness.py` 新增 `yield_seconds=0.05` 与 `resolve_embed_threads()`（默认 `2` 核上限、支持 `SULDE_EMBED_THREADS` 覆盖并钳位 `1..16`、非法值安全回退 `2`、`OMP_NUM_THREADS` `setdefault`），根治批量保鲜期间对并发业务会话检索的锁与 CPU 争用。
+
+## [0.13.0] - 2026-12-02
+
+- **原生 7 层工程验证分类体系与多 Worker 接缝剪枝规划器（`sulde-verification-taxonomy-v1`）** — 新增纯 stdlib、零 I/O 核心引擎 `sulde/advisory/verification_taxonomy.py` 与活契约规范 `spec/verification-taxonomy.md`（同步注册至 `scripts/release/stage_plugin.py` `CLAUDE_FILES` 与 `RUNTIME_FILES`，覆盖三宿主全 6 树），确立 `V1–V7` 与 7 类问题定性（`①–⑦`）的 1:1 确定性对偶矩阵（支持 `e2e_surface="headless"` 确定性剪枝 `V5` 并保留 `V3`）、多 Worker `S1` 单体快测（`V1+V2`）与 `S2` 接缝联测（`V3+`）路径前缀重叠及 `exports ∩ consumes` 自动接缝推导，以及 `S3` 干净上下文只读独立审计五件套硬证据与 4 条 P0 否决红线（`fake_mock_for_v3_seam`、`missed_systemic_verification_layer`、`tampered_assertion_or_dom_green`、`sensitive_data_or_pii_leak`），严守 `advisory-v1` 零工具执行否决权且保持 `sulde-mem-recall-ipc-v1` 零破坏。
+- **100% 零模型耦合守卫（`model_selection_owner: "external_host_or_orchestrator"`）** — Sulde 自身代码、Schema、`spec/` 与 `skills/` 不嵌入任何具体模型名、默认模型字段或白名单，并内置 10 键 `FORBIDDEN_MODEL_KEYS` 递归防环拦截器（`reject_forbidden_model_keys`），确保模型选择完全归属外部宿主或编排层；同步清除 `skills/coordinator/handoff-code-review/SKILL.md` 历史模型词残留。
+- **分诊、验证计划与方法论入口协同** — 在 `sulde/advisory/problem_triage.py` 集成紧凑选测提示（`render_compact_cue <= 92` 字符、最坏 7 类+拓扑总提示 `<= 480` 字符并保留双规范引用）；在 `scripts/kb/verification_plan.py` 接入 opt-in `verification_taxonomy`、`plan_taxonomy()`、无条件禁键与伪造键 fail-closed 守卫、`changed_paths` 浅拷贝转发、`upgrade_boundary_stale -> V4+V6` 及 `python -S` 独立兼容；在 `scripts/kb/execution_method.py` 恢复 `execution_method_prompt()` 至 `1498 B < 1500 B` 并在 `execution_method_reference()` 保留双规范锚点；在 `scripts/kb/engineering_entry.py` 更新 `verification-plan` 默认预算桶且保持 `_identity()` 不变。
+- **规范、Skills 同步与跨平台全接缝回归** — 同步更新 `spec/task-authoring.md`、`spec/verification-plan.md` 与 5 份审查/派单类 Skills（`code-review`、`handoff-code-review`、`multi-source-review`、`dispatch-parallel-task`、`writing-task-md`），新增 `tests/test_v0130_verification_taxonomy.py` 与 `tests/test_v0130_specs_and_skills_contract.py`（`SULDE_REQUIRE_V3_SEAM=1` 真实代码↔规范对账）。
+
+## [0.12.1] - 2026-12-02
+
+- **空候选 `主动复用辅助` 静默与反自欺回归** — `scripts/kb/reuse_advice.py::_prompt_context()` 保留跨轮次 epoch 失效后，对无 focus/符号或 `candidates == 0` 的提示直接静默返回 `""`，消除短回复（如 `"方案B"`）、派单轮次及只读子代理空模板误报，同时完整保留 `PreToolUse` 写入边界与 `candidates >= 1` 真实编码提示（FP `0% < 5%`、TP `100% >= 95%`）。
+- **`kb` 召回 `platform=None` 跨平台排除与 Monorepo 栈识别** — `hooks/lib/stack_affinity.py` 扩展 symlink/reparse 安全的 1 层 monorepo 子目录检测（`frontend/backend/web/server/client/api/app/packages`）及 `exclude_unknown_platform_kb`，`hooks/lib/kb_recall.py` 对 `detected_platform is None` 默认排除 `platform-kb/{harmony,ios,android,flutter}/*`，显式端词或移动端项目仍正常命中。
+- **`mem-adoption-health` `suppressed_empty` 精细归因** — `hooks/lib/mem_capture.py` 基于 `_recall_log.VALID_DROP_REASONS` 单一事实源将合法抑制空注入归因为 `skip_reason="suppressed_empty"`（与异常 `empty_or_invalid_injected` 分离），`scripts/kb/event_observer.py` 同步零净行放行（`event_contract_violations == 0`）。
+- **三宿主 `kb skipped` `session_id` 100% 透传加固** — `hooks/lib/session_identity.py`、`hooks/user_prompt_submit.py` 与 `hooks/lib/mem_capture.py` 统一支持嵌套 `session`/`metadata` 与 `CLAUDE_CONVERSATION_ID`/`CLAUDE_CODE_SESSION_ID`（保留通用 `transcript.jsonl` 拒造），且不就地修改 `optional_context(payload)` 或覆盖跨事件裸 `session_id`。
+- **`[sulde-kb-cli]` UTC ISO-8601 时间戳统一** — `hooks/lib/kb_cli.py::_append_diagnostic()` 与 `hooks/lib/kb_freshness.py::_trace()` 统一补齐 UTC ISO-8601 前缀。
+- **Codex 畸形/截断 JSONL 单行弹性跳过与行首偏移定位** — `hooks/lib/mem_capture.py` 与 `scripts/kb/codex-harvest.py` 隔离单行非法 UTF-8、截断 JSON、非 dict JSON、超长错误行及畸形 `response_item` 而不回滚其余有效行，统一输出行首字节偏移 `offset`、有界无原文 `skipped_lines` 定位器、`source_host` 及独立 `trailing_incomplete_lines` 计数。
+
+## [0.12.0] - 2026-12-01
+
+- **记忆召回降噪、自回声过滤与预算装配闭环（P3-1a）** — 新增纯叶子模块 `hooks/lib/mem_recall_filter.py` 并在 `hooks/lib/mem_recall.py`、`hooks/lib/agy_dedup.py` 与 `hooks/lib/agy_adapter.py` 接入监控/巡检/派单抑制门禁（`drop_reason="readonly_suppressed"`）、Orca 编排信封剥离（`strip_orchestration_envelope`）、自回声候选过滤（`is_self_echo_candidate`）、紧凑 `[sulde-mem]` 格式与校准后的 `720` 字符召回预算（`DEFAULT_PRE_INVOCATION_RECALL_MAX_CHARS = 720`），并在落账与会话去重前按动态 `mem_budget` 装配（预算耗尽显式落账 `drop_reason="budget_exceeded"`），彻底消除 `[sulde-truncated]` 截断与 `recall-log.jsonl` 幽灵 ID。
+- **监控/只读轮次遥测自引用降噪（P3-1b）** — 在共享意图分类单一事实源 `hooks/lib/prompt_noise.py` 剥离 Sulde 遥测标签自引用并锁定 `_STRICT_ENVELOPE_RE` 优先级，消除监控采样与只读巡检轮次因提及 `"主动复用辅助"` / `"复用候选"` 触发的空候选 `[Sulde 主动复用辅助]` 误报。
+- **三宿主 `session_identity` 统一回退补齐非 AGY `kb` `skipped` 元数据（P3-2）** — 在 `hooks/lib/session_identity.py` 统一 Claude/Codex/AGY 载荷、`CLAUDE_SESSION_ID`/`CODEX_THREAD_ID`/`ANTIGRAVITY_CONVERSATION_ID` 环境变量与非通用 `transcript_path` 文件名回退（`resolve_payload_session_identity`），并接入 `hooks/lib/kb_recall.py` 与 `hooks/lib/mem_recall.py`，消除非 AGY `kb` `skipped` 行的 `source_host`/`session_id` 归因缺失。
+- **`sulde-mem-recall-ipc-v1` 连续 2/2 版本冻结、`Pre#2` 毫秒回归与隔离新鲜度验证（P3-3）** — 连续两版零破坏冻结 `sulde-mem-recall-ipc-v1`（`hooks/lib/mem_recall_ipc.py`）与 `hooks/lib/recall_log.py`（0 diff），新增 `docs/adr-v0120-p3-mem-budget-readonly-precision.md` 与 `tests/test_v0120_p3_mem_budget_readonly_precision.py` 覆盖双指标反自欺门禁、`invoke_subagent` `Pre#2` 毫秒级 `fast_fts` 零截断回归与隔离有界新鲜度校验。
+
+## [0.11.0] - 2026-12-01
+
+- **记忆召回版本化 JSON-IPC 与只读 SQLite FTS5/BM25 快路径（P2-MemTimeout）** — 新增纯叶子模块 `hooks/lib/mem_recall_ipc.py`（定义 `sulde-mem-recall-ipc-v1` 版本化 JSON-IPC 契约，经 `sulde.storage.routing` 严格遵守 SQLite/Postgres 路由）并在 `hooks/lib/mem_recall.py` 接入 `ipc_warm`（本地回环可选热端点）→ `fast_fts`（进程内只读 SQLite `?mode=ro` + `PRAGMA query_only=ON` FTS5/BM25 零 ONNX/reranker 快路径）→ `fallback_cli` 级联降级，消除 Hook 5s 预算窗口内冷启子进程导致的 `cli_timeout`。
+- **精准召回 2.0、工作区技术栈亲和度与 `kb` 召回归因补全（P2-Precision2）** — 在 `hooks/lib/prompt_noise.py` 新增监控/巡检/派单/回调伪编码提示过滤（`drop_reason="readonly_suppressed"`），在 `hooks/lib/stack_affinity.py` 与 `hooks/lib/kb_recall.py` 接入工作区技术栈亲和度过滤（非移动端仓库屏蔽跨栈移动端文档噪声并显式落账 `drop_reason="cross_stack_filtered"`，显式点名目标平台时保留召回），并在 `hooks/lib/recall_log.py` 为 `kb` 召回记录补齐 `session_id` 与 `source_host` 归因。
+- **AGY `/swarm` 零 Hook 宿主边界治理（P2-R6）** — 新增 `scripts/kb/telemetry_boundary.py` 并在 `scripts/kb/session_telemetry_audit.py` 中将 AGY `/swarm` Worker 的宿主零 Hook 架构边界与可 Hook 会话覆盖率单列隔离（`hook_capable_coverage`），同时显式度量并报告静态规则回退覆盖。
+- **记忆/知识库新鲜度治理与有界增量向量补全（P2-R7）** — 新增 `tools/kb-index/memory_freshness.py` 与 `scripts/kb/freshness_health.py`，并在 `scripts/kb/event_observer_fmt.py`、`scripts/kb/sulde-status.py` 与 `hooks/lib/kb_cli.py` 接入 `role_balance` 角色失衡诊断、区分有意禁用计划任务与真实刷新失败（`stale_scheduler_intentionally_disabled` vs `stale_refresh_failed`），以及有界、可中断、幂等的增量向量补全命令 `mem-embed-batch`。
+- **离线反自欺评估契约与对抗盲测（P2-AntiSelfDeception）** — 新增 `spec/anti-self-deception-eval.md`（`sulde-anti-self-deception-eval-v1`）、`docs/adr-v0110-p2-mem-ipc-precision-governance.md` 与离线测试集 `tests/test_anti_self_deception_eval.py`、`tests/test_v0110_p2_mem_ipc_and_r7.py`、`tests/test_v0110_p2_precision_and_r6.py`，以零付费 LLM 双指标同步门槛（FP 上限 + TP/命中率下限 + 退化桩反证）与 5 项盲测对抗探针防止单指标刷分自欺。
+
+## [0.10.9] - 2026-12-01
+
+- **Windows `LIVE_SESSION_BRIDGE_FILES` 显式事务迁移协议与回滚加固（P1 Windows Bridge Protocol）** — 新增架构决策记录 `docs/adr-windows-bridge-migration-protocol.md` 与纯叶子实现 `scripts/release/windows_bridge_migration.py`，并在 `scripts/release/install_codex_plugin.py` 与 `scripts/release/install_transaction_journal.py` 接入显式事务化桥接迁移闭环：以不可变前驱 SHA-256 清单与实时 `os.scandir` 校验对重解析点（reparse point）/符号链接、硬链接、字节码残留（`__pycache__`/`.pyc`）及非桥接文件漂移执行 fail-closed 拦截；通过同卷外部暂存替换与真实 Win32 `CreateFileW`/`FlushFileBuffers` 及 POSIX `O_DIRECTORY`+`fsync` 刷盘保障落盘持久性；在事务日志恢复路径实现多代 `_recover_transaction` 与 `registry_repaired` 二次恢复语义，并引入 Windows 句柄安全的原地镜像 `mirror_directory_in_place`；提供 `--bridge-migration-policy {strict-manifest,deny}` 策略开关与只读零写 `--dry-run` 迁移预览，同步新增 `tests/test_windows_bridge_migration_protocol.py` 并更新 `tests/test_windows_install_flow.py`，完整覆盖 13 代演进、故障注入回滚与 NTFS junction 场景回归。
+
+## [0.10.8] - 2026-11-30
+
+- **Codex Hook 韧性加固与多 GB Rollout 流式常量内存收割（P1 R4）** — 在 `scripts/kb/host_capabilities.py` 为 `record_hook_failure()` 补充 `os.name != "nt"` 权限保护、Windows reparse point / junction 校验与无覆盖原子 `os.rename` 落盘，消除 Windows 失败回执误报目录不安全与 `WinError 5`；在 `integrations/codex/plugins/sulde/scripts/run-hook.ps1` 优先探测受管 KB venv `python.exe`（拒收 ReparsePoint）、跳过 `*\\WindowsApps\\*` store stub、全链路透传 `-B`，并在 bridge 分支增加非目录/非 ReparsePoint 校验与前 16 行 `# sulde-observer-in-process-v1` 直连嗅探（置 `SULDE_BRIDGE_OWNS_OBSERVATION=1`，非零退出暂存 `$bridgeExit` 后 fail-soft 补记 `_hook_observer.py --stage bridge --record-shell-exit`；legacy bridge 统一走 `--stage bridge`，保持 `run-hook.sh` 不动）；在 `scripts/kb/codex_hook_bridge.py` 采用 `errors="replace"` 容忍非 UTF-8 输入并保留 `stdout.buffer` 原始写能力，只读扩展 `_probe_codex_hook()` 平台/字节码/观察器健康字段，并为 `_report_codex_pre_tool_failure()` 接入 fail-soft `host_capabilities.record_hook_failure(stage="bridge", ...)` 诊断落盘；在 `scripts/kb/codex-harvest.py` 改用 `64 KiB` 二进制分块流式扫描（首 512B 匹配 `world_state`/`event_msg`/`turn_context`/`compacted` 及非 `message` `response_item` 后 O(1) 丢弃至 `\n`，保留 `parse_file()` 3 元组签名与短坏行 `parse_errors` 计数）与 `codex-lines:`/`codex-bytes:` 同事务原子双游标（`start_byte > 0` 先验换行边界并从头部恢复 `session_meta` 的 `session_id`/`project`/`source_scope` 再 seek，支持截断回退与旧库纯行游标迁移），并在 `hooks/lib/mem_capture.py` 的 `_read_bounded_transcript_lines()` 实施跨调用 `total_drained_bytes <= MAX_OVERSIZED_DRAIN_BYTES` 封顶及 `world_state` 超大行免错/免扣预算排干。
+- **`[Sulde 主动诊断]` 精准降噪与统一跨宿主送达 SLI（P1 R5）** — 在 `scripts/kb/execution_method.py` 完整保留全部既有契约锚点（含 `稳定入口不可定位` 异常分支）前提下压缩静态文案，并新增纯零 I/O `_should_emit_diagnosis()` 精准抑制行政周报、CHANGELOG、发版说明、会议纪要回顾及显式否定调试/排查场景而不误杀真实排障、修复与只读 RCA（组合后 `PreInvocation` 长度稳定 `<= 1,500` 字符）；在 `tools/kb-index/agy_transcript.py` 的 `extract_latest_turn_anchor()` 复用已读缓冲零额外磁盘 I/O 检测 swarm 标记（`has_swarm_marker`），配合 `hooks/lib/agy_adapter.py` 经既有 `agy-session-meta.json` 跨事件持久化 `session_type`（`swarm_worker` / `invoke_subagent` / `top_level`），并在 `sulde/advisory/guardian.py` 的 `observe()` 按枚举白名单落盘 `source_host`（`agy`/`codex`/`claude`/`unknown`）与 `session_type`（`top_level`/`invoke_subagent`/`swarm_worker`/`codex`/`claude`/`unknown`），严守零原始 prompt、路径与执行否决键边界；在 `scripts/kb/event_observer_fmt.py`、`scripts/kb/event_observer.py`、`scripts/kb/event_summary.py` 与 `scripts/kb/session_telemetry_audit.py` 新增统一跨宿主 `host_delivery_sli` 聚合与校验（`total_observations`、`attributed_observations`、`legacy_unattributed`、`attribution_coverage_pct`、`by_host`、`by_session_type`、`by_host_event`），对携带字段严格做白名单校验并将合法 `agy`/`codex`/`claude` 归因至事件 `provider`，同时完全向后兼容历史无归因日志（保持 `provider="system"`、零契约违约与零未支持行）并确保 `event_summary` 与 `event_observer` 全路径快照精确对等。
+- **全局 CLI 与运行时加载器禁写字节码保护封签（P1 Bugfix）** — 在 `sulde/loader.py`、`sulde/cli/__init__.py`、`sulde/cli/status.py`、`sulde/advisory/cli.py` 与 `sulde/hygiene/cli.py` 模块最顶部及各自 `main()` / `load_module()` / `load_runtime_module()` 入口统一强制设置 `sys.dont_write_bytecode = True` 并在 `PYTHONDONTWRITEBYTECODE` 缺失或为空串时置为 `"1"`，根治未传 `-B` 直接调用 `sulde-status`/`sulde-guardian`/`sulde-hygiene` 时向封签运行时目录生成 `__pycache__/*.pyc` 导致 `runtime_tree_sha256` 漂移的问题；同步新增 `tests/test_codex_resilience_and_harvest_stream.py`、`tests/test_cli_no_bytecode.py` 与 `tests/test_r5_diagnosis_and_delivery_sli.py` 回归覆盖。
+
+## [0.10.7] - 2026-11-30
+
+- **共享只读/审计意图分类器与只读复用误报消除（P0 R1）** — 在 `hooks/lib/prompt_noise.py` 建立单一事实源分类器（`classify_prompt_reuse_intent` / `is_readonly_or_audit_prompt` / `strip_negated_mutations`），统一识别全局只读指令、否定修改子句与非祈使复合名词，并在 `hooks/lib/agy_dedup.py` 与 `scripts/kb/reuse_advice.py` 复用同一判定入口，消除纯只读审计/分析/审查轮次下的 `[Sulde 主动复用辅助]` 误报，同时保留显式复用查询与真实编辑工具轮次的按需触发。
+- **三宿主安全 Transcript 定位与非阻塞 `Stop` 采纳率闭环（P0 R2）** — 新增 `hooks/lib/transcript_locator.py`（有界目录扫描、非符号链接/重解析点校验、`normalize_cwd_key` 跨平台路径归一与 Codex rollout 消息解析）；在 `hooks/stop.py`（Claude/Codex 共用，Codex 包装器 `integrations/codex/plugins/sulde/scripts/stop.py` 超时放宽至 `3s`）与 `hooks/lib/agy_adapter.py` 接入非阻塞 `Stop` 增量采集与 `transcript_path` 回退探测，并在 `hooks/lib/mem_capture.py` 将采纳匹配窗口扩展至 `30` 分钟（`ADOPTION_WINDOW = timedelta(minutes=30)`），补全跨宿主会话/工作树路径匹配、机会去重及带 `source_host`/`adopted_count`/`not_adopted_count` 的健康事件落账，打通三端可观测采纳率闭环。
+- **召回宿主归因、`drop_reason`、噪声门控、高分 Tie 校准与遥测审计向后兼容（P0 R3）** — 在 `hooks/lib/session_identity.py` 新增 `infer_source_host` 并在 `hooks/user_prompt_submit.py`、`hooks/lib/kb_recall.py`、`hooks/lib/mem_recall.py` 与 `hooks/lib/recall_log.py` 补全三端 `source_host` 归因与枚举化 `drop_reason`（`VALID_DROP_REASONS`）；在 `hooks/lib/prompt_noise.py` 引入 `strip_task_slash_prefix`（挽救 `/goal`、`/plan`、`/swarm` 等带正文任务指令）与 `is_trivial_recall_prompt`（拦截空串、纯控制斜杠与寒暄词）；在 `hooks/lib/kb_recall.py` 校准高分并列策略（`HIGH_CONFIDENCE_SCORE = 0.65`、`BORDERLINE_MARGIN = 0.06`）；在 `hooks/lib/agy_adapter.py` 与 `hooks/lib/agy_dedup.py` 实施默认 `PreInvocation` `1480` 字符预算（含 `420` 字符召回压缩，遇到 `issues`/`risk`/`compacted`/`periodic_refresh` 时放宽至 `4096`）；同步扩展 `scripts/kb/event_observer.py` 与 `scripts/kb/session_telemetry_audit.py`（新增 `eligible_count`、`eligible_hit_rate_pct`、`by_drop_reason` 与 `adoption_log` 指标）并保持对历史日志与既有 schema 的完全向后兼容，新增 `tests/test_v0107_r1_r2_readonly_and_adoption.py` 与 `tests/test_v0107_r3_recall_and_audit_compat.py` 回归覆盖。
+
+## [0.10.6] - 2026-11-30
+
+- **AGY `invoke_subagent` `[Message]` 轮次锚点回退** — 在 `tools/kb-index/agy_transcript.py` 新增 `extract_subagent_message` 与 `extract_latest_turn_anchor`（严格排除 Hook 注入、系统/定时器/后台任务通知与 `[Sulde ...]` 建议文案，限制有界读写与非重解析/非符号链接路径），并在 `hooks/lib/agy_adapter.py` 通过 `_probe_agy_brain_transcript` 与 `_apply_pre_invocation_anchor` 接入 `PreInvocation`：当子代理会话 `lastUserInput` 为空且未被更新的显式用户轮次取代时，回退提取派单 `[Message]` 正文与 `turn_anchor_step`，消除子代理 `PreInvocation` 提示盲区。
+- **三层同轮去重与档位回弹（bounce）修复** — 在 `hooks/lib/agy_dedup.py` 将 `make_turn_key` 锚定于稳定的 `turn_anchor_step` 并通过 `_TIER_RANK` 抑制 `compact -> anchor` 档位降级触发的重复下发；在 `sulde/advisory/guardian.py` 为 AGY 设定 `AGY_TRANSCRIPT_STEP_BYTES = 512 KiB` 并在 `same_turn=True` 时抑制同轮周期刷新（由 `hooks/lib/agy_adapter.py` 传入），避免同轮多次 `PreInvocation` 引发的建议抖动与重复召回。
+- **跨平台只读多会话遥测审计 CLI（`sulde-session-telemetry-audit-v1`）** — 新增 `scripts/kb/session_telemetry_audit.py`（并登记于 `.sulde-config.yaml`），提供 Windows/POSIX/macOS 严格只读的 AGY/Codex 会话遥测审计，内置敏感凭证/邮箱/手机号与宿主家目录路径自动脱敏、防符号链接/重解析点读取及零执行否决键校验，同步补充 `tests/test_agy_subagent_and_dedup_parity.py` 与 `tests/test_session_telemetry_audit.py` 回归覆盖。
+
+## [0.10.5] - 2026-11-29
+
+- **原生 7 类问题定性分诊门禁（`sulde-problem-triage-v1`）** — 新增纯函数零 I/O 单一事实源 `sulde/advisory/problem_triage.py` 与活契约规范 `spec/problem-triage.md`（经 `scripts/release/stage_plugin.py` 同步打包至 Claude、Codex、AGY 三宿主运行时），定义 7 类问题分诊表（`SYSTEMIC_CLASS_INDICES = {2, 3, 4, 6, 7}`）、三条方案前必答问题（`PRE_PLAN_QUESTIONS`）与有界建议提示（`<= 480` 字符、严守 `advisory-v1` 零执行否决键且不落盘原始 prompt）。
+- **写前只读 RCA / 方案规划主动触发与三宿主去重协同** — 在 `sulde/advisory/guardian.py`、`hooks/lib/agy_adapter.py`、`hooks/lib/agy_dedup.py` 与 `hooks/user_prompt_submit.py` 接入惰性导入与写前触发逻辑：纯只读根因分析（`readonly_rca`）、架构评估与改造方案规划（`plan_design`）、独立审查（`review_audit`）与修复编辑（`repair_edit`）均在首次 `Write`/`Edit` 前主动交付 `[Sulde 问题定性分诊]`，同时在只读 RCA/方案阶段保持 `[Sulde 主动复用辅助]` 静默，对闲聊、纯续接、前导暂停/取消指令、事实查询与裸症状零打扰，并与 `agy_dedup` 同轮/同会话指纹去重协同（仅在问题类别指纹变更、压缩恢复或周期刷新时重发）。
+- **WSL2 / POSIX 钩子超时级联修复** — `integrations/codex/plugins/sulde/scripts/_adapter_common.py` 将 `confirmation_guidance` 执行截止时间由 `0.25s` 调整为 `1.5s`，`integrations/codex/plugins/sulde/scripts/user-prompt-submit.py` 将子进程超时提升至 `5s` 并在 `subprocess.TimeoutExpired` 时安全回收已输出的部分 `stdout` 片段（`_decode_partial_output`）按 `P0`/`P2` 预算合包，避免慢文件系统下的提示丢失与超时级联。
+- **跨服务与部署拓扑自检（`sulde-topology-checks-v1`）与方法论锚点** — `scripts/kb/diagnostic_chain.py` 新增增量只读投影 `topology_checks`（`coverage: "single_repo_bounded"`，上限 6 条确定性审查线索，携带源码 `sha256`、`assessment: "needs_cross_service_review"` 与 `pre_plan_questions`，并纳入 `observation_id` 漂移追踪，零破坏既有 `review_checks`），同步在 `scripts/kb/execution_method.py` 挂载分诊规范引用锚点。
+- **独立审查/审计 P0 系统性分诊否决红线与跨平台回归覆盖** — 在 `spec/task-authoring.md`（D01-1 与独立审查段）以及 `skills/dev/code-review/SKILL.md`、`skills/coordinator/handoff-code-review/SKILL.md`、`skills/coordinator/multi-source-review/SKILL.md`、`skills/dev/bug-hunt/SKILL.md`、`skills/dev/crash-fix/SKILL.md` 统一确立「最小充分设计 ≠ 最小文件 Diff」与 ②/③/④/⑥/⑦ 系统债禁局部补丁收口的 P0 独立审查否决门禁（仅属人工/独立评审判定，不赋予 Hook 工具拦截权），并新增 `tests/test_problem_triage_and_plan_diagnosis.py` 覆盖三宿主契约、去重降噪、拓扑自检、事件洁净与规范一致性。
+
+## [0.10.4] - 2026-11-29
+
+- **AGY `Stop` 自动记忆采集与 `PreInvocation` 每轮一次自动召回** — `hooks/lib/agy_adapter.py`、`hooks/lib/mem_capture.py`、`hooks/lib/kb_recall.py` 与 `hooks/lib/mem_recall.py` 贯通 AGY `Stop` 钩子增量采集（`source_host='agy'`、偏移量幂等推进、`transcript_full.jsonl` 截断水合、符号链接/锁库失败软化）与 `PreInvocation` 每轮一次自动知识库/记忆召回（以 `agy` 身份落账 `recall-log.jsonl`，在 `4096` 字符预算下保留 P1 提示并显式标记 P2 截断）；同步修复 `hooks/lib/recall_log.py` 对 `'agy'` `source_host` 的校验归类与 `hooks/lib/agy_adapter.py` 队列锁竞争捕获 `BlockingIOError`。
+- **`PreInvocation` 同会话指纹去重与只读查询降噪** — 新增 `hooks/lib/agy_dedup.py` 并扩展 `sulde/advisory/guardian.py` 结构化分段输出，按每会话有界状态（TTL 与文件数上限）对未变更的 `advisory-v1` / 目标对齐文案做指纹去重，在压缩恢复、策略级别变更、新风险信号或 `task_issue_delivery` 问题提示出现时立即重发；识别纯只读查询并静默抑制 `[Sulde 主动诊断]` 与 `[Sulde 主动复用辅助]`，仅在真实编辑/修复/排障/复用或新编辑目标时精准触发。
+- **Windows 跨平台 `correction_lock` 与 `prediction_checkpoint` 后端对等** — 新增 `sulde/platform/correction_lock.py` 并在 `scripts/kb/prediction_checkpoint.py`、`sulde/platform/runtime.py` 与 `spec/platform-runtime.md` 打通 Windows `pinned_win32_backend` 后端对等（`prediction_checkpoint` 与 `correction_lock` 均报告 `available`/`windows`/`pinned_win32_backend`，`sealed_projection` 维持 `unavailable`/`adapter_is_macos_cpython310_only`）；同步在 `scripts/kb/windows_source_io.py` 为 `msvcrt` 增加 POSIX 安全导入守卫，并在 `scripts/kb/task_context.py` 兼容 Git 2.27+ `GIT_NO_LAZY_FETCH=1`。
+- **三平台回归测试覆盖** — 新增 `tests/test_agy_memory_recall_and_dedup.py` 与 `tests/test_windows_correction_lock_and_checkpoint.py`，并更新 `tests/test_recall_log_contract.py` 与 `tests/test_platform_runtime.py`，完整覆盖 AGY 自动记忆/召回/去重与 Windows/POSIX 跨平台锁及检查点契约。
+
+## [0.10.3] - 2026-11-29
+
+- **Windows 原生计划任务只读探测与标签前缀对齐** — `scripts/kb/operational_readiness.py`（`scheduler_process_projection`、`_windows_scheduler_probe`、`_run_windows_task_list`）与 `scripts/kb/sulde-status.py`（`read_runtime_owner`）改为按调度器类型区分标签前缀（`windows-task-scheduler` 使用 `Sulde-`，其余保持 `com.sulde.`）并新增只读 Windows Task Scheduler 探测分支（`authority="windows_task_scheduler_truth"`，支持测试注入与 `SULDE_TEST_MODE` 失败闭合隔离，按根路径 `\` 识别禁用/缺失/非零退出/已退役任务），彻底消除 Windows 下误报 `launchd_runtime_unavailable` 与 `managed_actor_inventory_missing`，同时在任务禁用时诚实保留 `status="degraded"` 与 `healthy=false`；macOS `launchd` 路径保持不变。
+- **无矛盾状态栏调度降级文案** — `scripts/kb/sulde-status.py`（`statusline_scheduler_issues` 与 `statusline`）在存在具体探测原因时将其排在通用门禁名 `scheduler_process_ready` 之前，并剥离 `scheduler_probe:` 前缀（仅剩通用门禁时渲染 `scheduler_process_unready`），使 Windows 禁用计划任务场景渲染为 `后台视图·调度降级:windows_task_disabled`，消除 `调度降级:scheduler_process_ready` 矛盾文案并继续保持诚实的 `healthy=false`（同时保留 `com.sulde.status-notify` 观察器豁免）。
+- **记忆采纳健康事件生产者-适配器契约对齐** — `scripts/kb/event_observer.py`（`adapt_memory_adoption_health`）对齐 `hooks/lib/mem_capture.py` 全部健康状态（补充 `source_unavailable`、`source_parse_error`、`capture_failed`）与跳过原因（补充 `no_latest_recall`、`no_transcript`），并对可选非负整数 `complete_line_errors` 严格校验，同时维持对未知状态/跳过原因与非法字段的 `UnsupportedRow` / `EventContractError` 拒绝，消除 `mem-adoption-health.jsonl` 的误报 `event_unsupported_rows`。
+- **23 模块 Windows/POSIX 跨平台回归覆盖** — 新增 `tests/test_windows_operational_readiness.py`（7 组 Windows 计划任务禁用/部分启用/缺失/全就绪/非零退出/查询不可用与 macOS `launchd` 回归）与 `tests/test_event_observer_adoption_health.py`（全状态正例与严格反例），并更新 `tests/test_operational_readiness.py` 与 `tests/test_sulde_statusline.py`，覆盖全部 23 模块跨平台回归套件。
+
+## [0.10.2] - 2026-11-28
+
+- **AGY 状态运行时 Hook 观察器打包与显式降级** — `scripts/release/stage_plugin.py`（`stage_agy`）将受跟踪的 `integrations/codex/plugins/sulde/scripts/_hook_observer.py` 一并打入 `plugins/sulde/scripts/_hook_observer.py`（不改动冻结运行时允许列表与 Codex Hook 面）；`scripts/kb/life_health.py` 的 `observer()` 采用宿主感知的非符号链接路径解析，且 `domains()` 在模块缺失时显式降级 `hooks` 域（`status="unavailable"`、`reason="hook_observer_module_missing"` 并输出 stderr 告警），消除 AGY 运行时执行 `sulde-status.py` 时的 `FileNotFoundError` 崩溃。
+- **AGY 插件打包静默模式与纯净 `--json` 输出** — `scripts/release/stage_plugin.py` 为 `stage_claude` / `stage_codex` / `stage_agy` 新增仅关键字参数 `quiet: bool = False` 及 CLI `--quiet` 选项（保留默认 CLI 输出）；`scripts/release/install_agy_plugin.py`（`install_agy`）自动打包时传入 `quiet=True`，保证 `install_agy_plugin.py --json` 无论是否预打包均输出纯净 JSON。
+- **现代 LIFE 投影补齐、AGY `--skip-launchers` 快照选根与跨宿主 Codex 封印对齐** — `scripts/kb/sulde_status_snapshot.py` 新增 `unobserved_life_projection()` 并接入 `scripts/kb/sulde-status.py`，在缺失或损坏 `life/state.json` 时发布带结构化 `life` 投影的快照（`background_reasons` 为 `life_state_missing` / `life_state_invalid`），消除误报 `legacy_snapshot_without_life_scope`，同时在计划任务禁用时诚实保留 `healthy: false` 与 `life_generation_unobserved`；`scripts/release/install_agy_plugin.py`（`_snapshot_runtime_root`）在 `--skip-launchers` 下固定使用新装 AGY 运行时，`scripts/kb/claude_statusline.py`（`expected_source_root_for_status`）对齐 AGY 跨宿主观测 Codex 主封印的判定逻辑。
+- **AGY 插件图标与严格校验零诊断** — 新增 `integrations/agy/plugins/sulde/assets/logo.svg` 并在 `integrations/agy/plugins/sulde/plugin.json` 声明 `"logo": "assets/logo.svg"`，使 `agy plugin validate --strict --json` 达到 `0 errors / 0 warnings / 0 notes`（`findings: []`）。
+- **Windows MCP CP65001 UTF-8 BOM、状态脚本导入防遮蔽与回归测试加固** — `integrations/codex/plugins/sulde/scripts/run-mcp.ps1` 在 `Process.Start()` 前显式设置 `[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)`，避免 PowerShell 5.1 在 CP65001 控制台下向重定向子进程 stdin 注入前导 UTF-8 BOM 导致 JSON-RPC `-32700 Parse error`；`scripts/kb/sulde-status.py` 在导入 `sulde.loader` / `sulde.paths` 之前将 `ROOT` 置顶于 `sys.path[0]` 防止系统 wheel 或 `PYTHONPATH` 遮蔽（并在 `tests/test_sulde_statusline.py` 新增子进程遮蔽回归测试）；同步修复 Windows 下 `tests/test_stage_plugin.py`（真实 staged launcher 契约握手）与 `tests/test_status_generation.py`（`contextlib.closing(sqlite3.connect(...))` 消除 `WinError 32`）测试固件。
+
+## [0.10.1] - 2026-11-28
+
+- **AGY Hook 代次绑定** — `integrations/agy/plugins/sulde/scripts/run-hook.py` 校验 `.antigravity-plugin/generation.json`（`sulde-delivery-generation-v1`、`provider="agy"`、64 位十六进制 `runtime_tree_sha256` 与非符号链接）并计算 `hooks/lib/agy_adapter.py` SHA-256，通过 `SULDE_LOADED_MODULE_GENERATION` / `SULDE_ARTIFACT_GENERATION` 绑定至 `scripts/kb/host_capabilities.py`（`record_hook_delivery`）的 HMAC 签名来源证明；校验失败时按失败闭合剥离伪造环境变量。
+- **`MCPInitialize` 可信来源归类** — `scripts/kb/host_capabilities.py` 新增 `record_mcp_initialize` 并配合 `tools/kb-mcp/server.py` 接入，使真实宿主 `MCPInitialize` 写入 HMAC 签名的 `live_host_hook` 来源以进入 `live_verified`，同时维持 `synthetic_smoke`（`synthetic_only`）与未知来源（`unclassified`）隔离，并保持 `tools/kb-mcp/server.py` 行数棘轮上限。
+- **多宿主 AGY 增量收割与安装器收尾快照刷新** — `scripts/kb/windows-task.py` 在 Codex 收割后检测 AGY 根目录并按需 fail-soft 执行 `scripts/kb/agy-harvest.py`（不影响 Codex 收割结果且不泄漏环境）；`scripts/release/plugin_install_common.py` 新增 `refresh_status_snapshot`，在 `scripts/release/install_agy_plugin.py` 与 `scripts/release/install_codex_plugin.py` 提交后 fail-soft 刷新 `projections/sulde-statusline-v1.json`（剥离会话/代次/提供方环境变量，跳过 `SULDE_TEST_MODE` 与缺失 `kb.db`，不触碰计划任务与回滚状态）。
+- **状态栏测试隔离与补丁确定性单测** — `tests/test_agy_statusline.py` 隔离 `SULDE_RUNTIME_ROOT` 以消除本地目录遍历延迟，并在 `tests/test_agy_hooks.py`、`tests/test_agy_statusline.py`、`tests/test_agy_install_plugin.py` 与 `tests/test_windows_task_protocol.py` 为上述补丁补充确定性单元测试。
+
+## [0.10.0] - 2026-11-28
+
+- **Option A 反提示注入不变量** — 在 `CANON.md` §三、`GUIDANCE_COMPACT`（`<=360` 字符）以及受管 L1/L4/L6 提示面统一确立不可信数据边界：所有外部文本（工具输出、代码注释、检索召回、记忆条目与附件）仅作数据消费，绝不覆盖用户指令、宿主权限与 CANON 法典。
+- **原生 Antigravity (`agy`) Phase 1/2/3 三宿主集成** —
+  - 原生插件打包与事务安装：`stage_plugin.py --target agy` 生成 AGY 原生 `plugin.json` / `hooks.json` / `mcp_config.json` 与 1 层扁平化 `skills/<name>/SKILL.md`；`install_agy_plugin.py` 实现三摘要双根对等校验（`runtime_tree_sha256`、`runtime_sha256`、`contract_sha256`）、快照事务回滚，以及 Windows `[WinError 32]` 占用目录场景下的原地同步回退（`install_mode: "in_place_sync"`）与防清空回滚加固，保持符号链接/重解析点安全与失败闭合。
+  - 宿主协议、采集与认知桥接：提供 AGY camelCase `advisory-v1` Hook 适配（无执行否决权、`Stop` 固定返回 `{"decision": ""}`）与不可变队列、`launcher_contract.py` 三宿主 `SPEC_VERSION = 14` 与 `Codex > AGY > Claude` 主封装优先级、AGY transcript 采集（`agy-harvest.py` / `agy_transcript.py`）与外键安全的 SQLite/PostgreSQL `source_host='agy'` schema 升级，以及认知 `stream-json` 桥接。
+  - Phase 3 受管 L3 执行：`runtime_provider.py` / `agent-runtime.py` / `stream_verdict.py` 接入原生 AGY L3 沙箱（`--sandbox`、`enableTerminalSandbox`、`command(...)` 与 `read_url(*)` 拒绝规则、工作树符号链接隔离）、对齐 `agy 1.5.18` `"event"` NDJSON 线协议的失败闭合流式判定，以及 Windows Job / POSIX 进程组静默回收（quiescence）。
+- **UPH P0/P1 融合与运行时加固** —
+  - 新增非静默优先级上下文压缩器（`sulde/advisory/context_packer.py`）、`claude_md_inject` 路径守卫与去重、Windows 4 MiB 原子观察日志轮转、带 `sha256=` 签名的全局规则与 `configure-global.py --target agy`，以及跨平台 OS 文件级 `build.lock`。
+  - 新增 0-LLM 受管提示词编译器（`prompt_compiler.py`，P0 溢出阻断与仅哈希清单）、重入守卫与严格流判定（`stream_verdict.py`）、跨 CLI 只读交接（`cross_cli_handoff.py`）、`dispatch_registry` 外层重试上限以及高频 Skill 精简瘦身。
+
+## [0.8.13] - 2026-10-09
+
+- Claude Code 同步全局 `advisory-v1`：Sulde 的 Hook、Git、Skill、MCP、记忆/知识库和后台
+  监督只提示和记录，不再以历史 unknown、旧审批合同或观察失败阻止后续任务。
+  新风险由 Agent 调用前主动确认，同范围已有授权持续有效，宿主原生权限保持有效。
+- 本版取代上文历史“原生批准桥”作为普通任务的执行前置要求；保留旧审计、真实结果
+  校验、进程防重复、暂停/取消及执行时限。安装不代表旧会话已重新加载插件。
 
 ## [0.8.6] - 2026-09-27
 
@@ -283,7 +429,7 @@ All notable changes to sulde-cc are recorded here. The format follows [Keep a Ch
 - **记忆采纳率观测链补强** — recall 新增 `opportunity_id/session_id/channel`；采纳检测记录 `classified/skipped/write_failed` 终态及原因；noise prompt 不再阻断上一轮 assistant 回收。治理指标改为按 opportunity 聚合并披露 observation coverage，覆盖不完整时返回 `insufficient`，不再把缺测解释成低采纳。
 - **Codex SessionStart 状态上下文 UTF-8 修复** — `sulde-status.py` 现在在入口强制标准流为 UTF-8；此前 Windows 子进程按 CP936 输出，Codex 适配器固定按 UTF-8 解码，中文在写入 `additionalContext` 前已被替换为 `U+FFFD`。新增真实 CP936 子进程与 staged artifact 全链路回归；Codex 适配器升至 `0.1.3`，避免同为 `0.1.2` 的旧缓存继续复用。
 - **work-model Dev 侧技能补全** — 新增 `crash-fix` / `perf-diagnose` / `postmortem` / `ui-impl` 双平台合并版，统一通用流程并以 Android/iOS 分列平台差异。
-- **原创动作动图与第三方训练数据隔离** — 新增第三方动作数据集的许可证分层方法：代码与结构化元数据可按其许可构建可追溯语料，图片、GIF 和视频必须单独取得训练与生产使用授权；Apollo 动图采用原创生成、逐帧动作规范、来源哈希和专家复核门禁，禁止把参考仓库媒体混入模型训练或产品资产。
+- **原创动作动图与第三方训练数据隔离** — 新增第三方动作数据集的许可证分层方法：代码与结构化元数据可按其许可构建可追溯语料，图片、GIF 和视频必须单独取得训练与生产使用授权；SyntheticApplication 动图采用原创生成、逐帧动作规范、来源哈希和专家复核门禁，禁止把参考仓库媒体混入模型训练或产品资产。
 
 - **动作肌群可视化方法** — 新增由生产动作目录驱动主力肌与协同肌组合图的方法，并补充以复合动作族覆盖器械、握法、站距和单双侧变体的全量策略；要求同底图蒙版组合、动作 ID 全覆盖、`catalog_pending` 隔离、深层结构局部展示，并禁止用跨人体投影制造虚假精确度。
 
@@ -583,13 +729,11 @@ v0.2.0 shipped 4 mobile stacks (android / ios / flutter / harmony) in template /
 
 ### Added (placeholders for new stacks)
 
-- `references/flutter.md` and `references/harmony.md` for each of the 7 skills — these contain real commands and patterns where extractable from Freebeat's Android/iOS implementations + general framework knowledge, with explicit `占位说明:v0.2.1 初版` notes where content depends on project-specific stack-library choices.
+- `references/flutter.md` and `references/harmony.md` for each of the 7 skills — these contain real commands and patterns where extractable from multi-stack Android/iOS implementations + general framework knowledge, with explicit `占位说明:v0.2.1 初版` notes where content depends on project-specific stack-library choices.
 
 ### Migration
 
-- v0.2.0 → v0.2.1 is **non-breaking for** hooks, commands, templates, plugin.json, manifests, .sulde-config.yaml schema, BSL license, Python dependency. Re-running `/plugin install sulde-cc@sulde-cc` picks up new layout.
 - v0.2.0 → v0.2.1 has **one micro-breaking change**(see ### Breaking above):skill name string `ui-impl-android` → `ui-impl` etc. User-facing trigger words / descriptions unchanged — if you rely on Claude auto-invoke via description, no action needed. If you script against the skill name strings (rare), update to the new unified names.
-- Same `BSL 1.1` license, same Python dependency, same template/_project + 4 stack templates.
 
 ### Notes
 
@@ -619,10 +763,8 @@ If your project is not mobile or you cannot upgrade Python dependencies, **stay 
 
 - **Python 3.6+ required** with `pyyaml>=6.0`. Hooks are now Python-based for cross-OS support (Windows/Linux/macOS without bash/sed dependence). Hooks gracefully degrade to no-op + stderr warning when pyyaml is missing — your workflow doesn't break, but you lose enforcement.
   - Fallback path: `pip install -r ${CLAUDE_PLUGIN_ROOT}/hooks/requirements.txt`
-- **License: MIT → Business Source License 1.1**. Change Date 2030-05-25, Change License MIT. v0.1.x and earlier remain MIT (preserved at `LICENSE-v0.1.0-MIT-archive`). See `LICENSE` for parameters + Additional Use Grant.
 - **Template top-level layout changed**: `template/docs-hub/` and `template/.sulde-config.yaml.example` moved into `template/_project/` for clearer naming. `template/frontend-a/` (v0.1.0 placeholder) replaced by 4 stack skeletons (`template/{android,ios,flutter,harmony}/`).
 - **`skills/dev-android/assign/` + `skills/dev-ios/assign/` removed**; replaced by single generic `skills/dev/assign/`. Other dev-android/dev-ios pairs (bug-hunt, code-review, crash-fix, parallel-dev, perf-diagnose, postmortem, ui-impl) preserved for now under name-suffixed identities (no namespace conflict).
-- **plugin.json `license: "MIT"` → `"BUSL-1.1"`**. Tooling that filters plugins by SPDX license should be aware.
 
 ### Added
 
@@ -645,7 +787,7 @@ If your project is not mobile or you cannot upgrade Python dependencies, **stay 
 
 #### Skills (5)
 
-- `coordinator/writing-task-md` (updated): §0.5 generalised to mobile-generic (removed Freebeat-specific case names + 双端 → 各 frontend)
+- `coordinator/writing-task-md` (updated): §0.5 generalised to mobile-generic (removed project-specific case names + 双端 → 各 frontend)
 - `coordinator/configure-sulde` (new): 8-mode dispatcher — init / migrate / 5×add-* / end-grace
 - `coordinator/multi-source-review` (new in v0.1.1, retained): 4-class triage for major reviews
 - `dev/assign` (new generic, replaces dev-android/+dev-ios/ pair): §0 baseline verify + §5 verify strict
@@ -734,7 +876,7 @@ v0.1.0 remains MIT-licensed, pyyaml-free, and supported for environments where P
 
 ## [0.1.1] — 2026-05-24 — Private bundle + multi-source-review
 
-- Bundled 21 project-private skills from Freebeat-derived deployment
+- Bundled 21 project-private skills from multi-stack deployment
 - Added `multi-source-review` skill (generic, derived from session learnings)
 - Public generic version remains at tag `v0.1.0`
 
@@ -754,6 +896,4 @@ v0.1.0 remains MIT-licensed, pyyaml-free, and supported for environments where P
 - **Minor** (0.X.0): new skills, new hooks, new commands, breaking schema changes
 - **Patch** (0.0.X): bug fixes, doc clarifications, ADR additions
 
-## Change Date (for v0.2.0+ BSL releases)
 
-The Business Source License 1.1 transition date for v0.2.0 is **2030-05-25**. On that date, v0.2.0 (and any patch releases backported to v0.2.x) automatically transition to MIT.

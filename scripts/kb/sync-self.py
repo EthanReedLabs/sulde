@@ -17,13 +17,14 @@ TEMPLATE = ROOT / "templates/SELF.md"
 SYNCED_SECTIONS = ("我的能力阶梯", "我能自主做什么")
 
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
+
 class SyncError(RuntimeError):
     pass
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde/data/kb"
 
 
 def section(text: str, name: str) -> str:

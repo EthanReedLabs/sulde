@@ -21,6 +21,7 @@ user-invocable: true
 |---|---|:-:|
 | `general-purpose` subagent | Claude Code 内置 | ✅ 始终可用 |
 | `Plan` / `Explore` subagent | Claude Code 内置 | ✅ 始终可用 |
+| `research` / `self` subagent (`invoke_subagent`) | Antigravity (`agy`) 内置 | ✅ AGY 宿主始终可用 |
 | `claude-code-guide` subagent | Claude Code 内置(部分版本)| 检查 Task tool schema;不可用 → Agent 改用当前宿主的通用审查能力并自行查官方文档 |
 | `superpowers:receiving-code-review` | `superpowers` plugin | 强烈推荐(本 skill §5 引其方法论)|
 | `superpowers:verification-before-completion` | 同上 | 类 A 实施完后用 |
@@ -57,10 +58,13 @@ user-invocable: true
 
 | 维度 | 检查点 | 工具 |
 |---|---|---|
+| **P0 问题定性否决门禁** | 先对照 `spec/problem-triage.md` 核验 7 类问题定性与 3 个方案前必答问题；明确「最小充分设计」≠「最小文件 Diff」；将 ②/③/④/⑥/⑦ 类系统债按点状缺陷仅打调超时/sleep/吞错/极小 Diff 补丁，属 **P0 否决阻断发现（`FAIL` / `❌ block`，不得签发 PASS）**（仅属评审结论，非 Hook 工具拦截） | `spec/problem-triage.md` + 独立源码/调用链核对 |
+| **P0 分层验证与 S3 审计门禁** | 对照 `spec/verification-taxonomy.md`（`sulde-verification-taxonomy-v1`）在 `S3` 干净上下文仅读五件套（`original_acceptance_criteria`、`coupling_seams_and_v1_v7_matrix`、`real_git_diff_and_report`、`s1_worker_fast_receipts`、`s2_coordinator_joint_receipt`）与真实仓库源码；凡假 Mock 冒充 `V3`（`fake_mock_for_v3_seam`）、漏跑 `V3–V7` 系统层（`missed_systemic_verification_layer`）、删改断言/篡改 DOM 凑假绿（`tampered_assertion_or_dom_green`）或密钥/PII 泄漏（`sensitive_data_or_pii_leak`），直接触发 **P0 否决（`FAIL` / `❌ block`，不得签发 PASS）**；评审模型完全由外部宿主或编排器指定（`model_selection_owner: external_host_or_orchestrator`），零模型名硬编码 | `spec/verification-taxonomy.md` + S3 干净上下文五件套独立审计 |
 | **协议合规** | API contract / framework convention / hook spec / schema | `claude-code-guide` subagent(若是 Claude Code) / 官方 docs WebFetch |
 | **安全** | secrets / auth / injection / OWASP / XSS / SQL | grep secrets / 静态分析 / dep scan |
 | **性能** | 算法复杂度 / 资源占用 / 并发 / 内存泄漏 / N+1 | profiler / benchmark / Diagnose skill |
 | **测试覆盖** | 单测 / 集成 / edge cases / regression | coverage report / TDD skill |
+| **AI 流水线防作弊与评测可信度** | 对照 `spec/verification-taxonomy.md` §9 与 `ap-0263`，核验先盲审再对照程序线索（`cue_inflation <= 0.10`）、先变异后 `#01..#K` 盲探针双门控（防全报刷召回）、`[block_id, item_idx]` / `slot_offset` 指针原句回填与连续缺口扫描，以及 Pilot Exam 禁止私降阈值与物理上限三路分流（`advisory-v1`，零模型名硬编码） | `sulde/advisory/ai_eval_qa.py` + `spec/verification-taxonomy.md` §9 |
 | **runtime 实证** | build / install / 启动 / 跑得通 | verification-before-completion skill |
 | **依赖一致** | lock file / version drift / cyclic dep | dep tree / lock check |
 
@@ -68,6 +72,8 @@ user-invocable: true
 
 | 维度 | 检查点 | 工具 |
 |---|---|---|
+| **P0 问题定性否决门禁（设计/方案文档）** | 对照 `spec/problem-triage.md` 核验设计/修复方案是否完成 7 类定性与 3 个方案前必答问题；命中 ②/③/④/⑥/⑦ 类系统债却缺少根因 ADR 多方案定量权衡、单一事实源契约或唯一全局基线而仅提局部调参/吞错/极小 Diff 补丁者，直接触发 **P0 否决（`FAIL` / `❌ block`，不得签发 PASS）** | `spec/problem-triage.md` + 独立方案反例审查 |
+| **P0 分层验证与契约门禁（设计/方案文档）** | 对照 `spec/verification-taxonomy.md` 核验方案是否按问题定性选齐 `V1–V7` 必测与剪枝层（含 `readonly_audit`/`e2e_surface`/`state_paths` 升格）及 `S1/S2/S3` 阶段契约；漏列必测 `V3–V7` 系统层、允许假 Mock 冒充 `V3`、允许删改旧断言凑绿、泄漏 PII 或硬编码具体模型名者，触发 **P0 否决（`FAIL` / `❌ block`，不得签发 PASS）** | `spec/verification-taxonomy.md` + S3 干净上下文核验 |
 | **路径实证** | 每个引用 file path / URL / command 实测可达 | `ls / find / curl / WebFetch` |
 | **链接有效** | 相对 / 绝对 / GitHub 渲染 / 跨 doc 引用 | grep `\.md\)` + 实测点击 |
 | **内容准确** | claim vs 实际 codebase / 数字一致 / 段落间不矛盾 | grep + 计数 verify |
@@ -139,6 +145,8 @@ user-invocable: true
 | 推翻之前决策 | reviewer 说 "之前 architectural decision 是错的" → 必让独立 reviewer 二次确认 |
 | 协议未明 / 行为不定 | reviewer 说 "协议没说清楚" → 必 WebFetch 找更细 docs(可能 reviewer 漏看)|
 
+> **盲审优先、指针锚定与 Pilot 上限纪律（`ap-0263` / `sulde/advisory/ai_eval_qa.py`）**：多源/三角复核含 AI 评测或程序启发式线索时，独立复核源必须先盲审再对照线索；若盲/带提示一致率膨胀 `cue_inflation > 0.10`，判定提示污染并禁止将程序线索写入 Prompt（仅用于采样与事后复核）。原文摘录与坐标优先通过 `[block_id, item_idx]` / `slot_offset` 指针确定性回填并校验邻域/锚点/连续缺口；批量执行前以 Pilot Exam 评估物理上限并三路分流，禁止通过放松基线召回/误报阈值凑绿。
+
 ### 三角验证 prompt 模板
 
 ```
@@ -184,6 +192,8 @@ review 结果到手后 **不盲目实施 / 不盲目推翻**。按 4 类分:
 - runtime 失败(装上跑必坏)
 - 绝对路径写死(换机器坏)
 - 安全漏洞
+- P0 问题定性错配（命中 `spec/problem-triage.md` ②/③/④/⑥/⑦ 类系统债却仅提局部调参/吞错/极小 Diff 补丁，属 P0 否决阻断，不得签发 PASS）
+- P0 分层验证否决（对照 `spec/verification-taxonomy.md`：假 Mock 冒充 `V3` 接缝验证 `fake_mock_for_v3_seam`、漏跑 `V3–V7` 系统层 `missed_systemic_verification_layer`、删改断言或篡改 DOM 凑假绿 `tampered_assertion_or_dom_green`、密钥或 PII 泄漏 `sensitive_data_or_pii_leak`，属 P0 否决阻断，不得签发 PASS）
 
 **处理**:**立即修**,不需用户确认。
 
@@ -222,7 +232,7 @@ review 结果到手后 **不盲目实施 / 不盲目推翻**。按 4 类分:
 | 边界 | 例 |
 |---|---|
 | public / private | "应该转 private repo" / "应该公开" |
-| license | "应该切 BSL / 应该 MIT" |
+| license | "应该切 Apache-2.0 / 应该 MIT" |
 | scope | "应该删 / 应该加 feature" |
 | breaking change | "应该 force push / rewrite history" |
 | 第三方 PII | "应该删真名 / email" |

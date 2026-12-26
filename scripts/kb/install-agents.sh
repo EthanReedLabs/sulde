@@ -19,7 +19,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h)
       if [ "$#" -eq 1 ]; then
-        echo "usage: install-agents.sh [--dry-run] [--uninstall] [--provider claude|codex|auto] [--runtime-root PATH]"
+        echo "usage: install-agents.sh [--dry-run] [--uninstall] [--provider claude|codex|agy|auto] [--runtime-root PATH]"
         exit 0
       fi
       exit 2 ;;
@@ -45,7 +45,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --parent-deployment-lock-token=*) PARENT_DEPLOYMENT_LOCK_TOKEN=${1#*=} ;;
     *)
-      echo "usage: install-agents.sh [--dry-run] [--uninstall] [--provider claude|codex|auto] [--runtime-root PATH] [--accept-llm-data-egress] [--parent-deployment-lock-token TOKEN]" >&2
+      echo "usage: install-agents.sh [--dry-run] [--uninstall] [--provider claude|codex|agy|auto] [--runtime-root PATH] [--accept-llm-data-egress] [--parent-deployment-lock-token TOKEN]" >&2
       exit 2
       ;;
   esac
@@ -56,6 +56,8 @@ resolve_executable() {
   runtime=$1
   if [ "$runtime" = claude ]; then
     override=${SULDE_CLAUDE_EXE:-}
+  elif [ "$runtime" = agy ]; then
+    override=${SULDE_AGY_EXE:-}
   else
     override=${SULDE_CODEX_EXE:-}
   fi
@@ -69,27 +71,35 @@ resolve_executable() {
 }
 
 case "$PROVIDER" in
-  claude|codex) ;;
+  claude|codex|agy) ;;
   auto)
-    if [ -n "${CODEX_THREAD_ID:-}${CODEX_CI:-}" ] && [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ]; then
+    _codex_ev="${CODEX_THREAD_ID:-}${CODEX_CI:-}"
+    _claude_ev="${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}"
+    _agy_ev="${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_CONVERSATION_ID:-}${ANTIGRAVITY_TRAJECTORY_ID:-}${ANTIGRAVITY_LS_ADDRESS:-}${AGY:-}"
+    if [ -n "$_codex_ev" ] && [ -z "$_claude_ev" ] && [ -z "$_agy_ev" ]; then
       PROVIDER=codex
-    elif [ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ] && [ -z "${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]; then
+    elif [ -n "$_claude_ev" ] && [ -z "$_codex_ev" ] && [ -z "$_agy_ev" ]; then
       PROVIDER=claude
+    elif [ -n "$_agy_ev" ] && [ -z "$_claude_ev" ] && [ -z "$_codex_ev" ]; then
+      PROVIDER=agy
     else
       claude_exe=$(resolve_executable claude || true)
       codex_exe=$(resolve_executable codex || true)
-      if [ -n "$claude_exe" ] && [ -z "$codex_exe" ]; then
+      agy_exe=$(resolve_executable agy || true)
+      if [ -n "$claude_exe" ] && [ -z "$codex_exe" ] && [ -z "$agy_exe" ]; then
         PROVIDER=claude
-      elif [ -n "$codex_exe" ] && [ -z "$claude_exe" ]; then
+      elif [ -n "$codex_exe" ] && [ -z "$claude_exe" ] && [ -z "$agy_exe" ]; then
         PROVIDER=codex
+      elif [ -n "$agy_exe" ] && [ -z "$claude_exe" ] && [ -z "$codex_exe" ]; then
+        PROVIDER=agy
       else
-        echo "install-agents failed: auto provider is ambiguous; pass --provider claude or --provider codex" >&2
+        echo "install-agents failed: auto provider is ambiguous; pass --provider claude, --provider codex, or --provider agy" >&2
         exit 2
       fi
     fi
     ;;
   *)
-    echo "install-agents failed: provider must be claude, codex, or auto" >&2
+    echo "install-agents failed: provider must be claude, codex, agy, or auto" >&2
     exit 2
     ;;
 esac
@@ -128,7 +138,36 @@ fi
 LAUNCHER_AUTHORITY="$LAUNCHER_HOME/bin/.sulde-launchers.json"
 DEST_DIR=${SULDE_LAUNCHAGENTS_DIR:-"$HOME/Library/LaunchAgents"}
 LAUNCHCTL=${SULDE_LAUNCHCTL:-launchctl}
-SCHEDULER_PYTHON=${SULDE_SCHEDULER_PYTHON:-/usr/bin/python3}
+if [ -n "${SULDE_SCHEDULER_PYTHON:-}" ]; then
+  SCHEDULER_PYTHON=$SULDE_SCHEDULER_PYTHON
+elif [ -e "$KB_HOME/venv/bin/python" ] || [ -L "$KB_HOME/venv/bin/python" ]; then
+  SCHEDULER_PYTHON="$KB_HOME/venv/bin/python"
+else
+  SCHEDULER_PYTHON=$(command -v python3 || true)
+fi
+if [ ! -x "$SCHEDULER_PYTHON" ]; then
+  echo "install-agents failed: scheduler Python is not executable: $SCHEDULER_PYTHON" >&2
+  exit 2
+fi
+case "$SCHEDULER_PYTHON" in
+  /*) ;;
+  *) SCHEDULER_PYTHON=$(CDPATH= cd -- "$(dirname -- "$SCHEDULER_PYTHON")" && pwd)/$(basename -- "$SCHEDULER_PYTHON") ;;
+esac
+# Check the selected consumer before creating scheduler state or taking a lock.
+# Keep its venv invocation path; resolving the binary would lose sys.prefix.
+if ! "$SCHEDULER_PYTHON" -B - "$SCRIPT_DIR/platform_runtime.py" <<'PY'
+import runpy
+import sys
+
+minimum, maximum = runpy.run_path(sys.argv[1])["PYTHON_RANGE"]
+if not minimum <= sys.version_info[:2] <= maximum:
+    raise SystemExit("install-agents failed: supported Python %s.%s through %s.%s; selected %s" %
+                     (*minimum, *maximum, sys.version.split()[0]))
+PY
+then
+  echo "install-agents failed: scheduler Python preflight failed: $SCHEDULER_PYTHON" >&2
+  exit 2
+fi
 if [ -n "${SULDE_DEPLOYMENT_LOCK_DIR:-}" ]; then
   LOCK_DIR=$SULDE_DEPLOYMENT_LOCK_DIR
 elif [ -n "${SULDE_HOME:-}" ] || [ -z "${SULDE_KB_HOME:-}" ]; then
@@ -206,10 +245,6 @@ PY
 trap 'cleanup $?' EXIT
 trap 'exit 130' HUP INT TERM
 
-if [ ! -x "$SCHEDULER_PYTHON" ]; then
-  echo "install-agents failed: scheduler Python is not executable: $SCHEDULER_PYTHON" >&2
-  exit 2
-fi
 if ! command -v "$LAUNCHCTL" >/dev/null 2>&1 && [ ! -x "$LAUNCHCTL" ]; then
   echo "install-agents failed: launchctl is unavailable: $LAUNCHCTL" >&2
   exit 2
@@ -234,7 +269,7 @@ except (OSError, UnicodeError, json.JSONDecodeError) as error:
     raise SystemExit(f"install-agents failed: parent deployment lock is unavailable: {error}")
 if (
     owner.get("schema_version") != 1
-    or owner.get("operation") != "codex-plugin-install"
+    or owner.get("operation") not in {"codex-plugin-install", "agy-plugin-install"}
     or owner.get("token") != expected_token
     or owner.get("pid") != expected_pid
 ):
@@ -448,20 +483,6 @@ PY
   fi
 fi
 
-if [ "$DRY_RUN" = false ] && [ "$UNINSTALL" = false ]; then
-  "$SCHEDULER_PYTHON" - "$RUNTIME_ROOT" "$KB_HOME" <<'PY'
-from pathlib import Path
-import sys
-
-runtime = Path(sys.argv[1]).expanduser().resolve()
-kb_home = Path(sys.argv[2]).expanduser()
-sys.path.insert(0, str(runtime / "scripts" / "kb"))
-from production_recovery_readiness import provision_recovery_key
-
-provision_recovery_key(kb_home)
-PY
-fi
-
 WRAPPER="$STAGING_DIR/sulde-scheduled-run"
 "$SCHEDULER_PYTHON" - "$WRAPPER" <<'PY'
 from pathlib import Path
@@ -628,6 +649,7 @@ allowed_environment = {
     "LOGNAME",
     "PATH",
     "SULDE_AGENT_PROVIDER",
+    "SULDE_AGY_EXE",
     "SULDE_CLAUDE_EXE",
     "SULDE_CODEX_EXE",
     "SULDE_HOST_PROVIDER",
@@ -686,6 +708,7 @@ descriptor = kb_home / "deployment-generation.json"
 launcher_manifest = launcher_home / "bin/.sulde-launchers.json"
 
 targets = {
+    "com.sulde.agy-harvest": "scripts/kb/agy-harvest.py",
     "com.sulde.auto-sediment": "scripts/kb/auto-sediment.py",
     "com.sulde.codex-harvest": "scripts/kb/codex-harvest.py",
     "com.sulde.daily-distill": "scripts/kb/auto-distill.py",
@@ -693,6 +716,7 @@ targets = {
     "com.sulde.governance-weekly": "scripts/kb/governance-report.py",
     "com.sulde.graph-audit": "scripts/kb/graph-audit.py",
     "com.sulde.heartbeat": "scripts/kb/heartbeat.py",
+    "com.sulde.hook-observer": "scripts/kb/observer_runner.py",
     "com.sulde.kb-aging": "scripts/kb/kb-aging.py",
     "com.sulde.kb-dedup": "scripts/kb/kb-dedup.py",
     "com.sulde.life-cycle": "scripts/kb/life-cycle.py",
@@ -707,13 +731,10 @@ targets = {
 def replace_machine_path(value: str) -> str:
     replacements = {
         "__SULDE_SOURCE_ROOT__": str(runtime_root),
-        "/Users/eric/ClaudePlugin/sulde-cc-pro": str(runtime_root),
+        "__SULDE_SCHEDULER_PYTHON__": python,
         "__SULDE_KB_HOME__": str(kb_home),
-        "/Users/eric/.claude/plugins/data/sulde-cc/kb": str(kb_home),
         "__SULDE_CODEX_SESSIONS__": str(user_home / ".codex/sessions"),
-        "/Users/eric/.codex/sessions": str(user_home / ".codex/sessions"),
         "__SULDE_USER_BIN__": str(user_home / ".local/bin"),
-        "/Users/eric/.local/bin": str(user_home / ".local/bin"),
     }
     for old, new in replacements.items():
         value = value.replace(old, new)
@@ -761,7 +782,7 @@ for template in sorted(template_dir.glob("*.plist")):
         "SULDE_SCHEDULER_OWNER": provider,
         "SULDE_RUNTIME_ROOT": str(runtime_root),
         "SULDE_RUNTIME_GENERATION": generation,
-        "SULDE_CLAUDE_EXE" if provider == "claude" else "SULDE_CODEX_EXE": provider_executable,
+        "SULDE_CLAUDE_EXE" if provider == "claude" else ("SULDE_AGY_EXE" if provider == "agy" else "SULDE_CODEX_EXE"): provider_executable,
     })
     payload["EnvironmentVariables"] = rendered_environment
     for key in ("StandardOutPath", "StandardErrorPath"):

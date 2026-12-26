@@ -3,15 +3,46 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import importlib.util
 from pathlib import Path
 from typing import Callable, Sequence
+
+try:
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+    from sulde.platform.path_guard import open_regular_lock
+except ModuleNotFoundError:
+    _kb_cli_root = Path(__file__).resolve().parents[2]
+    _kb_cli_mods = []
+    for _mod_name, _target in (
+        ("_sulde_kb_cli_file_lock", _kb_cli_root / "sulde" / "platform" / "file_lock.py"),
+        ("_sulde_kb_cli_path_guard", _kb_cli_root / "sulde" / "platform" / "path_guard.py"),
+    ):
+        _mod = sys.modules.get(_mod_name)
+        if _mod is None:
+            _spec = importlib.util.spec_from_file_location(_mod_name, _target)
+            if _spec is None or _spec.loader is None:
+                raise
+            _mod = importlib.util.module_from_spec(_spec)
+            sys.modules[_mod_name] = _mod
+            _spec.loader.exec_module(_mod)
+        _kb_cli_mods.append(_mod)
+    lock_exclusive_nonblocking = _kb_cli_mods[0].lock_exclusive_nonblocking
+    unlock = _kb_cli_mods[0].unlock
+    open_regular_lock = _kb_cli_mods[1].open_regular_lock
 
 
 _COMMANDS: dict[str, tuple[Path, tuple[str, ...]]] = {
     "build": (Path("tools/kb-index/build.py"), ()),
+    "ingest": (Path("tools/kb-index/build.py"), ("--ingest",)),
+    "get": (Path("tools/kb-index/document_store.py"), ()),
+    "ingest-status": (Path("tools/kb-index/document_store.py"), ("--op-key",)),
+    "storage": (Path("tools/kb-index/storage.py"), ()),
     "search": (Path("tools/kb-index/search.py"), ()),
     "related": (Path("tools/kb-index/search.py"), ("related",)),
     "fleet": (Path("scripts/kb/fleet.py"), ()),
@@ -19,15 +50,61 @@ _COMMANDS: dict[str, tuple[Path, tuple[str, ...]]] = {
     "mem-embed": (Path("tools/kb-index/memory.py"), ("embed-pending",)),
     "mem-search": (Path("tools/kb-index/memory.py"), ("search",)),
     "mem-annotate": (Path("tools/kb-index/memory.py"), ("annotate",)),
+    "mem-correct": (Path("tools/kb-index/memory.py"), ("correct",)),
     "mem-graph": (Path("tools/kb-index/memory.py"), ("graph",)),
     "mem-recent": (Path("tools/kb-index/memory.py"), ("recent",)),
+    "mem-distill-status": (Path("scripts/kb/auto-distill.py"), ("--status",)),
     "mem-prune": (Path("tools/kb-index/memory.py"), ("prune",)),
+    "mem-audit-stale": (Path("tools/kb-index/mem_stale_audit.py"), ()),
+    "mem-freshness": (Path("tools/kb-index/memory_freshness.py"), ("inspect",)),
+    "mem-embed-batch": (Path("tools/kb-index/memory_freshness.py"), ("embed-batch",)),
 }
 
 
 def command_names() -> tuple[str, ...]:
     """Return public KB subcommands in their stable display order."""
     return tuple(_COMMANDS)
+
+
+def independent_index_state(database: Path) -> dict | None:
+    """Bounded read-only health; None means legacy package-owned indexing."""
+    try:
+        from sulde.storage import connect_pg, resolve
+        target = resolve(database.parent)
+        if target.backend == "postgres":
+            with closing(connect_pg(target, readonly=True)) as connection:
+                meta = {r["key"]:r["value"] for r in connection.execute("SELECT * FROM knowledge.meta")}
+            revision = int(meta["knowledge_revision"])
+            indexed = int(meta.get("knowledge_indexed_revision", "0"))
+            return {**target.describe(), "authority": "knowledge_database", "revision": revision,
+                    "indexed_revision": indexed, "stale": meta.get("schema_version") != "3" or revision != indexed}
+    except Exception as error:
+        return {"authority": "unknown", "stale": None, "error": type(error).__name__, "automatic_fallback": False}
+    if not database.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as c:
+            meta = dict(c.execute("SELECT key,value FROM meta WHERE key IN "
+                "('knowledge_store_schema','knowledge_revision','knowledge_indexed_revision','schema_version')"))
+            tables = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('knowledge_documents','knowledge_revisions')")}
+            if "knowledge_store_schema" not in meta:
+                # Empty tables may remain after a failed first migration; retained
+                # originals/history cannot be silently reclassified as a legacy index.
+                for table in sorted(tables):
+                    if c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                        raise ValueError("knowledge originals exist without migration identity")
+                return None
+            if meta["knowledge_store_schema"] != "1" or tables != {"knowledge_documents", "knowledge_revisions"}:
+                raise ValueError("unsupported or incomplete knowledge store schema")
+        revision = int(meta["knowledge_revision"])
+        indexed = int(meta["knowledge_indexed_revision"])
+        return {"authority": "knowledge_database", "revision": revision, "indexed_revision": indexed,
+                "stale": meta["knowledge_store_schema"] != "1" or meta.get("schema_version") != "3"
+                or revision < 0 or revision != indexed}
+    except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+        return {"authority": "unknown", "stale": None, "error": type(error).__name__}
 
 
 class CliUnavailableError(RuntimeError):
@@ -88,6 +165,8 @@ def build_command(
         entry, prefix = _COMMANDS[subcommand]
     except KeyError as error:
         raise ValueError(f"unknown KB CLI subcommand: {subcommand}") from error
+    if subcommand == "ingest-status" and arguments and arguments[0] == "--op-key":
+        prefix = ()  # Both the positional form and the documented flag work.
     interpreter = python or resolve_venv_python(home)
     if interpreter is None:
         raise CliUnavailableError(
@@ -174,7 +253,8 @@ def run_cli(
 
 
 def _append_diagnostic(log_path: Path, subcommand: str, result: CliResult) -> None:
-    message = f"[sulde-kb-cli] command={subcommand} status={result.status}"
+    ts = datetime.now(timezone.utc).isoformat()
+    message = f"{ts} [sulde-kb-cli] command={subcommand} status={result.status}"
     if result.returncode is not None:
         message += f" exit_code={result.returncode}"
     if result.detail:
@@ -244,6 +324,21 @@ def spawn_cli(
         return SpawnResult(result.status)
 
 
+def build_lock_busy(lock_path: Path) -> bool:
+    """Non-blocking probe: return True iff an active builder holds the OS lock."""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open_regular_lock(lock_path, stop_at=lock_path.parent) as handle:
+            try:
+                lock_exclusive_nonblocking(handle)
+            except BlockingIOError:
+                return True
+            unlock(handle)
+            return False
+    except OSError:
+        return True
+
+
 def _supervise(arguments: Sequence[str]) -> int:
     if len(arguments) < 5:
         return 2
@@ -256,25 +351,54 @@ def _supervise(arguments: Sequence[str]) -> int:
         return 2
     subcommand = arguments[4]
     cli_arguments = arguments[5:]
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("ab") as stream:
-            result = run_cli(
-                root,
-                home,
-                subcommand,
-                cli_arguments,
-                timeout=timeout,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
+    lock_handle = None
+    if subcommand == "build":
+        lock_path = home / "build.lock"
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_handle = open_regular_lock(lock_path, stop_at=home)
+            lock_exclusive_nonblocking(lock_handle)
+            lock_handle.seek(0)
+            lock_handle.truncate()
+            lock_handle.write(f"{os.getpid()}\n")
+            lock_handle.flush()
+        except BlockingIOError:
+            if lock_handle is not None:
+                lock_handle.close()
+            return 0
+        except OSError as error:
+            if lock_handle is not None:
+                lock_handle.close()
+            _append_diagnostic(
+                log_path, subcommand, CliResult("lock_unavailable", detail=f"{type(error).__name__}: {error}")
             )
-    except OSError as error:
-        result = CliResult(
-            "log_unavailable",
-            detail=f"{type(error).__name__}: {error}",
-        )
-    _append_diagnostic(log_path, subcommand, result)
-    return result.returncode or (0 if result.ok else 1)
+            return 1
+    try:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("ab") as stream:
+                result = run_cli(
+                    root,
+                    home,
+                    subcommand,
+                    cli_arguments,
+                    timeout=timeout,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                )
+        except OSError as error:
+            result = CliResult(
+                "log_unavailable",
+                detail=f"{type(error).__name__}: {error}",
+            )
+        _append_diagnostic(log_path, subcommand, result)
+        return result.returncode or (0 if result.ok else 1)
+    finally:
+        if lock_handle is not None:
+            try:
+                unlock(lock_handle)
+            finally:
+                lock_handle.close()
 
 
 if __name__ == "__main__":

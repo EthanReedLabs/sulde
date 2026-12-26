@@ -23,14 +23,14 @@ L2_SCRIPT = Path(__file__).with_name("l2-draft.py")
 CHANNEL = "threshold_proposal"
 ACTIONS = {"accept": "accepted", "reject": "rejected"}
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
 
 class ReviewError(RuntimeError):
     """A validation failure that leaves the registry unchanged."""
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde/data/kb"
 
 
 def load_l2_module():

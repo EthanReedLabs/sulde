@@ -9,9 +9,11 @@ explicit installation contract so a plugin update cannot look healthy while
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ from sulde_paths import launcher_home as canonical_launcher_home
 
 
 SCHEMA = "sulde-launcher-install-v1"
-SPEC_VERSION = 12
+SPEC_VERSION = 14
 MANIFEST_NAME = ".sulde-launchers.json"
 DELIVERY_GENERATION_SCHEMA = "sulde-delivery-generation-v1"
 DELIVERY_GENERATION_NAME = "generation.json"
@@ -106,53 +108,22 @@ class ScriptEffectProfile:
 
 
 LAUNCHERS = (
-    LauncherSpec(
-        "sulde-statusline.py",
-        "SULDE_STATUS_SCRIPT",
-        "scripts/kb/sulde-statusline.py",
-        "statusline",
-    ),
+    LauncherSpec("sulde-statusline.py", "SULDE_STATUS_SCRIPT", "scripts/kb/sulde-statusline.py", "statusline"),
     LauncherSpec("kb-index", "SULDE_KB_INDEX", "scripts/kb/kb-index", "python"),
     LauncherSpec("sulde-kb-mcp", "SULDE_KB_MCP", "scripts/kb/kb-mcp", "python"),
     LauncherSpec("mem-sync", "SULDE_MEM_SYNC", "scripts/kb/mem-sync.py", "python"),
-    LauncherSpec(
-        "model-dispatch",
-        "SULDE_MODEL_DISPATCH",
-        "scripts/kb/model-dispatch.py",
-        "python",
-    ),
-    LauncherSpec(
-        "intent-guardian",
-        "SULDE_INTENT_GUARDIAN",
-        "scripts/kb/intent-guardian.py",
-        "python",
-    ),
+    LauncherSpec("model-dispatch", "SULDE_MODEL_DISPATCH", "scripts/kb/model-dispatch.py", "python"),
+    LauncherSpec("intent-guardian", "SULDE_INTENT_GUARDIAN", "scripts/kb/intent-guardian.py", "python"),
+    LauncherSpec("sulde-hygiene", "SULDE_HYGIENE", "scripts/kb/sulde-hygiene", "python"),
 )
-
 
 # These are declarations of the only script *shapes* Sulde understands.  They
 # do not grant trust by themselves: installation must also pin the exact local
 # script and interpreter bytes in a protected snapshot outside the workspace.
 SCRIPT_EFFECT_PROFILES = (
-    ScriptEffectProfile(
-        "codex-plugin-validate-v1",
-        "skills/.system/plugin-creator/scripts/validate_plugin.py",
-        "read",
-        "plugin-root-only",
-    ),
-    ScriptEffectProfile(
-        "codex-plugin-cachebuster-v1",
-        "skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py",
-        "local_write",
-        "plugin-root-with-optional-cachebuster",
-    ),
-    ScriptEffectProfile(
-        "sulde-agent-runtime-git-lifecycle-v1",
-        "scripts/kb/agent-runtime.py",
-        "local_write",
-        "agent-runtime-git-lifecycle-v1",
-        "runtime",
-    ),
+    ScriptEffectProfile("codex-plugin-validate-v1", "skills/.system/plugin-creator/scripts/validate_plugin.py", "read", "plugin-root-only"),
+    ScriptEffectProfile("codex-plugin-cachebuster-v1", "skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py", "local_write", "plugin-root-with-optional-cachebuster"),
+    ScriptEffectProfile("sulde-agent-runtime-git-lifecycle-v1", "scripts/kb/agent-runtime.py", "local_write", "agent-runtime-git-lifecycle-v1", "runtime"),
 )
 
 
@@ -171,10 +142,18 @@ def configure_utf8_stdio() -> None:
                 pass
 
 
-def default_kb_home() -> Path:
-    from sulde_paths import kb_home as canonical_kb_home
+def _load_sibling(name: str):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        loader = sys.modules.get("sulde.loader") or importlib.import_module("sulde.loader")
+        return loader.load_module(Path(__file__).resolve().with_name(f"{name}.py"), name=name)
 
-    return canonical_kb_home()
+
+def default_kb_home() -> Path:
+    return _load_sibling("sulde_paths").kb_home()
 
 
 def default_source_root() -> Path:
@@ -203,32 +182,54 @@ def _runtime_files(source_root: Path) -> Iterable[Path]:
     for prefix in RUNTIME_CODE_PREFIXES:
         directory = source_root / prefix
         if not directory.is_dir():
-            raise LauncherContractError(
-                f"runtime code directory is missing: {directory}"
-            )
-        for path in sorted(directory.rglob("*")):
-            relative_parts = path.relative_to(source_root).parts
-            if "__pycache__" in relative_parts or path.suffix.casefold() == ".pyc":
-                raise LauncherContractError(
-                    f"runtime code contains executable Python bytecode: {path}"
-                )
-            if not path.is_file():
-                continue
-            yield path
+            raise LauncherContractError(f"runtime code directory is missing: {directory}")
+        found: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(str(directory)):
+            for dname in dirnames:
+                if dname == "__pycache__":
+                    raise LauncherContractError(f"runtime code contains executable Python bytecode: {os.path.join(dirpath, dname)}")
+            dirnames[:] = [dname for dname in dirnames if dname != "__pycache__"]
+            for fname in filenames:
+                full = os.path.join(dirpath, fname)
+                if Path(fname).suffix.casefold() == ".pyc":
+                    raise LauncherContractError(f"runtime code contains executable Python bytecode: {full}")
+                if os.path.isfile(full):
+                    found.append(Path(full))
+        found.sort()
+        yield from found
+
+
+def _read_file_bytes(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        return handle.read()
+
+
+def _hash_relative_files(root: Path, files: list[Path]) -> str:
+    digest = hashlib.sha256()
+    if len(files) >= 32:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for offset in range(0, len(files), 64):
+                batch = files[offset : offset + 64]
+                for path, data in zip(batch, pool.map(_read_file_bytes, batch)):
+                    relative = path.relative_to(root).as_posix().encode("utf-8")
+                    digest.update(len(relative).to_bytes(8, "big"))
+                    digest.update(relative)
+                    digest.update(data)
+    else:
+        for path in files:
+            relative = path.relative_to(root).as_posix().encode("utf-8")
+            digest.update(len(relative).to_bytes(8, "big"))
+            digest.update(relative)
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+    return digest.hexdigest()
 
 
 def runtime_digest(source_root: Path) -> str:
     """Hash runtime paths and bytes so source and installed wiring cannot drift."""
     root = source_root.resolve()
-    digest = hashlib.sha256()
-    for path in _runtime_files(root):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    return digest.hexdigest()
+    return _hash_relative_files(root, list(_runtime_files(root)))
 
 
 def _runtime_tree_digest(source_root: Path, *, ignore_bytecode: bool) -> str:
@@ -238,30 +239,35 @@ def _runtime_tree_digest(source_root: Path, *, ignore_bytecode: bool) -> str:
     root = argument.resolve()
     if not root.is_dir():
         raise LauncherContractError(f"runtime is missing: {root}")
-    digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise LauncherContractError(f"runtime tree contains a symlink: {path}")
-        relative_parts = path.relative_to(root).parts
-        if ".git" in relative_parts:
-            raise LauncherContractError(
-                f"runtime tree contains repository metadata: {path}"
-            )
-        if "__pycache__" in relative_parts or path.suffix.casefold() == ".pyc":
-            if ignore_bytecode:
-                continue
-            raise LauncherContractError(
-                f"runtime tree contains executable Python bytecode: {path}"
-            )
-        if not path.is_file():
-            continue
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    return digest.hexdigest()
+    selected: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            full_d = os.path.join(dirpath, dname)
+            if os.path.islink(full_d):
+                raise LauncherContractError(f"runtime tree contains a symlink: {full_d}")
+            if dname == ".git":
+                raise LauncherContractError(f"runtime tree contains repository metadata: {full_d}")
+            if dname == "__pycache__":
+                if ignore_bytecode:
+                    continue
+                raise LauncherContractError(f"runtime tree contains executable Python bytecode: {full_d}")
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            full_f = os.path.join(dirpath, fname)
+            if os.path.islink(full_f):
+                raise LauncherContractError(f"runtime tree contains a symlink: {full_f}")
+            if fname == ".git":
+                raise LauncherContractError(f"runtime tree contains repository metadata: {full_f}")
+            if Path(fname).suffix.casefold() == ".pyc":
+                if ignore_bytecode:
+                    continue
+                raise LauncherContractError(f"runtime tree contains executable Python bytecode: {full_f}")
+            if os.path.isfile(full_f):
+                selected.append(Path(full_f))
+    selected.sort()
+    return _hash_relative_files(root, selected)
 
 
 def runtime_tree_digest(source_root: Path) -> str:
@@ -269,35 +275,11 @@ def runtime_tree_digest(source_root: Path) -> str:
     return _runtime_tree_digest(source_root, ignore_bytecode=False)
 
 
+import delivery_seal
+
+
 def _delivery_generation_payload(source_root: Path) -> dict[str, Any] | None:
-    root = source_root.expanduser().resolve()
-    path = root.parent / ".codex-plugin" / DELIVERY_GENERATION_NAME
-    if not path.exists():
-        return None
-    if path.is_symlink() or not path.is_file():
-        raise LauncherContractError(f"delivery generation is unsafe: {path}")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise LauncherContractError(f"delivery generation is invalid: {path}") from error
-    version = payload.get("plugin_version") if isinstance(payload, dict) else None
-    if not isinstance(payload, dict) or not isinstance(version, str) or not version:
-        raise LauncherContractError("delivery generation has no plugin version")
-    expected = {
-        "schema": DELIVERY_GENERATION_SCHEMA,
-        "schema_version": 1,
-        "provider": "codex",
-    }
-    for key, value in expected.items():
-        if payload.get(key) != value:
-            raise LauncherContractError(f"delivery generation mismatch: {key}")
-    tree_sha256 = payload.get("runtime_tree_sha256")
-    generation = payload.get("generation")
-    if not isinstance(tree_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256):
-        raise LauncherContractError("delivery generation has an invalid runtime digest")
-    if generation != f"{version}:{tree_sha256}":
-        raise LauncherContractError("delivery generation mismatch: generation")
-    return payload
+    return delivery_seal.delivery_generation_payload(source_root, error_cls=LauncherContractError)
 
 
 def delivery_generation(source_root: Path) -> dict[str, Any] | None:
@@ -508,13 +490,11 @@ def resolve_target(
 
     claude_home = Path(env.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).expanduser()
     codex_home = Path(env.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    agy_runtime = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home()).expanduser() / ".gemini/config/plugins/sulde/runtime"
     candidates = [
-        *claude_home.glob(
-            "plugins/cache/sulde/sulde-cc/*/" + spec.target_relative
-        ),
-        *codex_home.glob(
-            "plugins/cache/sulde-local/sulde/*/runtime/" + spec.target_relative
-        ),
+        *claude_home.glob("plugins/cache/sulde/sulde-cc/*/" + spec.target_relative),
+        *codex_home.glob("plugins/cache/sulde-local/sulde/*/runtime/" + spec.target_relative),
+        agy_runtime / spec.target_relative,
     ]
     files = sorted(
         (candidate.resolve() for candidate in candidates if candidate.is_file()),
@@ -531,12 +511,14 @@ sys.dont_write_bytecode = True
 
 import glob
 import hashlib
+import importlib
 import json
 import os
 import re
 import runpy
 import shutil
 import subprocess
+from pathlib import Path
 
 NO_BYTECODE_ENV = os.environ.copy()
 NO_BYTECODE_ENV["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -601,7 +583,7 @@ def _runtime_digest(source_root):
                 if filename.lower().endswith(".pyc"):
                     return None
                 selected.append(os.path.join(directory, filename))
-        for path in sorted(selected):
+        for path in sorted(selected, key=Path):
             relative = os.path.relpath(path, source_root).replace(os.sep, "/").encode("utf-8")
             digest.update(len(relative).to_bytes(8, "big"))
             digest.update(relative)
@@ -629,7 +611,7 @@ def _runtime_tree_digest(source_root):
             if filename.lower().endswith(".pyc") or filename == ".git":
                 return None
             selected.append(path)
-    for path in sorted(selected):
+    for path in sorted(selected, key=Path):
         relative = os.path.relpath(path, source_root).replace(os.sep, "/").encode("utf-8")
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
@@ -643,18 +625,23 @@ def _verify_delivery_generation(source_root):
     """Validate the immutable activation seal without rescanning its whole tree."""
     if EXPECTED_GENERATION is None:
         return True
-    path = os.path.join(source_root, os.pardir, ".codex-plugin", "generation.json")
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, UnicodeError, ValueError):
-        return False
-    return (
-        isinstance(payload, dict)
-        and payload.get("schema") == "sulde-delivery-generation-v1"
-        and payload.get("generation") == EXPECTED_GENERATION
-        and payload.get("runtime_tree_sha256") == EXPECTED_RUNTIME_TREE_SHA256
-    )
+    for expected_provider, seal_dir in (("codex", ".codex-plugin"), ("agy", ".antigravity-plugin")):
+        path = os.path.join(source_root, os.pardir, seal_dir, "generation.json")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, UnicodeError, ValueError):
+            return False
+        return (
+            isinstance(payload, dict)
+            and payload.get("schema") == "sulde-delivery-generation-v1"
+            and payload.get("provider") == expected_provider
+            and payload.get("generation") == EXPECTED_GENERATION
+            and payload.get("runtime_tree_sha256") == EXPECTED_RUNTIME_TREE_SHA256
+        )
+    return False
 
 
 def _version_key(path):
@@ -674,14 +661,9 @@ def resolve():
     claude_home = os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
     codex_home = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
     patterns = (
-        os.path.join(
-            claude_home, "plugins", "cache", "sulde", "sulde-cc", "*",
-            *TARGET_RELATIVE.split("/"),
-        ),
-        os.path.join(
-            codex_home, "plugins", "cache", "sulde-local", "sulde", "*", "runtime",
-            *TARGET_RELATIVE.split("/"),
-        ),
+        os.path.join(claude_home, "plugins", "cache", "sulde", "sulde-cc", "*", *TARGET_RELATIVE.split("/")),
+        os.path.join(codex_home, "plugins", "cache", "sulde-local", "sulde", "*", "runtime", *TARGET_RELATIVE.split("/")),
+        os.path.join(os.path.expanduser("~/.gemini"), "config", "plugins", "sulde", "runtime", *TARGET_RELATIVE.split("/")),
     )
     candidates = sorted(
         (candidate for pattern in patterns for candidate in glob.glob(pattern) if os.path.isfile(candidate)),
@@ -690,13 +672,58 @@ def resolve():
     return (candidates[-1], False) if candidates else (None, False)
 
 
-def _fail(reason):
-    bootstrap = os.path.join(HINT, "scripts", "kb", "bootstrap.sh")
-    generation = os.path.join(HINT, os.pardir, ".codex-plugin", "generation.json")
-    repair = " --repair-generated-bytecode" if os.path.isfile(generation) else ""
-    instruction = (
-        f"run {bootstrap} --launchers-only{repair} --host <claude|codex>"
-    )
+def _valid_runtime_root(candidate):
+    return isinstance(candidate, str) and bool(candidate) and os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, "scripts", "kb", "launcher_contract.py"))
+
+def _manifest_source_root(manifest_path):
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    candidate = payload.get("source_root") if isinstance(payload, dict) else None
+    return candidate if _valid_runtime_root(candidate) else None
+
+def _resolve_repair_root(discovered_root=None, stale_hint=False):
+    if not stale_hint and os.path.isdir(HINT):
+        return HINT
+    sibling = _manifest_source_root(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".sulde-launchers.json"))
+    if sibling:
+        return sibling
+    explicit = [os.path.expanduser(os.environ[n].strip()) for n in ("SULDE_LAUNCHER_HOME", "SULDE_HOME") if os.environ.get(n, "").strip()]
+    test_mode = os.environ.get("SULDE_TEST_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
+    for home_dir in (explicit or ([] if test_mode else [os.path.expanduser("~/.sulde")])):
+        found = _manifest_source_root(os.path.join(home_dir, "bin", ".sulde-launchers.json"))
+        if found:
+            return found
+    if _valid_runtime_root(discovered_root):
+        return discovered_root
+    if discovered_root is None:
+        resolved_target, _ = resolve()
+        resolved_root = _source_root(resolved_target) if resolved_target else None
+        if _valid_runtime_root(resolved_root):
+            return resolved_root
+    return None
+
+def _fail(reason, discovered_root=None, stale_hint=False):
+    repair_root = _resolve_repair_root(discovered_root=discovered_root, stale_hint=stale_hint)
+    if repair_root:
+        bootstrap = os.path.join(repair_root, "scripts", "kb", "bootstrap.sh")
+        contract_script = os.path.join(repair_root, "scripts", "kb", "launcher_contract.py")
+        configurator = os.path.join(repair_root, "scripts", "kb", "configure-statusline.py")
+        has_gen = any(os.path.isfile(os.path.join(HINT, os.pardir, d, "generation.json")) for d in (".codex-plugin", ".antigravity-plugin"))
+        repair = " --repair-generated-bytecode" if (not stale_hint and EXPECTED_GENERATION is not None and repair_root == HINT and has_gen) else ""
+        py_cmd = EXPECTED_INTERPRETER if os.path.isfile(EXPECTED_INTERPRETER) else sys.executable
+        if TARGET_KIND == "statusline":
+            instruction = f'run "{py_cmd}" "{configurator}" --install (or bash "{bootstrap}" --launchers-only{repair} --host <claude|codex|agy>)'
+        elif os.name == "nt":
+            instruction = f'run "{py_cmd}" "{contract_script}" install --source-root "{repair_root}" or bash "{bootstrap}" --launchers-only{repair} --host <claude|codex|agy>'
+        else:
+            instruction = f"run {bootstrap} --launchers-only{repair} --host <claude|codex|agy>"
+    elif TARGET_KIND == "statusline":
+        instruction = "reinstall Sulde plugin and run configure-statusline.py --install"
+    else:
+        instruction = "reinstall Sulde plugin and run bootstrap.sh --launchers-only --host <claude|codex|agy>"
     if TARGET_KIND == "statusline":
         print(f"sulde 🔴(接线未同步: {reason}; {instruction})")
         raise SystemExit(0)
@@ -717,12 +744,18 @@ def _rebind_interpreter():
         return
     environment = NO_BYTECODE_ENV.copy()
     environment["SULDE_LAUNCHER_INTERPRETER_REBOUND"] = "1"
+    arguments = [EXPECTED_INTERPRETER, os.path.abspath(__file__), *sys.argv[1:]]
     try:
-        os.execve(
-            EXPECTED_INTERPRETER,
-            [EXPECTED_INTERPRETER, os.path.abspath(__file__), *sys.argv[1:]],
-            environment,
-        )
+        if os.name == "nt":
+            # Windows CRT execve can crash with inherited Hook pipe handles.
+            # Inherit all three streams, wait, and preserve the child's exit.
+            completed = subprocess.run(
+                arguments, env=environment,
+                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            raise SystemExit(completed.returncode)
+        os.execve(EXPECTED_INTERPRETER, arguments, environment)
     except OSError as error:
         _fail(f"runtime interpreter cannot start: {error}")
 
@@ -732,14 +765,23 @@ _rebind_interpreter()
 
 target, override_used = resolve()
 if target is None:
-    _fail(f"target not found: {TARGET_RELATIVE}")
+    _fail(f"target not found: {TARGET_RELATIVE}", discovered_root="", stale_hint=not os.path.isdir(HINT))
 
+hint_present = os.path.isfile(os.path.join(HINT, *TARGET_RELATIVE.split("/")))
+source_kind = "override" if override_used else ("hint" if hint_present else "fallback_cache")
 actual_target = _sha256(target)
 source_root = _source_root(target)
+action = sys.argv[1:]
+if action[:1] == ["--engineering-python"]:
+    action = action[2:]
 deep_verify = (
     sys.argv[1:] == ["--sulde-launcher-probe"]
     or os.environ.get("SULDE_LAUNCHER_DEEP_VERIFY") == "1"
     or EXPECTED_GENERATION is None
+    # A long-lived server verifies its complete selected payload once, before
+    # any lazy import. Query/status CLI calls keep their existing startup path.
+    or (LAUNCHER_NAME == "sulde-kb-mcp" and
+        action[:1] not in (["--engineering-query"], ["--status"], ["--print-home"]))
 )
 actual_runtime = _runtime_digest(source_root) if source_root and deep_verify else EXPECTED_RUNTIME_SHA256
 actual_runtime_tree = (
@@ -748,14 +790,16 @@ actual_runtime_tree = (
     else EXPECTED_RUNTIME_TREE_SHA256
 )
 if not override_used:
+    stale_hint = source_kind == "fallback_cache"
+    discovered = source_root or ""
     if actual_target != EXPECTED_TARGET_SHA256:
-        _fail("entrypoint digest changed")
+        _fail("pinned runtime missing; stale launcher" if stale_hint else "entrypoint digest changed", discovered_root=discovered, stale_hint=stale_hint)
     if source_root is None or not _verify_delivery_generation(source_root):
-        _fail("delivery generation seal changed")
+        _fail("pinned runtime missing; stale launcher" if stale_hint else "delivery generation seal changed", discovered_root=discovered, stale_hint=stale_hint)
     if actual_runtime != EXPECTED_RUNTIME_SHA256:
-        _fail("runtime digest changed")
+        _fail("pinned runtime missing; stale launcher" if stale_hint else "runtime digest changed", discovered_root=discovered, stale_hint=stale_hint)
     if actual_runtime_tree != EXPECTED_RUNTIME_TREE_SHA256:
-        _fail("runtime tree digest changed")
+        _fail("pinned runtime missing; stale launcher" if stale_hint else "runtime tree digest changed", discovered_root=discovered, stale_hint=stale_hint)
 
 if sys.argv[1:] == ["--sulde-launcher-probe"]:
     print(json.dumps({
@@ -1652,6 +1696,61 @@ def _atomic_write(
         raise
 
 
+def _mcp_key(digest: str, sealed: dict[str, Any] | None) -> str:
+    # Equal code with a new cachebuster still has a distinct immutable seal.
+    if sealed is None:
+        return digest
+    identity = json.dumps(sealed, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(identity).hexdigest()
+
+
+def retain_mcp_runtime(home: Path, root: Path, sealed: dict[str, Any] | None) -> Path:
+    """Publish one complete code snapshot; never collect a running generation.
+
+    A Git checkout is an explicit development source, not an installed payload.
+    Installed payloads use the existing artifact store, independent of host GC.
+    """
+    if (root / ".git").exists():
+        return root
+    if home.is_relative_to(root):
+        raise LauncherContractError("MCP launcher home overlaps installed code")
+    digest = str(sealed["runtime_tree_sha256"]) if sealed else runtime_tree_digest(root)
+    artifacts = home / "artifacts"
+    if root.is_relative_to(artifacts):
+        return root
+    parent = artifacts / "mcp"
+    destination = parent / _mcp_key(digest, sealed)
+    for path in (artifacts, parent, destination):
+        if path.is_symlink():
+            raise LauncherContractError("MCP artifact path is a symlink")
+    parent.mkdir(parents=True, exist_ok=True)
+    if not destination.exists():
+        temporary = Path(tempfile.mkdtemp(prefix=".prepare-", dir=parent))
+        try:
+            shutil.copytree(root, temporary / "runtime", symlinks=True)
+            if runtime_tree_digest(temporary / "runtime") != digest:
+                raise LauncherContractError("MCP source changed during publication")
+            if sealed is not None:
+                seal_dir = delivery_seal.seal_dir_for_provider(str(sealed.get("provider") or "codex"))
+                metadata = temporary / seal_dir / DELIVERY_GENERATION_NAME
+                metadata.parent.mkdir()
+                metadata.write_text(json.dumps(sealed), encoding="utf-8")
+            try:
+                os.rename(temporary, destination)
+            except OSError:
+                if not destination.is_dir():
+                    raise
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+    retained = destination / "runtime"
+    if runtime_tree_digest(retained) != digest:
+        raise LauncherContractError("retained MCP runtime digest mismatch")
+    if _delivery_generation_payload(retained) != sealed:
+        raise LauncherContractError("retained MCP generation mismatch")
+    return retained
+
+
 def install_launchers(
     kb_home: Path,
     source_root: Path,
@@ -1669,6 +1768,10 @@ def install_launchers(
         if interpreter_home is not None
         else data_root
     )
+    if not (root / ".git").exists() and any(
+        directory.is_relative_to(root) for directory in (data_root, dependency_home)
+    ):
+        raise LauncherContractError("MCP data or interpreter home overlaps installed code")
     interpreter = runtime_interpreter(dependency_home)
     if not interpreter.is_file():
         raise LauncherContractError(
@@ -1678,6 +1781,7 @@ def install_launchers(
     interpreter_prefix = runtime_interpreter_prefix(interpreter, dependency_home)
     runtime_sha256 = runtime_digest(root)
     sealed_generation = delivery_generation(root)
+    mcp_root = retain_mcp_runtime(home, root, sealed_generation)
     runtime_tree_sha256 = (
         str(sealed_generation["runtime_tree_sha256"])
         if sealed_generation is not None
@@ -1693,13 +1797,14 @@ def install_launchers(
     records: dict[str, dict[str, Any]] = {}
     rendered: dict[str, str] = {}
     for spec in LAUNCHERS:
-        target = root / Path(spec.target_relative)
+        selected_root = mcp_root if spec.name == "sulde-kb-mcp" else root
+        target = selected_root / Path(spec.target_relative)
         if not target.is_file():
             raise LauncherContractError(f"launcher target is missing: {target}")
         target_sha256 = sha256_file(target)
         source = render_launcher(
             spec,
-            root,
+            selected_root,
             target_sha256=target_sha256,
             runtime_sha256=runtime_sha256,
             runtime_tree_sha256=runtime_tree_sha256,
@@ -1710,59 +1815,40 @@ def install_launchers(
         )
         rendered[spec.name] = source
         records[spec.name] = {
-            "override_env": spec.override_env,
-            "target_relative": spec.target_relative,
-            "target_kind": spec.target_kind,
-            "target_sha256": target_sha256,
+            "override_env": spec.override_env, "target_relative": spec.target_relative,
+            "target_kind": spec.target_kind, "target_sha256": target_sha256,
             "launcher_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         }
+        if selected_root != root:
+            records[spec.name]["source_root"] = str(selected_root)
 
-    command_effects = build_command_effect_snapshot(
-        runtime_sha256=runtime_sha256,
-        source_root=root,
-        environment=environment,
-    )
+    command_effects = build_command_effect_snapshot(runtime_sha256=runtime_sha256, source_root=root, environment=environment)
     command_effects_text = _snapshot_text(command_effects)
-    command_effects_sha256 = hashlib.sha256(
-        command_effects_text.encode("utf-8")
-    ).hexdigest()
+    command_effects_sha256 = hashlib.sha256(command_effects_text.encode("utf-8")).hexdigest()
 
-    scheduler = scheduler_seal_preflight(
-        data_root, root, runtime_tree_sha256=runtime_tree_sha256, generation=generation,
-    )
+    scheduler = scheduler_seal_preflight(data_root, root, runtime_tree_sha256=runtime_tree_sha256, generation=generation)
     if require_scheduler_seal and scheduler["status"] == "unavailable":
         raise LauncherContractError("scheduler seal preflight incomplete: " + "; ".join(scheduler["reasons"]))
     bin_dir = home / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for spec in LAUNCHERS:
         _atomic_write(bin_dir / spec.name, rendered[spec.name], executable=True)
-    _atomic_write(
-        bin_dir / COMMAND_EFFECT_MANIFEST_NAME,
-        command_effects_text,
-        mode=0o600,
-    )
+    _atomic_write(bin_dir / COMMAND_EFFECT_MANIFEST_NAME, command_effects_text, mode=0o600)
     manifest = {
-        "schema": SCHEMA,
-        "spec_version": SPEC_VERSION,
+        "schema": SCHEMA, "spec_version": SPEC_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "source_root": str(root),
-        "runtime_sha256": runtime_sha256,
-        "runtime_tree_sha256": runtime_tree_sha256,
-        "generation": generation,
-        "interpreter": str(interpreter),
-        "interpreter_sha256": interpreter_sha256,
+        "source_root": str(root), "runtime_sha256": runtime_sha256,
+        "runtime_tree_sha256": runtime_tree_sha256, "generation": generation,
+        "interpreter": str(interpreter), "interpreter_sha256": interpreter_sha256,
         "interpreter_prefix": str(interpreter_prefix),
         "codex_hook_surface_sha256": codex_hook_sha256,
         "codex_hook_file_sha256": codex_hook_files,
-        "command_effects_sha256": command_effects_sha256,
-        "launchers": records,
+        "command_effects_sha256": command_effects_sha256, "launchers": records,
     }
+    if sealed_generation is not None and isinstance(sealed_generation.get("provider"), str):
+        manifest["provider"] = sealed_generation["provider"]
     manifest.update(scheduler["extension"])
-    _atomic_write(
-        bin_dir / MANIFEST_NAME,
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        mode=0o600,
-    )
+    _atomic_write(bin_dir / MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", mode=0o600)
     return manifest
 
 
@@ -1900,7 +1986,31 @@ def verify_installation(
                 issues.append(f"launcher file digest mismatch: {spec.name}")
                 result["healthy"] = False
 
-        hint = manifest_root if manifest_root is not None else (expected_root or Path("."))
+        pinned = record.get("source_root")
+        if pinned is not None and (spec.name != "sulde-kb-mcp" or not isinstance(pinned, str)
+                                   or not Path(pinned).is_absolute()):
+            issues.append(f"launcher {spec.name} source root is invalid")
+            result["healthy"] = False
+            pinned = None
+        hint = Path(pinned) if pinned else (manifest_root or expected_root or Path("."))
+        if pinned:
+            try:
+                relative = hint.relative_to(home / "artifacts" / "mcp")
+                if (len(relative.parts) != 2 or relative.parts[1] != "runtime"
+                        or not _is_sha256(relative.parts[0])
+                        or any(path.is_symlink() for path in (hint, hint.parent, hint.parent.parent,
+                                                             home / "artifacts"))):
+                    raise LauncherContractError("retained MCP path is invalid")
+                retained = _delivery_generation_payload(hint)
+                expected_tree = retained["runtime_tree_sha256"] if retained else relative.parts[0]
+                if (_mcp_key(expected_tree, retained) != relative.parts[0]
+                        or runtime_tree_digest(hint) != expected_tree):
+                    raise LauncherContractError("retained MCP identity mismatch")
+                if (retained.get("generation") if retained else None) != manifest.get("generation"):
+                    raise LauncherContractError("retained MCP generation mismatch")
+            except (OSError, ValueError, LauncherContractError) as error:
+                issues.append(f"launcher {spec.name} retained runtime invalid: {error}")
+                result["healthy"] = False
         target, override_used = resolve_target(spec, hint)
         result["target"] = str(target) if target is not None else None
         result["override_used"] = override_used
@@ -1940,9 +2050,7 @@ def verify_installation(
         else {"status": "unavailable", "reasons": ["runtime_root_missing"]}
     )
     return {
-        "healthy": not unique_issues,
-        "schema": SCHEMA,
-        "spec_version": SPEC_VERSION,
+        "healthy": not unique_issues, "schema": SCHEMA, "spec_version": SPEC_VERSION,
         "manifest": str(home / "bin" / MANIFEST_NAME),
         "source_root": str(manifest_root) if manifest_root is not None else None,
         "runtime_sha256": manifest.get("runtime_sha256"),
@@ -1956,10 +2064,8 @@ def verify_installation(
         "current_generation": expected_generation,
         "codex_hook_surface_sha256": manifest.get("codex_hook_surface_sha256"),
         "current_codex_hook_surface_sha256": expected_codex_hook_surface,
-        "issues": unique_issues,
-        "launchers": launcher_results,
-        "command_effects": command_effects,
-        "scheduler_seal": scheduler,
+        "issues": unique_issues, "launchers": launcher_results,
+        "command_effects": command_effects, "scheduler_seal": scheduler,
     }
 
 
@@ -2013,18 +2119,8 @@ def main() -> int:
                 )
             return 0
         if args.action == "install":
-            install_launchers(
-                args.home,
-                args.source_root,
-                interpreter_home=args.interpreter_home,
-                data_home=args.data_home,
-                require_scheduler_seal=args.require_scheduler_seal,
-            )
-        result = verify_installation(
-            args.home,
-            expected_source_root=args.source_root,
-            data_home=args.data_home,
-        )
+            install_launchers(args.home, args.source_root, interpreter_home=args.interpreter_home, data_home=args.data_home, require_scheduler_seal=args.require_scheduler_seal)
+        result = verify_installation(args.home, expected_source_root=args.source_root, data_home=args.data_home)
     except (OSError, ValueError, LauncherContractError) as error:
         print(f"SULDE LAUNCHERS: FAIL: {error}", file=__import__("sys").stderr)
         return 2

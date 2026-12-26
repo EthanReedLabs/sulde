@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
-"""Run and verify an approved Sulde L3 task through either host provider."""
+"""Run and verify an approved Sulde L3 task through a selected host provider."""
 
 from __future__ import annotations
 
-import argparse
+import argparse, hashlib, importlib, importlib.util, json, os, re, shlex, signal, stat, subprocess, sys, tempfile, threading, time
 from contextlib import contextmanager
 from datetime import datetime
-import hashlib
-import json
-import os
-import re
-import signal
-import shlex
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-from queue import Empty, Queue
 from pathlib import Path
+from queue import Empty, Queue
 from types import SimpleNamespace
 from typing import Any, Iterator
 
@@ -32,25 +20,18 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 _KB_MODULE_DIRECTORY = str(Path(__file__).resolve().parent)
 if _KB_MODULE_DIRECTORY not in sys.path:
     sys.path.insert(0, _KB_MODULE_DIRECTORY)
+import prompt_compiler, stream_verdict
+
+if os.name == "nt":
+    import windows_agent_output as _windows_output
+    import windows_agent_control as _windows_control
 
 from codex_cli_contract import (
-    NATIVE_AUTHORITY_SPEC_VERSION,
-    AUDITED_CODEX_VERSION,
-    CodexCliContractError,
-    bound_codex_executable,
-    canonical_codex_help_observation,
-    codex_probe_environment,
-    codex_probe_spec,
-    successful_version_identity,
+    NATIVE_AUTHORITY_SPEC_VERSION, AUDITED_CODEX_VERSION, CodexCliContractError,
+    bound_codex_executable, canonical_codex_help_observation,
+    codex_probe_environment, codex_probe_spec, successful_version_identity,
 )
-
-from audit_cursor import (
-    AuditCursorError,
-    cursor_digest,
-    load_cursor,
-    save_cursor,
-    scan_increment,
-)
+from audit_cursor import AuditCursorError, cursor_digest, load_cursor, save_cursor, scan_increment
 
 from execution_backend import (
     ExecutionBackend,
@@ -61,38 +42,12 @@ from execution_backend import (
     replay_run_ledger,
 )
 from file_lock import lock_exclusive_nonblocking, unlock
-from correction_intervention import (
-    CorrectionInterventionError,
-    authoritative_snapshot as correction_authoritative_snapshot,
-    authoritative_store_bytes as correction_store_bytes,
-    load_projection as load_correction_projection,
-    queued_corrections,
-    restore_authoritative_store as restore_correction_store,
-    transition_correction,
-)
 from command_template import split_command_template
-from intent_guardian import (
-    GuardianSession,
-    IntentGuardianError,
-    contract_from_brief,
-    event_fingerprint,
-    load_contract,
+from managed_advisory import AdvisorySession
+from provider_events import (
+    extract_brief_summary,
     normalize_hook_event,
     normalize_provider_events,
-    write_contract,
-)
-from intervention import (
-    InterventionError,
-    begin_attempt,
-    canonical_resource_key,
-    mark_attempt_result,
-)
-from intent_critic import (
-    TaskCriticScope,
-    bind_task_critic_checkpoint_event,
-    build_prompt as build_critic_prompt,
-    run_critic,
-    secret_matches as critic_secret_matches,
 )
 from runtime_provider import (
     AGENT_PROVIDER_ENV,
@@ -119,7 +74,6 @@ from dispatch_registry import (
     lookup_retry_op,
     open_request,
     open_retry,
-    retryable as dispatch_attempt_retryable,
     record_closed as record_dispatch_closed,
     record_launched as record_dispatch_launched,
 )
@@ -138,8 +92,6 @@ from usage_ledger import (
     write_usage_report,
 )
 from terminal_invariants import terminal_invariant_failures
-from guardian_program import GuardianProgramError, materialize_completion_permissions
-import native_agent_broker
 
 
 STATE_DIRECTORY = ".codex-agent"  # Stable artifact protocol; provider-neutral since WP36.
@@ -256,7 +208,6 @@ EXECUTION_BINDING_FIELDS = frozenset(
 # can never satisfy the installed-artifact gate below.
 NATIVE_AUTHORITY_SCHEMA = "sulde-installed-native-runtime-authority-v1"
 PERMISSION_PROFILE_SPEC_VERSION = 4
-BROKER_PROTOCOL_SPEC_VERSION = 2
 DEPLOYMENT_GENERATION_SCHEMA = "sulde-installed-deployment-generation-v1"
 DEPLOYMENT_GENERATION_NAME = "deployment-generation.json"
 CODEX_INITIALIZE_MAX_ATTEMPTS = 3
@@ -282,6 +233,9 @@ class CodexGitLayoutError(AgentRuntimeError):
 
 
 def atomic_write(path: Path, content: str) -> None:
+    if os.name == "nt":
+        atomic_write_bytes(path, content.encode("utf-8"))
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -305,6 +259,14 @@ def atomic_write(path: Path, content: str) -> None:
 
 def atomic_write_bytes(path: Path, content: bytes) -> None:
     """Atomically persist opaque control evidence without a text decode."""
+    if os.name == "nt":
+        import windows_secure_store as store
+        parent = store.ensure_private_directory(path.parent)
+        try:
+            parent.publish(path.name, content, replace=True)
+        finally:
+            parent.close()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -375,12 +337,18 @@ def _read_relative_regular_file(
     *,
     label: str,
     snapshot: dict[str, Any] | None = None,
-    pinned_descriptors: list[int] | None = None,
+    pinned_descriptors: list[Any] | None = None,
 ) -> bytes:
     """Read a bounded repo-relative regular file without following symlinks."""
     canonical = _canonical_owned_path(relative)
     if canonical.endswith("/**"):
         raise AgentRuntimeError(f"{label} must identify one regular file")
+    if os.name == "nt":
+        try:
+            return _windows_output.read_regular(root, canonical, maximum=_MAX_CONTROL_BYTES,
+                                                snapshot=snapshot, pins=pinned_descriptors)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError(f"{label} native report rejected: {error}") from error
     try:
         root_path = _lexical_absolute(root).resolve(strict=True)
     except OSError as error:
@@ -425,7 +393,7 @@ def _read_relative_regular_file(
                 pinned_descriptors.append(os.dup(directory_descriptor))
         file_descriptor = os.open(
             parts[-1],
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=directory_descriptor,
         )
         if pinned_descriptors is not None:
@@ -541,9 +509,25 @@ def _settle_provider_result(
     observed_status: str,
     returncode: int,
     streamed_final_message: str,
+    events: Path | None = None,
 ) -> tuple[Any, str]:
     """Select production Codex output authority immediately before settle."""
     final_message = streamed_final_message
+    adapter_valid = True
+    if provider == "adapter:cli-jsonl-v1":
+        stream = getattr(handle, "adapter_stream", None)
+        if stream is None:
+            adapter_valid = False
+            handle.adapter_result = {"protocol_valid": False, "failure": "stream_missing"}
+        else:
+            handle.adapter_result = stream.finish(root=root, report=report, returncode=returncode)
+            adapter_valid = handle.adapter_result["protocol_valid"]
+            final_message = handle.adapter_result["message"]
+    if observed_status not in {"paused", "awaiting_human", "timeout"} and ((provider == "claude" and not test_mode and events is not None) or provider == "agy"):
+        verdict = stream_verdict.verify_provider_stream_json(provider, events, exit_code=returncode)
+        adapter_valid = adapter_valid and bool(verdict["ok"])
+        if provider == "agy" and verdict["ok"] and not final_message and verdict.get("final_text"):
+            final_message = str(verdict["final_text"])
     if provider == "codex" and not test_mode:
         if observed_status in {"paused", "awaiting_human", "timeout"}:
             final_message = ""
@@ -552,7 +536,8 @@ def _settle_provider_result(
                 _read_codex_output_last_message(root, report)
             ).decode("utf-8", "strict")
     result = handle.settle(
-        stop_reason=normalized_stop_reason(observed_status, returncode),
+        stop_reason=("error" if not adapter_valid and observed_status not in {"paused", "awaiting_human", "timeout"}
+                     else normalized_stop_reason(observed_status, returncode)),
         output=final_message,
     )
     return result, final_message
@@ -565,6 +550,11 @@ def _read_durable_worker_report(root: Path, owned_paths: Any) -> tuple[Path, byt
 
 
 def _persist_canonical_worker_report(root: Path, path: Path, canonical: bytes) -> bytes:
+    if os.name == "nt":
+        try:
+            return _windows_output.publish_canonical(root, path, canonical, maximum=_MAX_CONTROL_BYTES)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError(f"canonical worker report native publication failed: {error}") from error
     root_path = _lexical_absolute(root).resolve(strict=True)
     state_path = (root_path / STATE_DIRECTORY).resolve(strict=True)
     if _lexical_absolute(path).parent.resolve(strict=True) != state_path:
@@ -739,7 +729,7 @@ def _close_canonical_worker_report_authority(
     # read, change file identity, or rewrite the durable authority to match.
     # Keep the original inodes alive across sleeps, preventing inode reuse
     # from disguising a replacement as the same authority.
-    pins: list[int] = []
+    pins: list[Any] = []
     try:
         deadline = time.monotonic() + 0.2
         identity = None
@@ -782,7 +772,10 @@ def _close_canonical_worker_report_authority(
         return canonical
     finally:
         for descriptor in pins:
-            os.close(descriptor)
+            if isinstance(descriptor, int):
+                os.close(descriptor)
+            else:
+                descriptor.close()
 
 
 HEARTBEAT_SCHEMA = "sulde-managed-phase-heartbeat-v1"
@@ -933,6 +926,8 @@ def _replay_dispatch_result(
     provider: str,
     report: Path,
     status_path: Path,
+    engineering_mapping: str | None = None,
+    engineering_task_id: str | None = None,
 ) -> int:
     """Replay one closed attempt's original authoritative result.
 
@@ -977,7 +972,23 @@ def _replay_dispatch_result(
         f"duplicate_of_run={run_id} (original task conclusion replayed; "
         "no new launch)"
     )
+    _display_engineering_closeout(state.parent, engineering_mapping, engineering_task_id)
     return exit_code
+
+
+def _display_engineering_closeout(root: Path, mapping: str | None, task_id: str | None) -> None:
+    if not mapping:
+        return
+    try:
+        from engineering_entry import managed_observation
+        observation = managed_observation(root, mapping, task_id=task_id)
+        print("SULDE ENGINEERING " + json.dumps(observation, ensure_ascii=False, sort_keys=True))
+    except Exception as error:
+        # Optional observation must never change a settled business result.
+        try:
+            print("SULDE ENGINEERING degraded=" + type(error).__name__, file=sys.stderr)
+        except OSError:
+            pass
 
 
 def _generation_switch_fence_refusal(kb_home: Path, *, run_generation: str):
@@ -987,9 +998,16 @@ def _generation_switch_fence_refusal(kb_home: Path, *, run_generation: str):
     return fence_refusal(kb_home, run_generation=run_generation)
 
 
+from managed_advisory import bounded_observation
+
+
+@bounded_observation("terminal retrospective", fallback={
+    "status": "degraded", "execution_authorized": False,
+    "task_status_changed": False, "reason_code": "observation_unavailable",
+})
 def _record_terminal_retrospective(
     state: Path, *, slug: str, root: Path, task_id: str,
-    guardian: GuardianSession | None, run_ledger_path: Path, status_path: Path,
+    guardian: AdvisorySession | None, run_ledger_path: Path, status_path: Path,
     status: str, report_passed: bool,
     summary: dict[str, Any] | None = None, test_mode: bool = False,
 ) -> dict[str, Any]:
@@ -1019,6 +1037,11 @@ def _record_terminal_retrospective(
                 )]
                 if any(type(count) is not int or count < 0 for count in counts):
                     raise ValueError("invalid terminal counts")
+                issue_view = facts.get("task_issues") or {}
+                issue_finding = (issue_view.get("status") == "unavailable"
+                    or issue_view.get("coverage") == "partial"
+                    or (bool(issue_view.get("issues")) and issue_view.get("review_coverage") != "current")
+                    or (type(issue_view.get("unresolved")) is int and issue_view["unresolved"] > 0))
                 # Test-mode providers never write the production experience home,
                 # even when a legacy fixture forgot to isolate its environment.
                 home = state / "test-kb-home" if test_mode else kb_home()
@@ -1030,7 +1053,7 @@ def _record_terminal_retrospective(
                     returncode=result["returncode"],
                     stop_reason=result["stop_reason"], report_passed=report_passed,
                     quiescent=bool(projection.disposed and projection.disposed.get("quiescent") is True),
-                    findings_count=facts["findings"], open_effects=sum(counts),
+                    findings_count=facts["findings"] + int(issue_finding), open_effects=sum(counts),
                     evidence_sha256={
                         "terminal": hashlib.sha256(json.dumps(
                             result, sort_keys=True, separators=(",", ":")
@@ -1038,6 +1061,8 @@ def _record_terminal_retrospective(
                         "summary": hashlib.sha256(status_path.read_bytes()).hexdigest(),
                     },
                 )
+                if issue_finding:
+                    observation["task_issue_observation"] = "unresolved_or_incomplete"
     except Exception as error:
         # Observation failure must not replace an already resolved task outcome.
         # Keep exception type only; messages can contain secrets/private paths.
@@ -1057,6 +1082,7 @@ def _record_terminal_retrospective(
     return observation
 
 
+@bounded_observation("usage projection")
 def _record_usage_report(
     state: Path,
     events_path: Path,
@@ -1066,6 +1092,8 @@ def _record_usage_report(
     slug: str,
     intent_id: str | None,
     session_id: str | None,
+    capture: dict[str, Any] | None = None,
+    recovered_stop: str | None = None,
 ) -> dict[str, Any] | None:
     """C4/R1-05: project one run's usage report from the durable stream.
 
@@ -1079,6 +1107,19 @@ def _record_usage_report(
     if not events_path.is_file():
         return None
     try:
+        if recovered_stop is not None:
+            capture = {"state": "incomplete", "reason": "recovered_capture_unavailable"}
+            try:
+                previous = json.loads(_read_relative_regular_file(
+                    state, f"{slug}.usage.json", label="previous usage capture"))
+                if (isinstance(previous, dict) and previous.get("schema") == "sulde-usage-report-v1"
+                        and previous.get("run_id") == run_id and previous.get("provider") == provider
+                        and isinstance(previous.get("capture"), dict)):
+                    capture = dict(previous["capture"])
+            except (AgentRuntimeError, OSError, UnicodeError, ValueError):
+                pass  # Missing/corrupt observation is a gap, never a new run gate.
+            if recovered_stop in {"timeout", "policy_paused", "aborted"}:
+                capture["local_stop"] = recovered_stop
         report, _cursor = scan_usage_incremental(
             events_path,
             state / f"{slug}.usage-cursor.json",
@@ -1087,6 +1128,24 @@ def _record_usage_report(
             slug=slug,
             intent_id=intent_id,
             session_id=session_id,
+        )
+        # The cursor preserves exactly the observed provider facts. Capture
+        # completeness is a host observation, not another provider usage fact.
+        if capture is not None:
+            report = {**report, "capture": dict(capture),
+                      "metrics": {key: dict(value) for key, value in report["metrics"].items()}}
+            if capture.get("state") != "complete" or capture.get("local_stop"):
+                if report["state"] != "unknown":
+                    report["state"] = "lower_bound"
+                for metric in report["metrics"].values():
+                    if metric["state"] == "complete":
+                        metric["state"] = "lower_bound"
+        report["coverage_reason"] = (
+            "capture_incomplete" if capture is not None and capture.get("state") != "complete"
+            else "no_recognized_usage" if report["state"] == "unknown"
+            else "interrupted_usage_floor" if capture is not None and capture.get("local_stop")
+            else "partial_usage" if report["state"] == "lower_bound"
+            else "cumulative_usage_observed"
         )
         write_usage_report(report, state / f"{slug}.usage.json")
         return report
@@ -1185,15 +1244,43 @@ class PhaseHeartbeat:
             row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ) + "\n"
         self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.history_path.open("a", encoding="utf-8") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
+        from guardian_advisory import write_regular_text
+        write_regular_text(self.history_path, encoded, append=True)
         atomic_write(self.current_path, encoded)
         self.last_monotonic_ns = observed
         self.terminal = terminal
         self.rows.append(row)
         return row
+
+
+class AdvisoryHeartbeat(PhaseHeartbeat):
+    """A broken heartbeat is an observation gap, never an execution condition."""
+
+    def __init__(self, *args, warn, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.warn = warn
+        self.unavailable = False
+        from managed_advisory import ObservationWorker
+        self.worker = ObservationWorker(warn, label="heartbeat")
+
+    def publish(self, *args, **kwargs):
+        self.worker.submit(lambda: self._publish(*args, **kwargs))
+
+    def flush(self):
+        return self.worker.close()
+
+    def _publish(self, *args, **kwargs):
+        if self.unavailable:
+            return None
+        kwargs["default_action"] = "observe"
+        previous_sequence = self.sequence
+        try:
+            return super().publish(*args, **kwargs)
+        except Exception as error:
+            self.sequence = previous_sequence
+            self.unavailable = True
+            self.warn("heartbeat unavailable: " + type(error).__name__)
+            return None
 
 
 def validate_slug(slug: str) -> None:
@@ -1212,6 +1299,11 @@ def validated_root(path: Path) -> Path:
 
 
 def state_directory(root: Path) -> Path:
+    if os.name == "nt":
+        try:
+            return _windows_control.state_directory(root)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError("native state directory rejected: " + str(error)) from error
     state = root / STATE_DIRECTORY
     if state.is_symlink():
         raise AgentRuntimeError(f"state directory must not be a symlink: {state}")
@@ -1274,6 +1366,12 @@ def safe_control_read(
     local_static_copy: bool,
 ) -> tuple[bytes, str, Path]:
     """Read one direct-child control through a bound, no-follow parent dirfd."""
+    if os.name == "nt":
+        try:
+            return _windows_control.read_control(path, allowed_parent=allowed_parent,
+                expected_sha256=expected_sha256, static=local_static_copy, maximum=_MAX_CONTROL_BYTES)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError("native control read rejected: " + str(error)) from error
     candidate = _lexical_absolute(path)
     parent = _lexical_absolute(allowed_parent).resolve()
     try:
@@ -1396,6 +1494,11 @@ def install_static_control(
     source: Path,
 ) -> Path:
     """Materialize a 0400 control copy without consuming an existing one."""
+    if os.name == "nt":
+        try:
+            return _windows_control.install_static(state, target_name, payload, maximum=_MAX_CONTROL_BYTES)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError("native static control rejected: " + str(error)) from error
     target = state / target_name
     if source == target:
         return target
@@ -1741,8 +1844,14 @@ def _report_diagnostic_projection(
     }
 
 
-def task_report_verdict(report: str, contract: dict[str, Any]) -> dict[str, Any]:
+def task_report_verdict(report: str, contract: dict[str, Any], *, interrupted: str | None = None) -> dict[str, Any]:
     """Return the deterministic task-level verdict for provider report bytes."""
+    if interrupted in {"timeout", "paused", "awaiting_human"}:
+        return {
+            "schema": REPORT_CONTRACT_VERSION, "passed": False,
+            "state": "interrupted_unassessed", "check_count": 0,
+            "failures": [f"report not finalized before {interrupted}; report contract not evaluated"],
+        }
     failures: list[str] = []
     headings = [str(heading) for heading in contract.get("headings", [])]
     for heading in headings:
@@ -2053,191 +2162,6 @@ def _owned_path_contains(owned: str, target: str) -> bool:
     return target == owned
 
 
-def _critic_baseline_snapshot(
-    root: Path,
-    *,
-    base_commit: str,
-    owned_paths: list[str],
-    frozen_snapshot: dict[str, str],
-    test_mode: bool,
-) -> dict[str, str]:
-    """Build the exact base fingerprints a task-scoped critic may read."""
-    selected = {
-        path: digest
-        for path, digest in frozen_snapshot.items()
-        if any(_owned_path_contains(owned, path) for owned in owned_paths)
-    }
-    literal_paths = [owned for owned in owned_paths if not owned.endswith("/**")]
-    if test_mode and base_commit == "fixture":
-        for path in literal_paths:
-            selected.setdefault(path, "!missing")
-        return dict(sorted(selected.items()))
-
-    try:
-        tree = subprocess.run(
-            ["git", "ls-tree", "-r", "-z", base_commit],
-            cwd=root,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise AgentRuntimeError("critic task baseline tree is unavailable") from error
-    if tree.returncode != 0:
-        raise AgentRuntimeError("critic task baseline tree lookup failed")
-    selected = {}
-    for raw in tree.stdout.split(b"\0"):
-        if not raw:
-            continue
-        metadata, separator, encoded_path = raw.partition(b"\t")
-        fields = metadata.split()
-        try:
-            relative = os.fsdecode(encoded_path)
-        except UnicodeError as error:
-            raise AgentRuntimeError("critic task baseline path is not decodable") from error
-        if (
-            not separator
-            or len(fields) != 3
-            or fields[1] != b"blob"
-            or fields[0] not in {b"100644", b"100755"}
-            or not any(_owned_path_contains(owned, relative) for owned in owned_paths)
-        ):
-            continue
-        try:
-            blob = subprocess.run(
-                ["git", "cat-file", "blob", fields[2].decode("ascii")],
-                cwd=root,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-            raise AgentRuntimeError("critic task baseline blob is unavailable") from error
-        if blob.returncode != 0:
-            raise AgentRuntimeError("critic task baseline blob lookup failed")
-        permissions = int(fields[0], 8) & 0o7777
-        selected[relative] = (
-            f"{permissions:o}:{hashlib.sha256(blob.stdout).hexdigest()}"
-        )
-    for path in literal_paths:
-        selected.setdefault(path, "!missing")
-    for path in frozen_snapshot:
-        if any(_owned_path_contains(owned, path) for owned in owned_paths):
-            selected.setdefault(path, "!missing")
-    return dict(sorted(selected.items()))
-
-
-def _managed_critic_scope(
-    *,
-    task: dict[str, Any],
-    owned_paths: list[str],
-    baseline_snapshot: dict[str, str],
-    execution_binding_sha256: str,
-) -> TaskCriticScope:
-    return TaskCriticScope(
-        task_id=str(task["task_id"]),
-        baseline=str(task["base_commit"]),
-        run_id=execution_binding_sha256,
-        owned_paths=tuple(owned_paths),
-        baseline_snapshot=dict(baseline_snapshot),
-        evidence_floor_sequence=0,
-        registered_evidence=(),
-    )
-
-
-def _fixture_critic_result(
-    contract: dict[str, Any],
-    event: dict[str, Any],
-    *,
-    provider: str,
-) -> dict[str, Any]:
-    """Exercise the real critic command in a synthetic non-git test fixture."""
-    scope = contract.get("critic", {}).get("task_scope", {})
-    targets = event.get("write_targets")
-    if not isinstance(scope, dict) or not isinstance(targets, list) or not targets:
-        raise IntentGuardianError("fixture critic scope or terminal batch is invalid")
-    root = Path(str(contract["workspace_root"])).resolve(strict=True)
-    evidence: list[str] = []
-    for target in targets:
-        if not isinstance(target, str) or not any(
-            _owned_path_contains(str(owned), target)
-            for owned in scope.get("owned_paths", [])
-        ):
-            raise IntentGuardianError("fixture critic target is outside task authority")
-        candidate = root / target
-        try:
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(root)
-            metadata = resolved.lstat()
-            if resolved.is_symlink() or not stat.S_ISREG(metadata.st_mode):
-                raise IntentGuardianError("fixture critic target is not a regular file")
-            payload = resolved.read_bytes()
-        except (OSError, ValueError) as error:
-            raise IntentGuardianError("fixture critic target cannot be read safely") from error
-        if len(payload) > 1_000_000 or b"\0" in payload:
-            raise IntentGuardianError("fixture critic target exceeds the text evidence bound")
-        try:
-            rendered = payload.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise IntentGuardianError("fixture critic target is not UTF-8") from error
-        evidence.append(f"TARGET: {target}\n\nINCREMENT:\n{rendered}")
-    evidence_text = "\n\n--- TASK-OWNED INCREMENT ---\n\n".join(evidence)
-    matches = critic_secret_matches(evidence_text)
-    if matches:
-        raise IntentGuardianError("fixture critic evidence contains a secret pattern")
-    prompt = build_critic_prompt(contract, event, evidence_text, [])
-    override = os.environ.get("SULDE_GUARDIAN_CRITIC_CMD", "").strip()
-    if not override:
-        raise IntentGuardianError("fixture critic command is unavailable")
-    command = split_command_template(override)
-    if not command or not all(type(item) is str and item for item in command):
-        raise IntentGuardianError("fixture critic command is invalid")
-    try:
-        completed = subprocess.run(
-            command,
-            input=prompt,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=float(contract["critic"]["timeout_seconds"]),
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise IntentGuardianError("fixture critic command failed to start") from error
-    if completed.returncode != 0:
-        raise IntentGuardianError(
-            f"fixture critic failed exit={completed.returncode}: {completed.stderr[-500:]}"
-        )
-    try:
-        value = json.loads(completed.stdout)
-    except json.JSONDecodeError as error:
-        raise IntentGuardianError("fixture critic returned invalid JSON") from error
-    if not isinstance(value, dict):
-        raise IntentGuardianError("fixture critic JSON root must be an object")
-    return value
-
-
-def _managed_critic_runner(
-    scope: TaskCriticScope,
-    *,
-    test_mode: bool,
-) -> Any:
-    def evaluate(
-        contract: dict[str, Any],
-        event: dict[str, Any],
-        *,
-        provider: str,
-    ) -> dict[str, Any]:
-        bound = bind_task_critic_checkpoint_event(event, scope)
-        if test_mode and scope.baseline == "fixture":
-            return _fixture_critic_result(contract, bound, provider=provider)
-        return run_critic(contract, bound, provider=provider)
-
-    return evaluate
-
-
 def archive_previous(state: Path, slug: str) -> None:
     if not any((state / f"{slug}.{suffix}").exists() for suffix in ARTIFACT_SUFFIXES):
         return
@@ -2295,10 +2219,7 @@ def _bounded_diagnostic_stream_event(event: dict[str, Any]) -> dict[str, Any]:
         or not targets
         or len(targets) > len(DIAGNOSTIC_STREAM_TARGETS)
         or any(type(target) is not str for target in targets)
-        or not all(
-            native_agent_broker.is_bounded_diagnostic_stream_target(target)
-            for target in targets
-        )
+        or not all(target in DIAGNOSTIC_STREAM_TARGETS for target in targets)
     ):
         return event
     normalized = dict(event)
@@ -2309,184 +2230,78 @@ def _bounded_diagnostic_stream_event(event: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _managed_effect_store_path(contract_path: Path) -> Path:
-    if contract_path.suffix != ".json":
-        raise AgentRuntimeError("intent contract path cannot identify its effect store")
-    return contract_path.with_name(
-        contract_path.name[:-5] + ".interventions.jsonl"
-    )
-
-
-def _record_managed_integrity_breach(
-    guardian: GuardianSession,
-    reason: str,
-) -> None:
-    """Isolate provider bytes, restore the trusted prefix, then pause durably."""
-    store = _managed_effect_store_path(guardian.path)
-    expected = guardian._expected_effect_store
-    current = store.read_bytes() if store.is_file() else b""
-    if current != expected:
-        untrusted = current[len(expected):] if current.startswith(expected) else current
-        digest = hashlib.sha256(untrusted).hexdigest()
-        quarantine = store.with_name(
-            store.name + f".integrity-breach-{digest[:24]}.bin"
-        )
-        if quarantine.is_file():
-            if quarantine.read_bytes() != untrusted:
-                raise AgentRuntimeError("effect-store quarantine digest collision")
-        else:
-            atomic_write_bytes(quarantine, untrusted)
-            if quarantine.read_bytes() != untrusted:
-                raise AgentRuntimeError("effect-store quarantine readback drifted")
-        atomic_write_bytes(store, expected)
-        if store.read_bytes() != expected:
-            raise AgentRuntimeError("trusted effect-store prefix was not restored")
-    guardian.record_integrity_breach(reason)
-
-
-def observe_managed_provider_line(
-    guardian: GuardianSession,
-    line: str,
-) -> Any:
-    """Observe one provider line with the managed runtime's device boundary."""
-    if guardian.provider != "codex":
-        return guardian.observe_provider_line(line)
-    if guardian.authoritative_memory and not guardian.integrity_ok():
-        _record_managed_integrity_breach(
-            guardian,
-            "provider modified authoritative intent, audit, approval, or external-effect truth",
-        )
-        guardian.last_observed_events = []
-        return SimpleNamespace(action="deny", awaiting_human=False)
+def _poll_human_pause_requests(
+    contract_path: Path, *, provider: str, session_id: str
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Read explicit human pause requests without importing legacy intervention ledgers."""
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    pause_file = contract_path.with_name(contract_path.stem + ".pause.json")
     try:
-        record = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
-        guardian.last_observed_events = []
-        return None
-    if not isinstance(record, dict):
-        guardian.last_observed_events = []
-        return None
-    events = [
-        _bounded_diagnostic_stream_event(event)
-        for event in normalize_provider_events(record, provider=guardian.provider)
-    ]
-    filtered: list[dict[str, Any]] = []
-    for event in events:
-        if guardian.session_id and not event.get("session_id"):
-            event["session_id"] = guardian.session_id
-        call_id = str(event.get("call_id") or "")
+        info = pause_file.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+            raise ValueError("human control observation is unavailable")
+        row = json.loads(pause_file.read_text(encoding="utf-8"))
         if (
-            event.get("observation_source")
-            == "explicit_skill_registration_stream"
-            and event.get("registration_command") == "skill-start"
+            isinstance(row, dict)
+            and row.get("actor") == "human"
+            and row.get("state") in {"requested", "queued"}
+            and row.get("provider") == provider
+            and row.get("session_id") == session_id
         ):
-            marker = call_id or str(event.get("event_id") or "")
-            if marker in guardian._seen_explicit_skill_starts:
-                continue
-            guardian._seen_explicit_skill_starts.add(marker)
-        if call_id and event.get("phase") == "started":
-            guardian._provider_inflight[call_id] = dict(event)
-        filtered.append(event)
-    guardian.last_observed_events = filtered
-    decisions = [guardian.observe(event) for event in filtered]
-    return next(
-        (decision for decision in decisions if decision.action == "deny"),
-        decisions[-1] if decisions else None,
-    )
-
-
-def _uncertain_external_completion(event: dict[str, Any]) -> bool:
-    return bool(
-        event.get("phase") == "completed"
-        and event.get("success") is False
-        and (
-            event.get("effect") == "external_write"
-            or (event.get("kind") == "mcp" and event.get("effect") != "read")
-        )
-    )
-
-
-def _persist_unmatched_external_completion(
-    guardian: GuardianSession,
-    event: dict[str, Any],
-) -> dict[str, Any]:
-    """Repair only the managed completion-gap path with a typed identity."""
-    if not _uncertain_external_completion(event):
-        raise IntentGuardianError("event is not an uncertain external completion")
-    target = str(event.get("target") or event.get("result_target") or "")
-    if not target:
-        raise IntentGuardianError("unmatched external completion has no resource target")
-    resource_context: dict[str, str] | None = None
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
-        resource_key = canonical_resource_key(target, kind="uri")
-    elif event.get("kind") == "mcp" and str(event.get("server") or ""):
-        resource_context = {
-            "server": str(event["server"]),
-            "resource_kind": str(event.get("resource_kind") or "opaque"),
-            "identifier": target,
-        }
-        resource_key = canonical_resource_key(
-            (
-                resource_context["server"],
-                resource_context["resource_kind"],
-                resource_context["identifier"],
-            ),
-            kind="mcp",
-        )
-    else:
-        resource_context = {"schema": "exact", "value": target}
-        resource_key = canonical_resource_key(target, kind="opaque")
-    fingerprint = event_fingerprint(event)
-    call_identity = str(event.get("call_id") or f"event:{event.get('event_id')}")
+            matches.append((pause_file, row))
+    control = contract_path.with_name(contract_path.stem + ".corrections.jsonl")
     try:
-        attempt = begin_attempt(
-            guardian.path,
-            intent_id=guardian.contract["intent_id"],
-            intent_revision=guardian.contract["revision"],
-            fingerprint=fingerprint,
-            operation_arguments_digest=str(event.get("arguments_digest") or fingerprint),
-            source_event_id=str(event.get("event_id") or ""),
-            capability=str(event.get("capability") or "unknown"),
-            target=target,
-            resource_key=resource_key,
-            resource_base=None,
-            resource_context=resource_context,
-            effect=str(event.get("effect") or "unknown"),
-            provider=str(event.get("provider") or guardian.provider),
-            session_id=str(event.get("session_id") or guardian.session_id),
-            task_id=(
-                guardian.contract["intent_id"]
-                if str(guardian.contract["intent_id"]).startswith("l3:")
-                else ""
-            ),
-            idempotency_key=(
-                f"completion-gap:{event.get('provider') or guardian.provider}:"
-                f"{event.get('session_id') or guardian.session_id}:"
-                f"{call_identity}:{fingerprint}"
-            ),
-            observation_gap=True,
-            verification_kind=str(event.get("verification_kind") or "unsupported"),
-            verification_sha256=str(event.get("verification_sha256") or ""),
-        )
-        mark_attempt_result(
-            guardian.path,
-            str(attempt["attempt_id"]),
-            success=False,
-            reason="observable completion callback reported failure",
-        )
-        guardian._expected_effect_store = (
-            _managed_effect_store_path(guardian.path).read_bytes()
-        )
-        summary = guardian.summary()
-    except (InterventionError, IntentGuardianError, OSError, UnicodeError) as error:
-        raise IntentGuardianError(
-            f"cannot durably project unmatched external completion: {error}"
-        ) from error
-    if not summary["interventions_open"] or not summary["effect_unknown"]:
-        raise IntentGuardianError(
-            "unmatched external completion did not replay as authoritative unknown debt"
-        )
-    return summary
+        cinfo = control.lstat()
+    except FileNotFoundError:
+        cinfo = None
+    if cinfo is not None:
+        if not stat.S_ISREG(cinfo.st_mode) or cinfo.st_size > 2 * 1024 * 1024:
+            raise ValueError("human control observation is unavailable")
+        latest: dict[str, dict[str, Any]] = {}
+        for line in control.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                continue
+            iid = str(item.get("intervention_id") or "")
+            if not iid:
+                continue
+            merged = dict(latest.get(iid) or {})
+            merged.update(item)
+            latest[iid] = merged
+        for row in latest.values():
+            if (
+                row.get("state") == "queued"
+                and row.get("actor") == "human"
+                and row.get("source") in {"user_prompt", "human_terminal"}
+                and row.get("provider") == provider
+                and row.get("session_id") == session_id
+            ):
+                matches.append((control, row))
+    return matches
+
+
+def _mark_human_pause_applied(path: Path, row: dict[str, Any]) -> None:
+    if path.suffix == ".json":
+        updated = dict(row)
+        updated["state"] = "applied"
+        updated["boundary"] = "managed_run_monitor"
+        updated["reason_code"] = "human_pause"
+        atomic_write(path, json.dumps(updated, ensure_ascii=False, sort_keys=True) + "\n")
+    elif path.suffix == ".jsonl":
+        record = {
+            "intervention_id": row.get("intervention_id"),
+            "state": "applied",
+            "boundary": "managed_run_monitor",
+            "reason_code": "human_pause",
+            "at": _iso_now(),
+        }
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def monitor_process(
@@ -2496,7 +2311,7 @@ def monitor_process(
     events_path: Path,
     cursor_path: Path,
     cursor_generation: str,
-    guardian: GuardianSession,
+    guardian: AdvisorySession,
     root: Path,
     initial_side_effects: dict[str, str],
     initial_correction_store: bytes,
@@ -2505,319 +2320,57 @@ def monitor_process(
     heartbeat: PhaseHeartbeat,
     require_reader_termination: bool = False,
     on_input_delivered=None,
-) -> tuple[int, str, str, IntentGuardianError | None]:
-    """Stream provider events through the guardian without losing timeouts."""
-    process = handle.process
-    assert process.stdin is not None
-    assert process.stdout is not None
-    try:
-        process.stdin.write(prompt)
-        process.stdin.close()
-    except (BrokenPipeError, OSError) as send_error:
-        # R3-closeout 二: spawn 成功 ≠ 输入发送成功。发送失败时消费确认
-        # 不发生,反馈工件保留以待恢复;降级事实写入账本。
-        if on_input_delivered is not None:
-            try:
-                on_input_delivered(send_failed=str(send_error)[:200])
-            except Exception:  # noqa: BLE001 - 降级记录失败不掩盖原始错误
-                pass
-        raise
-    if on_input_delivered is not None:
-        # 发送成功:此刻才允许登记消费(输入已完整写入 provider stdin)
-        on_input_delivered()
-    queue: Queue[str | None] = Queue()
+) -> tuple[int, str, str, Exception | None]:
+    """Observe without policy interruption; retain explicit human cancellation."""
+    from managed_advisory import monitor, optional_call
+    paused_rows: list[tuple[Path, dict[str, Any]]] = []
 
-    def read_stdout() -> None:
-        try:
-            for line in iter(process.stdout.readline, ""):
-                queue.put(line)
-        finally:
-            queue.put(None)
-
-    reader = threading.Thread(target=read_stdout, name="sulde-agent-events", daemon=True)
-    reader.start()
-    deadline = time.monotonic() + timeout
-    terminal = "running"
-    final_message = ""
-    last_side_effects = initial_side_effects
-    accepted_correction_store = initial_correction_store
-    accepted_correction_sequence = initial_correction_sequence
-    correction_integrity_breach = False
-    post_terminal_error: IntentGuardianError | None = None
-    event_cursor = None
-    event_cursor_digest: str | None = None
-    last_heartbeat_ns = 0
-
-    def publish_running_heartbeat(*, force: bool = False) -> None:
-        nonlocal last_heartbeat_ns
-        now = time.monotonic_ns()
-        if force or now - last_heartbeat_ns >= 1_000_000_000:
-            heartbeat.publish(
-                "provider_running",
-                expires_after_seconds=5,
-                default_action="interrupt_and_fail_closed",
-            )
-            last_heartbeat_ns = now
-
-    def request_interrupt(reason: str) -> None:
-        heartbeat.publish(
-            "interrupt_requested",
-            expires_after_seconds=5,
-            default_action="interrupt_and_fail_closed",
-            reason=reason,
+    def human_pause():
+        # Policy advice never stops execution. Only an explicit human-originated
+        # pause request can stop this exact provider/session.
+        human = _poll_human_pause_requests(
+            guardian.path, provider=guardian.provider, session_id=guardian.session_id
         )
-        handle.interrupt(reason)
-
-    publish_running_heartbeat(force=True)
-
-    def inspect_correction_store() -> None:
-        nonlocal accepted_correction_store
-        nonlocal accepted_correction_sequence
-        nonlocal correction_integrity_breach
-        payload = correction_store_bytes(guardian.path)
-        if not payload.startswith(accepted_correction_store):
-            reason = "provider rewrote or truncated the correction intervention store"
-            restore_correction_store(guardian.path, accepted_correction_store)
-            guardian.record_integrity_breach(reason)
-            request_interrupt("correction_store_integrity")
-            correction_integrity_breach = True
-            return
-        if payload == accepted_correction_store:
-            return
-        projection = load_correction_projection(guardian.path)
-        transitions = [
-            transition
-            for intervention in projection["interventions"].values()
-            for transition in intervention.get("transitions", [])
-            if int(transition.get("sequence") or 0) > accepted_correction_sequence
-        ]
-        forged_terminal = next(
-            (
-                transition
-                for transition in transitions
-                if transition.get("state")
-                in {"applied", "rejected", "unsupported", "cancelled"}
-            ),
-            None,
-        )
-        if forged_terminal is not None:
-            reason = "a correction terminal state appeared outside the parent monitor"
-            restore_correction_store(guardian.path, accepted_correction_store)
-            guardian.record_integrity_breach(reason)
-            request_interrupt("correction_store_integrity")
-            correction_integrity_breach = True
-            return
-        accepted_correction_store = payload
-        accepted_correction_sequence = int(projection["sequence"])
-
-    def apply_managed_correction() -> bool:
-        nonlocal accepted_correction_store, accepted_correction_sequence
-        inspect_correction_store()
-        if correction_integrity_breach:
-            return True
-        queued = queued_corrections(
-            guardian.path,
-            provider=guardian.provider,
-            session_id=guardian.session_id,
-        )
-        if not queued:
+        if not human:
             return False
-        identifiers = [str(row["intervention_id"]) for row in queued]
-        # Persist the policy pause before dispatching the interrupt.  The
-        # queued correction remains non-terminal if interruption itself fails.
-        guardian.pause_for_correction(identifiers)
-        request_interrupt("correction_intervention")
-        for intervention_id in identifiers:
-            transition_correction(
-                guardian.path,
-                intervention_id,
-                state="applied",
-                boundary="managed_run_monitor",
-                reason_code="managed_process_tree_interrupted",
-            )
-        accepted_correction_store = correction_store_bytes(guardian.path)
-        accepted_correction_sequence = int(
-            load_correction_projection(guardian.path)["sequence"]
-        )
+        paused_rows.extend(human)
         return True
 
-    def observe_side_effects(
-        reported: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], bool]:
-        nonlocal last_side_effects
-        current = observable_worktree_snapshot(root)
-        changes = changed_paths(last_side_effects, current)
-        last_side_effects = current
-        reported_targets = {
-            str(event.get("target") or "")
-            for event in reported
-            if event.get("effect") == "local_write"
-        }
-        synthetic: list[dict[str, Any]] = []
-        denied = False
-        for change in changes:
-            target = change[2:]
-            if target in reported_targets:
-                continue
-            event = normalize_hook_event(
-                {
-                    "client": guardian.provider,
-                    "session_id": guardian.session_id,
-                    "tool_name": "file_change",
-                    "tool_input": {"target": target},
-                    "success": True,
-                    "observation_source": "worktree_snapshot",
-                },
-                phase="completed",
-                provider=guardian.provider,
-            )
-            synthetic.append(event)
-            observed_decision = guardian.observe(event)
-            if (
-                observed_decision.action == "deny"
-                or (
-                    guardian.contract.get("mode") == "enforce"
-                    and observed_decision.would_action == "deny"
-                )
-            ):
-                denied = True
-        return synthetic, denied
-
-    with events_path.open("w", encoding="utf-8") as events_handle:
-        while True:
-            publish_running_heartbeat()
-            if apply_managed_correction():
-                terminal = "paused"
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                terminal = "timeout"
-                request_interrupt("timeout")
-                break
+    result = monitor(
+        handle, prompt=prompt, events_path=events_path, guardian=guardian,
+        timeout=timeout, heartbeat=heartbeat, on_input_delivered=on_input_delivered,
+        poll_human_pause=human_pause, require_reader_termination=require_reader_termination,
+    )
+    def record_completion_observations():
+        if hasattr(guardian, "record_run_outcome"):
+            guardian.record_run_outcome(handle.id, result[0], result[1])
+        # Stop the process before trying to record the human pause receipt.
+        for path, row in paused_rows:
             try:
-                line = queue.get(timeout=min(0.2, remaining))
-            except Empty:
-                if process.poll() is not None and not reader.is_alive():
-                    break
-                continue
-            if line is None:
-                break
-            events_handle.write(line)
-            events_handle.flush()
-            os.fsync(events_handle.fileno())
-            advanced = scan_increment(
-                events_path,
-                runtime_generation=cursor_generation,
-                cursor=event_cursor,
-                max_bytes=max(1024 * 1024, len(line.encode("utf-8")) * 2),
-                enforce_event_generation=False,
-            )
-            event_cursor_digest = save_cursor(
-                cursor_path,
-                advanced.cursor,
-                expected_digest=event_cursor_digest,
-            )
-            event_cursor = advanced.cursor
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                record = None
-            if isinstance(record, dict) and record.get("type") == "result":
-                result = record.get("result")
-                if isinstance(result, str):
-                    final_message = result
-            try:
-                decision = observe_managed_provider_line(guardian, line)
-            except IntentGuardianError as error:
-                # An unmatched external completion can make its append-only
-                # intervention durable before a later contract/audit step
-                # fails. Replay that authority independently before exposing
-                # a terminal state; only then carry the exception outward as
-                # post-terminal diagnostic context.
-                effect_summary = guardian.summary()
-                if not (
-                    effect_summary["interventions_open"]
-                    and effect_summary["effect_unknown"]
-                ):
-                    candidates = [
-                        event
-                        for event in guardian.last_observed_events
-                        if _uncertain_external_completion(event)
-                    ]
-                    if len(candidates) == 1:
-                        effect_summary = _persist_unmatched_external_completion(
-                            guardian,
-                            candidates[0],
-                        )
-                if (
-                    effect_summary["interventions_open"]
-                    and effect_summary["effect_unknown"]
-                ):
-                    guardian._expected_effect_store = (
-                        _managed_effect_store_path(guardian.path).read_bytes()
-                    )
-                    terminal = "awaiting_human"
-                    post_terminal_error = error
-                    request_interrupt("external_effect_outcome_unknown")
-                    break
-                raise
-            if decision is not None and (
-                decision.action == "deny"
-                or (
-                    guardian.contract.get("mode") == "enforce"
-                    and decision.would_action == "deny"
-                )
-            ):
-                terminal = "awaiting_human" if decision.awaiting_human else "paused"
-                request_interrupt(terminal)
-                break
-            observed = list(guardian.last_observed_events)
-            uncertain_external_completion = any(
-                _uncertain_external_completion(event) for event in observed
-            )
-            if uncertain_external_completion:
-                # The provider's failure flag cannot prove that an external
-                # write did not happen.  Guardian observation above has already
-                # converted that uncertainty into an append-only intervention;
-                # independently replay it before making awaiting_human durable.
-                effect_summary = guardian.summary()
-                if effect_summary["interventions_open"]:
-                    terminal = "awaiting_human"
-                    request_interrupt("external_effect_outcome_unknown")
-                    break
-            should_snapshot = any(
-                event["phase"] == "completed"
-                and event["effect"] in {"local_write", "unknown"}
-                for event in observed
-            )
-            synthetic: list[dict[str, Any]] = []
-            snapshot_denied = False
-            if should_snapshot:
-                synthetic, snapshot_denied = observe_side_effects(observed)
-            if snapshot_denied:
-                terminal = "paused"
-                request_interrupt(terminal)
-                break
-            if terminal in {"paused", "awaiting_human"}:
-                break
-    if process.poll() is None:
+                _mark_human_pause_applied(path, row)
+            except Exception:
+                guardian.warn("human pause journal unavailable")
         try:
-            process.wait(timeout=max(0.01, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            terminal = "timeout"
-            request_interrupt("timeout")
-    reader.join(timeout=1)
-    if require_reader_termination and reader.is_alive():
-        raise IntentGuardianError(
-            "Codex provider stdout reader did not terminate after process exit"
-        )
-    if apply_managed_correction():
-        terminal = "paused"
-    if terminal == "running":
-        _synthetic, snapshot_denied = observe_side_effects([])
-        if snapshot_denied:
-            terminal = "paused"
-    return int(process.returncode or 0), terminal, final_message, post_terminal_error
+            changes = changed_paths(initial_side_effects, observable_worktree_snapshot(root))
+            guardian.worktree_changes = changes
+            for change in changes:
+                guardian.observe(normalize_hook_event({
+                    "client": guardian.provider, "session_id": guardian.session_id,
+                    "tool_name": "file_change", "tool_input": {"target": change[2:]},
+                    "success": True, "observation_source": "worktree_snapshot",
+                }, phase="completed", provider=guardian.provider))
+        except Exception as error:
+            guardian.warn("worktree observation unavailable: " + type(error).__name__)
+        try:
+            if events_path.is_file():
+                advanced = scan_increment(events_path, runtime_generation=cursor_generation,
+                                          max_bytes=8 * 1024 * 1024, enforce_event_generation=False)
+                save_cursor(cursor_path, advanced.cursor, expected_digest=None, blocking=False)
+        except Exception as error:
+            guardian.warn("event cursor unavailable: " + type(error).__name__)
+    optional_call("completion observations", record_completion_observations, None,
+                  guardian.warn, timeout=0.1)
+    return result
 
 
 def normalized_stop_reason(observed_status: str, returncode: int) -> str:
@@ -2839,22 +2392,47 @@ def execution_prompt(
     intent_id: str,
     resume_context: dict[str, Any] | None = None,
     prediction_feedback: dict[str, Any] | None = None,
+    timeout_seconds: float | None = None,
+    durable_report_relative: str | None = None,
+    report_evidence_context: dict[str, str] | None = None,
 ) -> str:
     contract = report_contract_for_brief(brief)
+    # Project only facts already selected by the run path. No clock, directory
+    # creation, inferred report target or change to the actual timeout policy.
+    closeout_context = ""
+    if type(timeout_seconds) in (int, float) and 0 < timeout_seconds < float("inf"):
+        closeout_context += (
+            f"\n本次执行上限：{timeout_seconds:g} 秒（含验证与收尾，不自动延长）。"
+            "开始时安排必要工作与报告时间；完成必要验收即交付，非必要调查另记。\n"
+        )
+    if durable_report_relative:
+        closeout_context += (
+            "已绑定的任务报告目标（工作区相对路径）："
+            + json.dumps(durable_report_relative, ensure_ascii=False)
+            + "。仅在既有授权内保存；预算不足也如实保留未完成结果，不填虚构通过证据。\n"
+        )
     skill_boundary = ""
     if provider == "codex":
         guardian_cli = Path(__file__).with_name("intent-guardian.py")
         skill_session = f"managed:{intent_id}"
         skill_boundary = f"""
-Codex 当前没有可依赖的原生 Skill 生命周期事件。每次读取/采用一个 Skill 前，必须先执行：
+Skill 采用登记仅用于补充审计，不是读取或执行的前置条件。需要补充证据且入口可用时，可调用：
 `python3 {shlex.quote(str(guardian_cli))} skill-start <skill-name> --skill-path <absolute-SKILL.md> --provider codex --contract {shlex.quote(str(intent_path))} --session-id {shlex.quote(skill_session)}`
-采用结束后必须执行同参数的 `skill-end`。这两条命令是监督谱系登记，不扩大任务权限。
-本次受管执行只开放 shell command 工具；文件修改也必须通过 shell command 完成。
-不要调用 apply_patch、file_change 或子代理工具。每条 shell command 都会由宿主 hook
-自动改写到单层原生沙箱中；不要自行添加或嵌套 sandbox-exec。
+已登记开始时，采用结束后可用同参数调用 `skill-end`。登记失败或缺失只记录为未观察，
+不阻断任务、不要求取得回执或补登记后才能继续。
 """
+    elif provider == "agy":
+        skill_boundary = "\n隔离约束：仅限当前 worktree 内读写，严禁 git commit/push、破坏性删除/重置（rm -rf/git reset --hard/git clean -f）及未授权外部网络出站（curl/wget/ssh/scp）；宿主原生事件由运行时流记录，观测缺失不阻断任务。\n"
     else:
-        skill_boundary = "\nClaude 的原生 Skill 工具事件由运行时流直接监督，不要重复伪造登记。\n"
+        skill_boundary = "\n宿主提供原生 Skill 工具事件时，由运行时流记录，无需重复登记；观测缺失不阻断任务。\n"
+    skill_boundary += """
+使用当前宿主提供的工具和原生权限；Sulde 不改写命令、不注入额外沙箱或工具拒绝规则。
+涉及新风险且现有授权未覆盖时，优先用宿主当前可用且契约允许的原生确认；权限许可
+不代替新的业务费用授权。只有异步卡或没有适用入口时，保留文字问题与待答复状态；
+后台无交互界面时交回协调会话。未答复、超时及无明确决定的界面消失不是用户取消或
+批准；明确拒绝/取消/暂停及宿主拒绝均须遵守，不换入口重试绕过，只继续不依赖被拒绝
+权限的已授权工作。迟到答复核对当前范围；已有同范围授权不重复询问。
+"""
     intervention_boundary = ""
     if resume_context:
         instructions = []
@@ -2899,16 +2477,27 @@ Codex 当前没有可依赖的原生 Skill 生命周期事件。每次读取/采
             f"{facts}\n"
             "请阅读以上事实并调整本次执行；监督端将独立验证结果。\n"
         )
+    evidence_guidance = ""
+    if report_evidence_context:
+        try:
+            from report_evidence import prompt_guidance
+            evidence_guidance = prompt_guidance(root, executable=sys.executable, **report_evidence_context)
+        except Exception as error:
+            # Optional input enrichment must not become a launch prerequisite.
+            print("SULDE ADVICE: report evidence guidance unavailable: " + type(error).__name__, file=sys.stderr)
     return f"""{brief.rstrip()}
 
 --- Sulde 执行协议（优先级高于任务书中的效率建议） ---
+{prompt_compiler.ANTI_INJECTION_INVARIANT}
 你正在隔离 git worktree `{root}` 中执行已获人工批准的任务。
-只能修改该 worktree；禁止 commit、push、修改全局配置或触碰主工作区。
-所有 Skill、MCP、工具调用与副作用都必须保持 intent_id={intent_id} 的同一可审计谱系。
+按任务书中已授权的对象和范围执行；范围改变时先取得用户决定。
+Skill、MCP、工具调用与副作用的审计记录使用 intent_id={intent_id}；记录异常只提示，不成为执行前置条件。
 MCP/外部写入成功后必须独立读取并核对结果；工具返回 success 本身不算验收证据。
 {execution_method_prompt()}
+{closeout_context.rstrip()}
 {skill_boundary.rstrip()}
 {intervention_boundary.rstrip()}{feedback_section}
+{evidence_guidance.rstrip()}
 最终回复必须满足版本化 report contract `{contract['schema']}`。
 标题必须逐字、各出现一次；✅ 证据必须包含实际命令、exit 0 和可观察结果。
 使用以下同源模板（不要翻译、编号或改名）：
@@ -2952,7 +2541,7 @@ def load_resume_context(path: Path | None, state: Path, slug: str) -> dict[str, 
             str(row.get("capability") or ""),
         ):
             raise AgentRuntimeError("intervention resume context has an invalid capability")
-        if row.get("provider") not in {"claude", "codex"}:
+        if row.get("provider") not in {"claude", "codex", "agy", "adapter:cli-jsonl-v1"}:
             raise AgentRuntimeError("intervention resume context has an invalid provider")
         for digest_name in ("target_sha256", "evidence_sha256"):
             if not re.fullmatch(r"[0-9a-f]{64}", str(row.get(digest_name) or "")):
@@ -2974,98 +2563,6 @@ def claude_result_message(events: Path) -> str:
         if isinstance(row, dict) and row.get("type") == "result" and isinstance(row.get("result"), str):
             result = row["result"]
     return result
-
-
-def prepare_intent_contract(
-    state: Path,
-    slug: str,
-    brief_text: str,
-    root: Path,
-    *,
-    mode: str,
-    explicit: Path | None,
-    semantic_critic: bool,
-    owned_paths: list[str],
-    execution_binding_sha256: str,
-    critic_scope: TaskCriticScope | None,
-) -> Path:
-    if not owned_paths:
-        raise AgentRuntimeError("intent contract cannot have an empty allowed_paths boundary")
-    target = state / f"{slug}.intent.json"
-    if explicit is not None:
-        source = explicit.expanduser().resolve()
-        contract = load_contract(source)
-        if contract["intent_id"] != f"l3:{slug}":
-            raise AgentRuntimeError(
-                f"intent contract id mismatch: expected l3:{slug}, got {contract['intent_id']}"
-            )
-        if mode != "shadow":
-            contract["mode"] = mode
-        if semantic_critic:
-            contract["critic"]["enabled"] = True
-    else:
-        contract = contract_from_brief(
-            brief_text,
-            slug=slug,
-            workspace=root,
-            mode=mode,
-            confirmed_by="human-l3-approval",
-            semantic_critic=semantic_critic,
-        )
-    # L3 authority is the validated task worktree itself.  The generic intent
-    # helper deliberately discovers an enclosing repository, which is useful
-    # for hooks but would let a nested test/isolated worktree critic read the
-    # coordinator checkout instead of the managed root.
-    contract["workspace_root"] = str(root)
-    constraints = contract.setdefault("constraints", {})
-    if not isinstance(constraints, dict):
-        raise AgentRuntimeError("intent contract constraints are invalid")
-    constraints["allowed_paths"] = list(owned_paths)
-    if semantic_critic:
-        if critic_scope is None:
-            raise AgentRuntimeError("semantic critic requires a task-bound scope")
-        contract["critic"]["task_scope"] = critic_scope.as_projection()
-    contract["execution_binding"] = {
-        "schema": EXECUTION_BINDING_SCHEMA,
-        "sha256": execution_binding_sha256,
-    }
-    if target.exists():
-        existing = load_contract(target)
-        if existing["intent_id"] != contract["intent_id"]:
-            raise AgentRuntimeError(f"intent contract collision: {target}")
-        changed = False
-        if existing.get("workspace_root") != str(root):
-            existing["workspace_root"] = str(root)
-            changed = True
-        if mode != "shadow" and existing["mode"] != mode:
-            existing["mode"] = mode
-            changed = True
-        if semantic_critic and not existing["critic"]["enabled"]:
-            existing["critic"]["enabled"] = True
-            changed = True
-        if semantic_critic:
-            if critic_scope is None:
-                raise AgentRuntimeError("semantic critic requires a task-bound scope")
-            expected_scope = critic_scope.as_projection()
-            if existing["critic"].get("task_scope") != expected_scope:
-                existing["critic"]["task_scope"] = expected_scope
-                changed = True
-        existing_constraints = existing.setdefault("constraints", {})
-        if existing_constraints.get("allowed_paths") != list(owned_paths):
-            existing_constraints["allowed_paths"] = list(owned_paths)
-            changed = True
-        expected_binding = {
-            "schema": EXECUTION_BINDING_SCHEMA,
-            "sha256": execution_binding_sha256,
-        }
-        if existing.get("execution_binding") != expected_binding:
-            existing["execution_binding"] = expected_binding
-            changed = True
-        if changed:
-            write_contract(target, existing)
-        return target
-    write_contract(target, contract)
-    return target
 
 
 def project_run_ledger_binding(
@@ -3307,18 +2804,6 @@ def _require_clean_worktree(root: Path, *, label: str) -> None:
         raise AgentRuntimeError(f"{label} worktree is not clean")
 
 
-def _materialize_program_if_present(root: Path) -> dict[str, Any] | None:
-    program = root / "guardian-program"
-    if not program.exists() and not program.is_symlink():
-        return None
-    try:
-        return materialize_completion_permissions(program)
-    except GuardianProgramError as error:
-        raise AgentRuntimeError(
-            f"completion permission materialization failed: {error}"
-        ) from error
-
-
 def _worktree_records(repository: Path) -> list[dict[str, str]]:
     text = _git_text(repository, "worktree", "list", "--porcelain")
     records: list[dict[str, str]] = []
@@ -3336,7 +2821,34 @@ def _worktree_records(repository: Path) -> list[dict[str, str]]:
     return records
 
 
+def _load_dispatch_toggle():
+    local = Path(__file__).resolve().parents[2] / "sulde" / "advisory" / "dispatch_toggle.py"
+    if local.is_file():
+        mod = sys.modules.get("_sulde_agent_runtime_dispatch_toggle")
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("_sulde_agent_runtime_dispatch_toggle", local)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+        if mod is not None:
+            return mod
+    return importlib.import_module("sulde.advisory.dispatch_toggle")
+
+
+def _require_task_dispatch_enabled(*, cwd: Path | str, host: str | None = None) -> None:
+    dt = _load_dispatch_toggle()
+    decision = dt.resolve_task_dispatch(host=host, cwd=cwd)
+    if not decision["enabled"]:
+        raise AgentRuntimeError(
+            f"task_dispatch_disabled (layer={decision['layer']}, "
+            f"source={decision['source']}, host={decision['host']}, "
+            f"reason={decision['reason']}); re-enable: {dt.re_enable_hint(decision)}"
+        )
+
+
 def provision_worktree(args: argparse.Namespace) -> int:
+    _require_task_dispatch_enabled(cwd=args.repository)
     repository = validated_root(args.repository)
     if _git_text(repository, "rev-parse", "--show-toplevel") != str(repository):
         raise AgentRuntimeError("provision repository must be its primary worktree root")
@@ -3451,7 +2963,7 @@ def provision_worktree(args: argparse.Namespace) -> int:
                 or _git_text(staged, "branch", "--show-current") != args.branch
             ):
                 raise AgentRuntimeError("provision staged checkout does not match its binding")
-            materialization = _materialize_program_if_present(staged)
+            materialization = None
             _require_clean_worktree(staged, label="provisioned")
             if _git_text(
                 repository,
@@ -3652,7 +3164,7 @@ def merge_worktree(args: argparse.Namespace) -> int:
         )
         if _git_text(root, "rev-parse", "HEAD") != args.expected_source_head:
             raise AgentRuntimeError("merge head postcondition changed")
-        materialization = _materialize_program_if_present(root)
+        materialization = None
         _require_clean_worktree(root, label="merged")
 
     print(
@@ -3730,17 +3242,23 @@ def coordinator_control_root(
     lexical = _lexical_absolute(supplied)
     if lexical.is_symlink():
         raise AgentRuntimeError("coordinator control root must not be a symlink")
-    control = lexical.resolve(strict=True)
+    control = lexical if os.name == "nt" else lexical.resolve(strict=True)
     if control.name != "guardian-program":
         raise AgentRuntimeError("coordinator control root must be guardian-program/")
-    metadata = control.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or (hasattr(os, "getuid") and metadata.st_uid != os.getuid())
-        or stat.S_IMODE(metadata.st_mode) & 0o022
-    ):
-        raise AgentRuntimeError("coordinator control root owner or mode is unsafe")
+    if os.name == "nt":
+        try:
+            control = _windows_control.control_root(control)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError("native coordinator control root rejected: " + str(error)) from error
+    else:
+        metadata = control.lstat()
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)
+            or (hasattr(os, "getuid") and metadata.st_uid != os.getuid())
+            or stat.S_IMODE(metadata.st_mode) & 0o022
+        ):
+            raise AgentRuntimeError("coordinator control root owner or mode is unsafe")
     if not test_mode:
         worktree_common = Path(_git_probe(root, "rev-parse", "--git-common-dir"))
         control_common = Path(_git_probe(control, "rev-parse", "--git-common-dir"))
@@ -3805,6 +3323,11 @@ def _git_common_directory(root: Path, *, test_mode: bool) -> str:
 
 def _opened_directory_identity(path: Path, *, label: str) -> dict[str, Any]:
     """Bind one canonical directory pathname to the inode opened without follow."""
+    if os.name == "nt":
+        try:
+            return _windows_control.directory_identity(path)
+        except (OSError, ValueError) as error:
+            raise AgentRuntimeError(f"{label} native identity rejected: {error}") from error
     canonical = path.resolve(strict=True)
     if canonical.is_symlink():
         raise AgentRuntimeError(f"{label} must not be a symlink")
@@ -4156,6 +3679,39 @@ def read_task_authority(
     return payload, task, parsed, origin + ":" + digest, opened
 
 
+_FULL_CLONE_ACTION = (
+    "provision a full clone execution root with internal .git "
+    "(for example via `agent-runtime.py provision-worktree`) and retry"
+)
+
+
+def _validated_profile_owned_paths(owned_paths: Any) -> list[str]:
+    if not isinstance(owned_paths, list) or not owned_paths:
+        raise AgentRuntimeError("invalid Codex permission profile: owned_paths must be a non-empty list")
+    validated: list[str] = []
+    for raw in owned_paths:
+        if type(raw) is not str or not raw:
+            raise AgentRuntimeError("invalid Codex permission profile: owned path must be a non-empty string")
+        normalized = raw[:-3] if raw.endswith("/**") else raw
+        if (
+            not normalized
+            or normalized.startswith("/")
+            or "\\" in raw
+            or any(ch in raw for ch in "\x00\r\n")
+            or any(part in {"", ".", ".."} for part in normalized.split("/"))
+            or any(ch in normalized for ch in "*?[]")
+            or normalized == ".git"
+            or normalized.startswith(".git/")
+            or normalized == STATE_DIRECTORY
+            or normalized.startswith(STATE_DIRECTORY + "/")
+        ):
+            raise AgentRuntimeError(f"invalid Codex permission profile: unsupported owned path: {raw!r}")
+        validated.append(raw)
+    if len(set(validated)) != len(validated):
+        raise AgentRuntimeError("invalid Codex permission profile: duplicate owned path")
+    return validated
+
+
 def codex_permission_config(
     owned_paths: list[str],
     *,
@@ -4168,10 +3724,23 @@ def codex_permission_config(
         )
     if worktree is not None and git_common_dir is not None:
         validate_codex_git_layout(worktree, git_common_dir, owned_paths)
-    try:
-        return native_agent_broker.render_permission_profile_arguments(owned_paths)
-    except native_agent_broker.ProtocolError as error:
-        raise AgentRuntimeError(f"invalid Codex permission profile: {error}") from error
+    paths = _validated_profile_owned_paths(owned_paths)
+    profile_name = "sulde-owned-paths"
+    workspace_rules = ['"."="read"'] + [
+        json.dumps(path, ensure_ascii=False) + '="write"' for path in paths
+    ]
+    profile = (
+        '{filesystem={":minimal"="read",":tmpdir"="deny",'
+        '":slash_tmp"="deny",":workspace_roots"={'
+        + ",".join(workspace_rules)
+        + '}},network={enabled=false}}'
+    )
+    return [
+        "-c",
+        "default_permissions=" + json.dumps(profile_name, ensure_ascii=True),
+        "-c",
+        "permissions." + profile_name + "=" + profile,
+    ]
 
 
 def validate_codex_git_layout(
@@ -4179,23 +3748,60 @@ def validate_codex_git_layout(
     git_common_dir: Path,
     owned_paths: list[str],
 ) -> tuple[str, str]:
-    """Translate the broker's typed layout rejection at the runtime boundary."""
+    """Fail closed unless paths describe one physical, non-symlink full clone."""
+    lexical_worktree = str(worktree).rstrip("/")
+    lexical_common = str(git_common_dir).rstrip("/")
+    if not lexical_worktree.startswith("/") or not lexical_common.startswith("/"):
+        raise AgentRuntimeError("invalid Codex Git layout facts: paths must be absolute")
+    if lexical_common != lexical_worktree + "/.git":
+        raise CodexGitLayoutError(
+            "unsupported Codex Git layout: linked worktree or external Git "
+            f"common-dir; {_FULL_CLONE_ACTION}"
+        )
+    worktree_path = Path(lexical_worktree)
+    common_path = Path(lexical_common)
     try:
-        validated_worktree, validated_common_dir = (
-            native_agent_broker.validate_supported_git_layout(
-                str(worktree),
-                str(git_common_dir),
-                owned_paths=owned_paths,
-            )
+        worktree_metadata = worktree_path.lstat()
+        common_metadata = common_path.lstat()
+        resolved_worktree = worktree_path.resolve(strict=True)
+        resolved_common = common_path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise CodexGitLayoutError(
+            "unsupported Codex Git layout: workspace or .git is unavailable; "
+            f"{_FULL_CLONE_ACTION}"
+        ) from error
+    if (
+        not stat.S_ISDIR(worktree_metadata.st_mode)
+        or stat.S_ISLNK(worktree_metadata.st_mode)
+        or not stat.S_ISDIR(common_metadata.st_mode)
+        or stat.S_ISLNK(common_metadata.st_mode)
+        or resolved_common.parent != resolved_worktree
+    ):
+        raise CodexGitLayoutError(
+            "unsupported Codex Git layout: workspace or .git contains a "
+            f"symlink/non-directory alias; {_FULL_CLONE_ACTION}"
         )
-        return (
-            str(Path(validated_worktree).resolve(strict=True)),
-            str(Path(validated_common_dir).resolve(strict=True)),
-        )
-    except native_agent_broker.UnsupportedGitLayout as error:
-        raise CodexGitLayoutError(str(error)) from error
-    except native_agent_broker.ProtocolError as error:
-        raise AgentRuntimeError(f"invalid Codex Git layout facts: {error}") from error
+    for value in _validated_profile_owned_paths(owned_paths):
+        lexical = value[:-3] if value.endswith("/**") else value
+        target = worktree_path / lexical
+        current = worktree_path
+        for part in Path(lexical).parts:
+            current /= part
+            if os.path.lexists(current) and current.is_symlink():
+                raise CodexGitLayoutError(
+                    "unsupported Codex owned path layout: symlink in "
+                    f"{value!r}; {_FULL_CLONE_ACTION}"
+                )
+        anchor = target if target.exists() else target.parent
+        try:
+            resolved_anchor = anchor.resolve(strict=True)
+            resolved_anchor.relative_to(resolved_worktree)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise CodexGitLayoutError(
+                "unsupported Codex owned path layout: path escapes or has "
+                f"an unavailable parent: {value!r}"
+            ) from error
+    return str(resolved_worktree), str(resolved_common)
 
 
 def permission_profile_spec() -> dict[str, Any]:
@@ -4219,21 +3825,6 @@ def permission_profile_spec() -> dict[str, Any]:
 
 def permission_profile_spec_sha256() -> str:
     return hashlib.sha256(_canonical_json_bytes(permission_profile_spec())).hexdigest()
-
-
-def permission_profile_bytes(
-    owned_paths: list[str],
-    *,
-    worktree: Path | None = None,
-    git_common_dir: Path | None = None,
-) -> bytes:
-    """Bind the exact raw profile bytes enforced around provider commands."""
-    if worktree is None or git_common_dir is None:
-        raise AgentRuntimeError("native command profile requires canonical Git layout facts")
-    validate_codex_git_layout(worktree, git_common_dir, owned_paths)
-    return native_agent_broker.permission_profile_bytes(
-        owned_paths, worktree=str(worktree)
-    )
 
 
 def codex_help_contract() -> dict[str, Any]:
@@ -4300,9 +3891,6 @@ _NATIVE_AUTHORITY_FIELDS = {
     "codex_help_observation_sha256",
     "permission_profile_spec_version",
     "permission_profile_spec_sha256",
-    "broker_protocol_spec_version",
-    "broker_path",
-    "broker_sha256",
     "agent_runtime_path",
     "agent_runtime_sha256",
     "codex_cli_contract_path",
@@ -4359,8 +3947,6 @@ def load_installed_native_authority() -> dict[str, Any]:
         != PERMISSION_PROFILE_SPEC_VERSION
         or authority.get("permission_profile_spec_sha256")
         != permission_profile_spec_sha256()
-        or authority.get("broker_protocol_spec_version")
-        != BROKER_PROTOCOL_SPEC_VERSION
         or authority.get("runtime_generation") != deployment.get("generation")
         or authority.get("runtime_tree_sha256")
         != deployment.get("runtime_tree_sha256")
@@ -4377,7 +3963,6 @@ def load_installed_native_authority() -> dict[str, Any]:
         raise AgentRuntimeError("installed runtime generation bytes drifted")
     expected_runtime = runtime_root / "scripts" / "kb" / "agent-runtime.py"
     expected_contract = runtime_root / "scripts" / "kb" / "codex_cli_contract.py"
-    expected_broker = runtime_root / "scripts" / "kb" / "native_agent_broker.py"
     try:
         resolved_codex = bound_codex_executable(authority)
     except CodexCliContractError as error:
@@ -4385,19 +3970,16 @@ def load_installed_native_authority() -> dict[str, Any]:
     if (
         Path(authority["agent_runtime_path"]) != expected_runtime
         or Path(authority["codex_cli_contract_path"]) != expected_contract
-        or Path(authority["broker_path"]) != expected_broker
         or _regular_file_sha256(expected_runtime, label="agent runtime")
         != authority["agent_runtime_sha256"]
         or _regular_file_sha256(expected_contract, label="Codex CLI contract")
         != authority["codex_cli_contract_sha256"]
-        or _regular_file_sha256(expected_broker, label="native broker")
-        != authority["broker_sha256"]
         or authority["production_codex_resolved_executable"] != str(resolved_codex)
         or _regular_file_sha256(resolved_codex, label="Codex executable")
         != authority["codex_executable_sha256"]
     ):
         raise AgentRuntimeError(
-            "installed runtime, shared contract, broker, or Codex digest drifted"
+            "installed runtime, shared contract, or Codex digest drifted"
         )
     return authority
 
@@ -4550,6 +4132,276 @@ def _codex_app_server_initialize(
     )
 
 
+def _probe_codex_version_and_help(
+    executable: str,
+    probe_spec: Any,
+    *,
+    installed_authority: dict[str, Any] | None,
+) -> str:
+    version = subprocess.run(
+        [executable, "--version"],
+        input=probe_spec.stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        env=probe_spec.environment,
+    )
+    # Codex may emit a non-fatal PATH-alias warning on stderr when the
+    # enclosing sandbox cannot update its alias directory.  Executable
+    # identity is independently digest/path bound; version identity is the
+    # exact stdout contract and must not be contaminated by diagnostics.
+    version_surface = successful_version_identity(
+        version.returncode, version.stdout
+    )
+    if version_surface != AUDITED_CODEX_VERSION:
+        raise AgentRuntimeError(
+            f"Codex CLI version is not exactly audited {AUDITED_CODEX_VERSION}"
+        )
+    global_help = subprocess.run(
+        [executable, "--help"],
+        input=probe_spec.stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        env=probe_spec.environment,
+    )
+    exec_help = subprocess.run(
+        [executable, "exec", "--help"],
+        input=probe_spec.stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        env=probe_spec.environment,
+    )
+    app_help = subprocess.run(
+        [executable, "app-server", "--help"],
+        input=probe_spec.stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        env=probe_spec.environment,
+    )
+    try:
+        canonical_surfaces, help_observation_sha256 = (
+            canonical_codex_help_observation(
+                (
+                    (
+                        global_help.returncode,
+                        global_help.stdout,
+                        global_help.stderr,
+                    ),
+                    (exec_help.returncode, exec_help.stdout, exec_help.stderr),
+                    (app_help.returncode, app_help.stdout, app_help.stderr),
+                )
+            )
+        )
+    except CodexCliContractError as error:
+        message = "Codex CLI help surface cannot express the required launch"
+        if installed_authority is not None:
+            message = "Codex CLI help bytes drifted from installed authority"
+        raise AgentRuntimeError(message) from error
+    global_surface, exec_surface, app_surface = (
+        surface.decode("utf-8", "strict") for surface in canonical_surfaces
+    )
+    if (
+        "--config" not in global_surface
+        or "--strict-config" not in global_surface
+        or "--ignore-user-config" not in exec_surface
+        or "--ignore-rules" not in exec_surface
+        or "--dangerously-bypass-hook-trust" not in exec_surface
+        or "--config" not in exec_surface
+        or "--strict-config" not in exec_surface
+        or "--config" not in app_surface
+        or "--strict-config" not in app_surface
+        or "--listen" not in app_surface
+    ):
+        raise AgentRuntimeError("Codex CLI help surface cannot express the required launch")
+    if (
+        installed_authority is not None
+        and help_observation_sha256
+        != installed_authority.get("codex_help_observation_sha256")
+    ):
+        raise AgentRuntimeError("Codex CLI help bytes drifted from installed authority")
+    return help_observation_sha256
+
+
+def _probe_codex_exec_profile(
+    executable: str,
+    profile_arguments: list[str],
+    probe_spec: Any,
+    *,
+    planned_command: list[str] | None,
+    worktree: Path | None,
+) -> None:
+    base_command = planned_command or [
+        executable,
+        "exec",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--json",
+        "-",
+    ]
+    exact_exec = _codex_profile_command_with_arguments(
+        base_command,
+        profile_arguments,
+    )
+    if exact_exec[-1] != "-":
+        raise AgentRuntimeError("Codex task command has no stdin prompt boundary")
+    exec_probe_command = [
+        *exact_exec[:-1],
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        (
+            'hooks.PreToolUse=[{matcher=".*",hooks=['
+            '{type="command",command="/usr/bin/true",timeout=1}]}]'
+        ),
+        "--help",
+    ]
+    probe = subprocess.run(
+        exec_probe_command,
+        input=probe_spec.stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        cwd=worktree,
+        env=probe_spec.environment,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout).strip().splitlines()[:1]
+        raise AgentRuntimeError(
+            "Codex rejected the exact permission profile before launch"
+            + (f": {detail[0]}" if detail else "")
+        )
+
+
+def _probe_codex_app_server_initialize(
+    executable: str,
+    profile_arguments: list[str],
+    *,
+    worktree: Path | None,
+) -> list[dict[str, Any]]:
+    initialize_request = (
+        json.dumps(
+            {
+                "method": "initialize",
+                "id": 0,
+                "params": {
+                    "clientInfo": {
+                        "name": "sulde_runtime_preflight",
+                        "title": "Sulde runtime preflight",
+                        "version": "1",
+                    }
+                },
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    initialized_notification = (
+        json.dumps(
+            {"method": "initialized", "params": {}},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    bootstrap_command = [
+        executable,
+        "app-server",
+        "--strict-config",
+        *profile_arguments,
+        "--listen",
+        "stdio://",
+    ]
+    initialize_attempts: list[dict[str, Any]] = []
+    initialized = False
+    with tempfile.TemporaryDirectory(prefix="sulde-codex-preflight-") as parent:
+        for attempt in range(1, CODEX_INITIALIZE_MAX_ATTEMPTS + 1):
+            codex_home = Path(parent) / f"attempt-{attempt}"
+            codex_home.mkdir(mode=0o700)
+            probe_environment = os.environ.copy()
+            probe_environment["CODEX_HOME"] = str(codex_home)
+            try:
+                bootstrap = _codex_app_server_initialize(
+                    bootstrap_command,
+                    initialize_request=initialize_request,
+                    initialized_notification=initialized_notification,
+                    timeout=10,
+                    cwd=worktree,
+                    environment=probe_environment,
+                )
+                response_initialized = False
+                for line in bootstrap.stdout.splitlines():
+                    try:
+                        response = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(response, dict)
+                        and response.get("id") == 0
+                        and isinstance(response.get("result"), dict)
+                        and "error" not in response
+                    ):
+                        response_initialized = True
+                        break
+                initialize_attempts.append(
+                    {
+                        "attempt": attempt,
+                        "returncode": bootstrap.returncode,
+                        "initialized": response_initialized,
+                        "stdout_sha256": hashlib.sha256(
+                            bootstrap.stdout.encode("utf-8", "strict")
+                        ).hexdigest(),
+                        "stderr_sha256": hashlib.sha256(
+                            bootstrap.stderr.encode("utf-8", "strict")
+                        ).hexdigest(),
+                    }
+                )
+                if bootstrap.returncode == 0 and response_initialized:
+                    initialized = True
+                    break
+            except subprocess.TimeoutExpired:
+                initialize_attempts.append(
+                    {
+                        "attempt": attempt,
+                        "returncode": None,
+                        "initialized": False,
+                        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+                        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+                        "timeout": True,
+                    }
+                )
+    if not initialized:
+        raise CodexPreflightError(
+            "Codex app-server bootstrap/IPC capability is unavailable; "
+            "bounded initialize attempts="
+            + json.dumps(
+                initialize_attempts,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            initialize_attempts,
+        )
+    return initialize_attempts
+
+
 def codex_capability_preflight(
     executable: str,
     profile_arguments: list[str],
@@ -4578,248 +4430,23 @@ def codex_capability_preflight(
         )
     try:
         probe_spec = codex_probe_spec(os.environ)
-        version = subprocess.run(
-            [executable, "--version"],
-            input=probe_spec.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            env=probe_spec.environment,
-        )
-        # Codex may emit a non-fatal PATH-alias warning on stderr when the
-        # enclosing sandbox cannot update its alias directory.  Executable
-        # identity is independently digest/path bound; version identity is the
-        # exact stdout contract and must not be contaminated by diagnostics.
-        version_surface = successful_version_identity(
-            version.returncode, version.stdout
-        )
-        if version_surface != AUDITED_CODEX_VERSION:
-            raise AgentRuntimeError(
-                f"Codex CLI version is not exactly audited {AUDITED_CODEX_VERSION}"
-            )
-        global_help = subprocess.run(
-            [executable, "--help"],
-            input=probe_spec.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            env=probe_spec.environment,
-        )
-        exec_help = subprocess.run(
-            [executable, "exec", "--help"],
-            input=probe_spec.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            env=probe_spec.environment,
-        )
-        app_help = subprocess.run(
-            [executable, "app-server", "--help"],
-            input=probe_spec.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            env=probe_spec.environment,
-        )
-        try:
-            canonical_surfaces, help_observation_sha256 = (
-                canonical_codex_help_observation(
-                    (
-                        (
-                            global_help.returncode,
-                            global_help.stdout,
-                            global_help.stderr,
-                        ),
-                        (exec_help.returncode, exec_help.stdout, exec_help.stderr),
-                        (app_help.returncode, app_help.stdout, app_help.stderr),
-                    )
-                )
-            )
-        except CodexCliContractError as error:
-            message = "Codex CLI help surface cannot express the required launch"
-            if installed_authority is not None:
-                message = "Codex CLI help bytes drifted from installed authority"
-            raise AgentRuntimeError(message) from error
-        global_surface, exec_surface, app_surface = (
-            surface.decode("utf-8", "strict") for surface in canonical_surfaces
-        )
-        if (
-            "--config" not in global_surface
-            or "--strict-config" not in global_surface
-            or "--ignore-user-config" not in exec_surface
-            or "--ignore-rules" not in exec_surface
-            or "--dangerously-bypass-hook-trust" not in exec_surface
-            or "--config" not in exec_surface
-            or "--strict-config" not in exec_surface
-            or "--config" not in app_surface
-            or "--strict-config" not in app_surface
-            or "--listen" not in app_surface
-        ):
-            raise AgentRuntimeError("Codex CLI help surface cannot express the required launch")
-        if (
-            installed_authority is not None
-            and help_observation_sha256
-            != installed_authority.get("codex_help_observation_sha256")
-        ):
-            raise AgentRuntimeError("Codex CLI help bytes drifted from installed authority")
-        base_command = planned_command or [
+        help_observation_sha256 = _probe_codex_version_and_help(
             executable,
-            "exec",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--json",
-            "-",
-        ]
-        exact_exec = _codex_profile_command_with_arguments(
-            base_command,
+            probe_spec,
+            installed_authority=installed_authority,
+        )
+        _probe_codex_exec_profile(
+            executable,
             profile_arguments,
+            probe_spec,
+            planned_command=planned_command,
+            worktree=worktree,
         )
-        if exact_exec[-1] != "-":
-            raise AgentRuntimeError("Codex task command has no stdin prompt boundary")
-        exec_probe_command = [
-            *exact_exec[:-1],
-            "--dangerously-bypass-hook-trust",
-            "-c",
-            (
-                'hooks.PreToolUse=[{matcher=".*",hooks=['
-                '{type="command",command="/usr/bin/true",timeout=1}]}]'
-            ),
-            "--help",
-        ]
-        probe = subprocess.run(
-            exec_probe_command,
-            input=probe_spec.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            cwd=worktree,
-            env=probe_spec.environment,
-        )
-        if probe.returncode != 0:
-            detail = (probe.stderr or probe.stdout).strip().splitlines()[:1]
-            raise AgentRuntimeError(
-                "Codex rejected the exact permission profile before launch"
-                + (f": {detail[0]}" if detail else "")
-            )
-        initialize_request = (
-            json.dumps(
-                {
-                    "method": "initialize",
-                    "id": 0,
-                    "params": {
-                        "clientInfo": {
-                            "name": "sulde_runtime_preflight",
-                            "title": "Sulde runtime preflight",
-                            "version": "1",
-                        }
-                    },
-                },
-                separators=(",", ":"),
-            )
-            + "\n"
-        )
-        initialized_notification = (
-            json.dumps(
-                {"method": "initialized", "params": {}},
-                separators=(",", ":"),
-            )
-            + "\n"
-        )
-        bootstrap_command = [
+        initialize_attempts = _probe_codex_app_server_initialize(
             executable,
-            "app-server",
-            "--strict-config",
-            *profile_arguments,
-            "--listen",
-            "stdio://",
-        ]
-        initialize_attempts: list[dict[str, Any]] = []
-        initialized = False
-        with tempfile.TemporaryDirectory(prefix="sulde-codex-preflight-") as parent:
-            for attempt in range(1, CODEX_INITIALIZE_MAX_ATTEMPTS + 1):
-                codex_home = Path(parent) / f"attempt-{attempt}"
-                codex_home.mkdir(mode=0o700)
-                probe_environment = os.environ.copy()
-                probe_environment["CODEX_HOME"] = str(codex_home)
-                try:
-                    bootstrap = _codex_app_server_initialize(
-                        bootstrap_command,
-                        initialize_request=initialize_request,
-                        initialized_notification=initialized_notification,
-                        timeout=10,
-                        cwd=worktree,
-                        environment=probe_environment,
-                    )
-                    response_initialized = False
-                    for line in bootstrap.stdout.splitlines():
-                        try:
-                            response = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if (
-                            isinstance(response, dict)
-                            and response.get("id") == 0
-                            and isinstance(response.get("result"), dict)
-                            and "error" not in response
-                        ):
-                            response_initialized = True
-                            break
-                    initialize_attempts.append(
-                        {
-                            "attempt": attempt,
-                            "returncode": bootstrap.returncode,
-                            "initialized": response_initialized,
-                            "stdout_sha256": hashlib.sha256(
-                                bootstrap.stdout.encode("utf-8", "strict")
-                            ).hexdigest(),
-                            "stderr_sha256": hashlib.sha256(
-                                bootstrap.stderr.encode("utf-8", "strict")
-                            ).hexdigest(),
-                        }
-                    )
-                    if bootstrap.returncode == 0 and response_initialized:
-                        initialized = True
-                        break
-                except subprocess.TimeoutExpired:
-                    initialize_attempts.append(
-                        {
-                            "attempt": attempt,
-                            "returncode": None,
-                            "initialized": False,
-                            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
-                            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
-                            "timeout": True,
-                        }
-                    )
-        if not initialized:
-            raise CodexPreflightError(
-                "Codex app-server bootstrap/IPC capability is unavailable; "
-                "bounded initialize attempts="
-                + json.dumps(
-                    initialize_attempts,
-                    ensure_ascii=True,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-                initialize_attempts,
-            )
+            profile_arguments,
+            worktree=worktree,
+        )
     except subprocess.TimeoutExpired as error:
         raise AgentRuntimeError("Codex capability preflight timed out") from error
     return {
@@ -4832,102 +4459,6 @@ def codex_capability_preflight(
         "execution_prevented": False,
         "help_observation_sha256": help_observation_sha256,
         "initialize_attempts": initialize_attempts,
-    }
-
-
-def _broker_blob_summary(raw: bytes) -> dict[str, Any]:
-    return {
-        "present": bool(raw),
-        "raw_byte_count": len(raw),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-    }
-
-
-def _broker_jsonl_summary(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes() if path.is_file() else b""
-    lines = raw.splitlines()
-    valid_count = 0
-    terminals: list[str] = []
-    for raw_line in lines:
-        try:
-            value = json.loads(raw_line.decode("utf-8", "strict"))
-        except (UnicodeError, json.JSONDecodeError):
-            continue
-        valid_count += 1
-        if isinstance(value, dict) and value.get("type") in {
-            "turn.completed",
-            "turn.failed",
-        }:
-            terminals.append(value["type"])
-    if len(terminals) > 1:
-        raise AgentRuntimeError(
-            "native broker JSONL terminal event count is contradictory"
-        )
-    return {
-        "line_count": len(lines),
-        "valid_json_line_count": valid_count,
-        "terminal_event": terminals[0] if terminals else "none",
-        "terminal_event_count": len(terminals),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-    }
-
-
-def _run_ledger_local_interruption_evidence(
-    path: Path,
-    *,
-    run_id: str,
-) -> dict[str, Any]:
-    raw = path.read_bytes()
-    rows: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise AgentRuntimeError("local interruption ledger is invalid JSONL") from error
-        if not isinstance(row, dict):
-            raise AgentRuntimeError("local interruption ledger row is invalid")
-        rows.append(row)
-    matching = [row for row in rows if row.get("run_id") == run_id]
-    typed: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-    for index, row in enumerate(matching):
-        typed.setdefault(str(row.get("type") or ""), []).append((index, row))
-    required = (
-        "execution.interrupt_requested",
-        "execution.result",
-        "execution.disposed",
-    )
-    if any(len(typed.get(event_type, [])) != 1 for event_type in required):
-        raise AgentRuntimeError(
-            "zero provider terminal requires one matching interrupt/result/disposed"
-        )
-    interrupt_index, interrupt = typed[required[0]][0]
-    result_index, result = typed[required[1]][0]
-    disposed_index, disposed = typed[required[2]][0]
-    interrupt_reason = interrupt.get("reason")
-    result_reason = result.get("stop_reason")
-    if (
-        native_agent_broker.local_interruption_stop_reason(interrupt_reason)
-        != result_reason
-        or type(result_reason) is not str
-        or not (interrupt_index < result_index < disposed_index)
-        or disposed.get("quiescent") is not True
-        or type(result.get("returncode")) is not int
-    ):
-        raise AgentRuntimeError(
-            "local interruption evidence is mismatched, out of order, or not quiescent"
-        )
-    return {
-        "schema": "sulde-local-interruption-evidence-v1",
-        "run_id": run_id,
-        "interrupt_reason": interrupt_reason,
-        "result_stop_reason": result_reason,
-        "result_returncode": result["returncode"],
-        "interrupt_event_index": interrupt_index,
-        "result_event_index": result_index,
-        "disposed_event_index": disposed_index,
-        "quiescent": True,
-        "result_before_disposed": True,
-        "run_ledger_sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
@@ -5024,15 +4555,13 @@ def build_input_delivered_callback(
     return _on_input_delivered
 
 
-def run_task(args: argparse.Namespace) -> int:
-    validate_slug(args.slug)
-    root = validated_root(args.worktree)
-    test_mode = os.environ.get("SULDE_TEST_MODE") == "1"
-    control_root = coordinator_control_root(
-        root,
-        args.control_root,
-        test_mode=test_mode,
-    )
+def _resolve_run_authority_and_binding(
+    args: argparse.Namespace,
+    root: Path,
+    *,
+    control_root: Path,
+    test_mode: bool,
+) -> dict[str, Any]:
     brief_payload, brief_text, brief_origin, brief_source = read_brief_authority(
         root,
         args.brief,
@@ -5104,176 +4633,45 @@ def run_task(args: argparse.Namespace) -> int:
         validate_execution_binding(binding_payload, expected=binding)
     else:
         binding_payload = expected_binding_payload
-    # C1: one managed-run provider selection path (runtime_provider), consumed
-    # by the launch description below; no inline duplicate chain here.
-    requested = args.provider or os.environ.get(AGENT_PROVIDER_ENV)
-    provider_source = (
-        "explicit"
-        if args.provider
-        else "environment"
-        if any(
-            os.environ.get(name)
-            for name in (
-                AGENT_PROVIDER_ENV,
-                "SULDE_LLM_PROVIDER",
-                "SULDE_HOST_PROVIDER",
-            )
-        )
-        else "auto"
-    )
-    provider, selected_executable = resolve_managed_run_provider(
-        requested,
-        test_mode=test_mode,
-    )
-    executable = selected_executable
-    durable_report_relative: str | None = None
-    generation_fence_kb_home: Path | None = None
-    if provider == "codex" and not test_mode:
-        # R1-03: the finalize-time durable-report authority parse, executed
-        # here before any provider interaction.  Identical path, scope, and
-        # contract resolution as `_close_canonical_worker_report_authority`;
-        # a task that could not be closed properly is refused pre-launch.
-        durable_report_relative = _durable_worker_report_relative_path(owned_paths)
-    installed_authority: dict[str, Any] | None = None
-    broker_request: dict[str, Any] | None = None
-    broker_probe_evidence: dict[str, Any] | None = None
-    broker_launch_plan: dict[str, Any] | None = None
-    broker_frozen: dict[str, Any] | None = None
-    broker_terminal: dict[str, Any] | None = None
-    native_zdotdir: str | None = None
-    if provider == "codex" and not test_mode:
-        installed_authority = load_installed_native_authority()
-        executable = str(installed_authority["production_codex_executable"])
-        generation_fence_kb_home = Path(
-            os.environ.get(
-                "SULDE_KB_HOME",
-                str(Path.home() / ".sulde" / "data" / "kb"),
-            )
-        ).expanduser()
-    planned_report = root / STATE_DIRECTORY / f"{args.slug}.last.md"
-    command = task_command(
-        provider,
-        executable,
-        worktree=root,
-        report=planned_report,
-        effort=args.effort,
-    )
-    state = state_directory(root)
-    profile_preflight = {
-        "supported": provider != "codex",
-        "evidence": "provider-does-not-use-codex-profiles",
-        "execution_prevented": False,
+    return {
+        "brief_payload": brief_payload,
+        "brief_text": brief_text,
+        "brief_origin": brief_origin,
+        "brief_source": brief_source,
+        "brief_relative_identity": brief_relative_identity,
+        "task_payload": task_payload,
+        "task_definition": task_definition,
+        "owned_paths": owned_paths,
+        "task_origin": task_origin,
+        "task_source": task_source,
+        "binding_path": binding_path,
+        "binding_payload": binding_payload,
+        "execution_binding_sha256": execution_binding_sha256,
     }
-    if provider == "codex":
-        profile_git_common = (
-            None
-            if test_mode and not os.path.lexists(root / ".git")
-            else Path(_git_common_directory(root, test_mode=test_mode))
-        )
-        profile_arguments = codex_permission_config(
-            owned_paths,
-            worktree=root if profile_git_common is not None else None,
-            git_common_dir=profile_git_common,
-        )
-        try:
-            profile_preflight = codex_capability_preflight(
-                executable,
-                profile_arguments,
-                test_mode=test_mode,
-                planned_command=command,
-                worktree=root,
-                installed_authority=installed_authority,
-            )
-        except CodexPreflightError as error:
-            _persist_codex_preflight_failure(state, args.slug, error)
-            raise
-        command = _codex_profile_command_with_arguments(command, profile_arguments)
-    if provider == "codex" and not test_mode:
-        if installed_authority is None:
-            raise AgentRuntimeError("installed native runtime authority is missing")
-        git_common_dir = Path(_git_common_directory(root, test_mode=test_mode))
-        native_scratch = Path(
-            native_agent_broker.native_command_scratch_path(str(root))
-        )
-        if os.path.lexists(native_scratch):
-            if native_scratch.is_symlink() or not native_scratch.is_dir():
-                raise AgentRuntimeError("native command scratch is not a real directory")
-        else:
-            native_scratch.mkdir(mode=0o700)
-        native_scratch.chmod(0o700)
-        native_startup = state / ".native-shell-startup"
-        if os.path.lexists(native_startup):
-            if native_startup.is_symlink() or not native_startup.is_dir():
-                raise AgentRuntimeError("native shell startup path is not a real directory")
-            if any(native_startup.iterdir()):
-                raise AgentRuntimeError("native shell startup path must remain empty")
-        else:
-            native_startup.mkdir(mode=0o500)
-        native_startup.chmod(0o500)
-        native_zdotdir = str(native_startup)
-        profile_raw = permission_profile_bytes(
-            owned_paths,
-            worktree=root,
-            git_common_dir=git_common_dir,
-        )
-        broker_frozen = {
-            "task_id": task_definition["task_id"],
-            "base_commit": task_definition["base_commit"],
-            "task_definition_sha256": hashlib.sha256(task_payload).hexdigest(),
-            "brief_sha256": brief_authority_sha256,
-            "worktree_canonical_path": str(root),
-            "git_common_dir_canonical_path": str(git_common_dir),
-            "owned_paths": owned_paths,
-            "report_relative_path": f"{STATE_DIRECTORY}/{args.slug}.last.md",
-            "model_reasoning_effort": args.effort,
-            "codex_executable": installed_authority[
-                "production_codex_executable"
-            ],
-            "codex_version": installed_authority["codex_version"],
-            "codex_executable_sha256": installed_authority[
-                "codex_executable_sha256"
-            ],
-            "broker_generation": installed_authority[
-                "broker_protocol_spec_version"
-            ],
-            "broker_sha256": installed_authority["broker_sha256"],
-            "provider_generation": installed_authority["spec_version"],
-            "permission_profile_name": "sulde-owned-paths",
-            "permission_profile_bytes_sha256": hashlib.sha256(profile_raw).hexdigest(),
-            "permission_profile_spec_sha256": installed_authority[
-                "permission_profile_spec_sha256"
-            ],
-            "installed_descriptor_sha256": installed_authority[
-                "authority_sha256"
-            ],
-            "runtime_generation": installed_authority["runtime_generation"],
-            "runtime_tree_sha256": installed_authority["runtime_tree_sha256"],
-            "agent_runtime_sha256": installed_authority["agent_runtime_sha256"],
-            "nonce": hashlib.sha256(os.urandom(32)).hexdigest(),
-        }
-        try:
-            broker_request = native_agent_broker.build_request(broker_frozen)
-            broker_probe_evidence = native_agent_broker.execute_native_profile_probe(
-                broker_request,
-                broker_frozen,
-                evidence_path=str(state / f"{args.slug}.native-probe.json"),
-            )
-            probe_receipt = broker_probe_evidence["probe_receipt"]
-            broker_launch_plan = native_agent_broker.build_launch_plan(
-                broker_request,
-                probe_receipt,
-                broker_frozen,
-            )
-            command = native_agent_broker.validate_provider_command(
-                broker_launch_plan["command"], broker_request, broker_frozen
-            )
-        except native_agent_broker.ProtocolError as error:
-            raise AgentRuntimeError(f"native broker failed closed: {error}") from error
+
+
+def _prepare_run_launch_description(
+    args: argparse.Namespace,
+    state: Path,
+    *,
+    provider: str,
+    provider_source: str,
+    executable: Any,
+    test_mode: bool,
+    brief_text: str,
+    durable_report_relative: str | None,
+    command: list[str],
+    profile_arguments: list[Any],
+    execution_binding_sha256: str,
+    task_definition: dict[str, Any],
+    engineering_delivery: Any,
+    runtime_adapter: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str]:
     # C1: one versioned launch description, consumed identically by the
     # pre-launch checks below and by execution (its digest is embedded in the
     # run ledger's first event).  Digest-only: no argv, no prompts.
     provider_executable_evidence = (
-        "installed-native-runtime-authority"
+        "resolved-native-host"
         if (provider == "codex" and not test_mode)
         else ("resolved" if executable else "")
     )
@@ -5328,6 +4726,8 @@ def run_task(args: argparse.Namespace) -> int:
             "evidence_schema": REPORT_CONTRACT["evidence_schema"],
         },
         dependency_checks=launch_preflight_evidence,
+        engineering_handoff_sha256=engineering_delivery["handoff_sha256"] if engineering_delivery else None,
+        runtime_adapter=runtime_adapter["identity"] if runtime_adapter else None,
     )
     launch_payload, launch_description_sha256 = launch_description_artifact(
         launch_description
@@ -5355,6 +4755,106 @@ def run_task(args: argparse.Namespace) -> int:
                 "attempt; resolve the state conflict or use a new slug"
             )
     atomic_write_bytes(launch_description_path, launch_payload)
+    return launch_description, launch_description_sha256
+
+
+def _resolve_run_provider_and_controls(
+    args: argparse.Namespace,
+    root: Path,
+    authority: dict[str, Any],
+    *,
+    test_mode: bool,
+) -> dict[str, Any]:
+    brief_payload = authority["brief_payload"]
+    brief_text = authority["brief_text"]
+    brief_source = authority["brief_source"]
+    task_payload = authority["task_payload"]
+    task_definition = authority["task_definition"]
+    owned_paths = authority["owned_paths"]
+    task_source = authority["task_source"]
+    binding_path = authority["binding_path"]
+    binding_payload = authority["binding_payload"]
+    execution_binding_sha256 = authority["execution_binding_sha256"]
+    # C1: one managed-run provider selection path (runtime_provider), consumed
+    # by the launch description below; no inline duplicate chain here.
+    runtime_adapter = None
+    if getattr(args, "runtime_adapter", None):
+        from runtime_adapters import load_config
+        runtime_adapter = load_config(args.runtime_adapter)
+    requested = args.provider or (None if runtime_adapter else os.environ.get(AGENT_PROVIDER_ENV))
+    provider_source = (
+        "explicit"
+        if args.provider or runtime_adapter
+        else "environment"
+        if any(
+            os.environ.get(name)
+            for name in (
+                AGENT_PROVIDER_ENV,
+                "SULDE_LLM_PROVIDER",
+                "SULDE_HOST_PROVIDER",
+            )
+        )
+        else "auto"
+    )
+    provider, selected_executable = resolve_managed_run_provider(
+        requested,
+        test_mode=test_mode,
+        adapter=runtime_adapter,
+    )
+    executable = selected_executable
+    durable_report_relative: str | None = None
+    generation_fence_kb_home: Path | None = None
+    if provider == "codex" and not test_mode:
+        # R1-03: the finalize-time durable-report authority parse, executed
+        # here before any provider interaction.  Identical path, scope, and
+        # contract resolution as `_close_canonical_worker_report_authority`;
+        # a task that could not be closed properly is refused pre-launch.
+        durable_report_relative = _durable_worker_report_relative_path(owned_paths)
+    # Sulde does not install a second permission profile or broker Hook.
+    # The provider retains its native sandbox and approval surface.
+    installed_authority = None
+    broker_request = broker_probe_evidence = broker_launch_plan = None
+    broker_frozen = broker_terminal = None
+    native_zdotdir = None
+    profile_arguments = []
+    planned_report = root / STATE_DIRECTORY / f"{args.slug}.last.md"
+    engineering_delivery = None
+    if getattr(args, "engineering_handoff", None):
+        try:
+            from engineering_contract import EvaluationBudget
+            from requirement_evidence import read_json
+            from task_closeout import consume_handoff
+            engineering_budget = EvaluationBudget(time.monotonic() + 0.05)
+            receipt = read_json(root, args.engineering_handoff, engineering_budget)
+            engineering_delivery = consume_handoff(receipt, task_id=str(task_definition["task_id"]),
+                slug=args.slug, output=planned_report.relative_to(root).as_posix(), root=root, budget=engineering_budget)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print("SULDE ENGINEERING handoff unavailable=" + type(error).__name__, file=sys.stderr)
+    command = task_command(
+        provider, executable, worktree=root, report=planned_report, effort=args.effort,
+        adapter=runtime_adapter,
+    )
+    state = state_directory(root)
+    profile_preflight = {
+        "supported": True, "evidence": "native-host-permissions",
+        "execution_prevented": False,
+    }
+    launch_description, launch_description_sha256 = _prepare_run_launch_description(
+        args,
+        state,
+        provider=provider,
+        provider_source=provider_source,
+        executable=executable,
+        test_mode=test_mode,
+        brief_text=brief_text,
+        durable_report_relative=durable_report_relative,
+        command=command,
+        profile_arguments=profile_arguments,
+        execution_binding_sha256=execution_binding_sha256,
+        task_definition=task_definition,
+        engineering_delivery=engineering_delivery,
+        runtime_adapter=runtime_adapter,
+    )
     brief = install_static_brief(
         state,
         args.slug,
@@ -5380,11 +4880,48 @@ def run_task(args: argparse.Namespace) -> int:
     worker_report_contract["enforce_current_execution_binding"] = (
         not test_mode
     )
+    return {
+        "state": state,
+        "runtime_adapter": runtime_adapter,
+        "provider": provider,
+        "executable": executable,
+        "durable_report_relative": durable_report_relative,
+        "generation_fence_kb_home": generation_fence_kb_home,
+        "installed_authority": installed_authority,
+        "broker_request": broker_request,
+        "broker_probe_evidence": broker_probe_evidence,
+        "broker_launch_plan": broker_launch_plan,
+        "broker_frozen": broker_frozen,
+        "broker_terminal": broker_terminal,
+        "native_zdotdir": native_zdotdir,
+        "profile_preflight": profile_preflight,
+        "engineering_delivery": engineering_delivery,
+        "command": command,
+        "launch_description": launch_description,
+        "launch_description_sha256": launch_description_sha256,
+        "brief": brief,
+        "frozen_task": frozen_task,
+        "frozen_binding": frozen_binding,
+        "worker_report_contract": worker_report_contract,
+    }
+
+
+def _acquire_task_lock(root: Path, state: Path, slug: str):
+    class _SlugArgs:
+        pass
+    args = _SlugArgs()
+    args.slug = slug
     legacy_lock = state / f"{args.slug}.lock.d"
     if legacy_lock.exists():
-        raise AgentRuntimeError(
-            f"legacy task lock requires human inspection before migration: {legacy_lock}"
-        )
+        from managed_advisory import active_legacy_processes
+        legacy_owners = active_legacy_processes(root, args.slug)
+        if legacy_owners:
+            raise AgentRuntimeError(f"task already running in legacy process: {legacy_owners}")
+        if legacy_owners is None:
+            print("SULDE ADVICE: legacy process discovery unavailable; "
+                  "verify legacy executors have exited during upgrade", file=sys.stderr)
+        print("SULDE ADVICE: legacy directory lock retained as history; "
+              "current process lock and run ledger determine duplicate execution", file=sys.stderr)
     lock = state / f"{args.slug}.lock"
     lock_handle = lock.open("a+", encoding="utf-8")
     try:
@@ -5392,59 +4929,43 @@ def run_task(args: argparse.Namespace) -> int:
     except BlockingIOError as error:
         lock_handle.close()
         raise AgentRuntimeError(f"task lock is already held: {lock}") from error
+    return lock_handle
 
-    # C2: dispatch-request identity.  The per-slug lock above already
-    # serializes concurrent submissions; the registry below makes the request
-    # identity survive process death so a crash window cannot double-dispatch.
-    request_content_sha256 = hashlib.sha256(
-        _canonical_json_bytes(
-            {
-                "slug": args.slug,
-                "provider": provider,
-                "effort": args.effort,
-                "execution_binding_sha256": execution_binding_sha256,
-                "launch_identity_sha256": launch_description_identity(
-                    launch_description
-                ),
-            }
-        )
-    ).hexdigest()
-    request_id = args.request_id or derive_request_id(
-        "managed-run",
-        args.slug,
-        request_content_sha256,
-    )
-    report = state / f"{args.slug}.last.md"
-    events = state / f"{args.slug}.events.jsonl"
-    events_cursor = state / f"{args.slug}.events.cursor.json"
-    stderr_path = state / f"{args.slug}.stderr.log"
-    status_path = state / f"{args.slug}.status"
-    baseline_path = state / f"{args.slug}.baseline"
-    run_ledger_path = state / f"{args.slug}.run.jsonl"
 
-    retry_created = False
-    dispatch_registry_path = state / f"{args.slug}.dispatch.jsonl"
-
-    def _dispatch_ledger_projection(run_id: str):
-        """Find a provably terminal ledger fact for one run (R1-04)."""
-        for ledger_candidate in (
-            state / f"{args.slug}.run.jsonl",
-            *sorted(state.glob(f"{args.slug}.round*.run.jsonl")),
+def _dispatch_ledger_projection(state: Path, slug: str, run_id: str):
+    """Find a provably terminal ledger fact for one run (R1-04)."""
+    for ledger_candidate in (
+        state / f"{slug}.run.jsonl",
+        *sorted(state.glob(f"{slug}.round*.run.jsonl")),
+    ):
+        if not ledger_candidate.is_file():
+            continue
+        try:
+            candidate_projection = replay_run_ledger(ledger_candidate)
+        except ExecutionBackendError:
+            continue
+        if (
+            candidate_projection is not None
+            and candidate_projection.run_id == run_id
+            and candidate_projection.terminal
         ):
-            if not ledger_candidate.is_file():
-                continue
-            try:
-                candidate_projection = replay_run_ledger(ledger_candidate)
-            except ExecutionBackendError:
-                continue
-            if (
-                candidate_projection is not None
-                and candidate_projection.run_id == run_id
-                and candidate_projection.terminal
-            ):
-                return candidate_projection
-        return None
+            return candidate_projection
+    return None
 
+
+def _open_or_replay_dispatch(
+    args: argparse.Namespace,
+    state: Path,
+    *,
+    dispatch_registry_path: Path,
+    request_id: str,
+    request_content_sha256: str,
+    provider: str,
+    report: Path,
+    status_path: Path,
+    task_definition: dict[str, Any],
+) -> tuple[dict[str, Any], bool, int | None]:
+    retry_created = False
     existing_segment = lookup_dispatch_request(dispatch_registry_path, request_id)
     if (
         existing_segment is not None
@@ -5458,7 +4979,7 @@ def run_task(args: argparse.Namespace) -> int:
         # not on the missing close row.  An unprovable state stays non-closed
         # and the recovery path below blocks it as unknown.
         segment_run_id = existing_segment["run_id"]
-        segment_projection = _dispatch_ledger_projection(segment_run_id)
+        segment_projection = _dispatch_ledger_projection(state, args.slug, segment_run_id)
         segment_stop = (
             str(segment_projection.result.get("stop_reason") or "")
             if segment_projection is not None and segment_projection.result is not None
@@ -5527,21 +5048,22 @@ def run_task(args: argparse.Namespace) -> int:
     ):
         # The operation's own attempt has settled: replay ITS conclusion —
         # even when newer attempts or retries exist on the chain.
-        return _replay_dispatch_result(
+        return dispatch_segment, retry_created, _replay_dispatch_result(
             state,
             args.slug,
             retry_binding,
             provider=provider,
             report=report,
             status_path=status_path,
+            engineering_mapping=getattr(args, "engineering_mapping", None),
+            engineering_task_id=str(task_definition["task_id"]),
         )
 
     if not dispatch_segment.get("created") and dispatch_segment.get("state") == "closed":
         # R2-01/R2-02: an ordinary duplicate of a closed attempt replays the
         # original authoritative task conclusion (or reconciles an unresolved
         # one) and never starts a new launch.  A new attempt requires the
-        # explicit --retry operation, and even that refuses human gates and
-        # completed requests.
+        # explicit --retry operation. Completed requests keep their original result.
         previous_run_id = dispatch_segment.get("run_id")
         previous_stop_reason = dispatch_segment.get("stop_reason")
         if args.retry and previous_stop_reason != "completed":
@@ -5550,20 +5072,9 @@ def run_task(args: argparse.Namespace) -> int:
                     "--retry requires a stable --retry-op identity so the "
                     "same retry operation always resolves to the same attempt"
                 )
-            if not dispatch_attempt_retryable(previous_stop_reason):
-                atomic_write(
-                    status_path,
-                    f"status=awaiting_human rc=2 "
-                    f"reason=retry_refused_human_gate run={previous_run_id} "
-                    f"stop={previous_stop_reason} last={report}\n",
-                )
-                print(
-                    "SULDE AGENT DISPATCH: retry refused — request "
-                    f"{request_id} is a human gate "
-                    f"(stop={previous_stop_reason}); no automatic relaunch",
-                    file=sys.stderr,
-                )
-                return 1
+            # --retry is an explicit new attempt after the coordinating Agent
+            # has checked effects and obtained any needed user decision. A
+            # historical Sulde awaiting_human label is not an extra veto.
             retry_created = False
             retry_segment = open_retry(
                 dispatch_registry_path,
@@ -5590,25 +5101,29 @@ def run_task(args: argparse.Namespace) -> int:
             if not retry_segment.get("created") and dispatch_segment.get(
                 "state"
             ) == "closed":
-                return _replay_dispatch_result(
+                return dispatch_segment, retry_created, _replay_dispatch_result(
                     state,
                     args.slug,
                     dispatch_segment,
                     provider=provider,
                     report=report,
                     status_path=status_path,
+                    engineering_mapping=getattr(args, "engineering_mapping", None),
+                    engineering_task_id=str(task_definition["task_id"]),
                 )
         else:
             # R3-04: a completed request replays its original result for any
             # submission — with or without a retry operation identity —
             # because a completed request has no retry.
-            return _replay_dispatch_result(
+            return dispatch_segment, retry_created, _replay_dispatch_result(
                 state,
                 args.slug,
                 dispatch_segment,
                 provider=provider,
                 report=report,
                 status_path=status_path,
+                engineering_mapping=getattr(args, "engineering_mapping", None),
+                engineering_task_id=str(task_definition["task_id"]),
             )
     elif not dispatch_segment.get("created") and dispatch_segment.get("run_id"):
         print(
@@ -5617,1102 +5132,1579 @@ def run_task(args: argparse.Namespace) -> int:
             f"{dispatch_segment['run_id']}",
             file=sys.stderr,
         )
+    return dispatch_segment, retry_created, None
 
-    started = time.monotonic()
-    status = "failed"
-    returncode = 2
-    observed_status = "running"
-    phase_heartbeat: PhaseHeartbeat | None = None
-    guardian: GuardianSession | None = None
-    run_lease = None
-    run_result: RunResult | None = None
-    usage_report: dict[str, Any] | None = None
-    try:
-        recovered_baseline: str | None = None
-        if run_ledger_path.is_file():
-            try:
-                verify_run_ledger_binding(
-                    run_ledger_path,
-                    execution_binding_sha256,
-                )
-                recovered_run = recover_incomplete_run(run_ledger_path)
-            except ExecutionBackendError as error:
-                atomic_write(
-                    status_path,
-                    "status=awaiting_human rc=2 recovery=inconclusive "
-                    f"reason=invalid_run_ledger last={report}\n",
-                )
-                with stderr_path.open("a", encoding="utf-8") as handle:
-                    handle.write(f"ExecutionBackendError: {error}\n")
-                print(
-                    f"SULDE AGENT RECOVERY BLOCKED slug={args.slug}: {error}",
-                    file=sys.stderr,
-                )
-                return 1
-            if recovered_run is not None and not recovered_run.terminal:
-                atomic_write(
-                    status_path,
-                    "status=awaiting_human rc=2 recovery=unknown "
-                    f"run={recovered_run.run_id} reason=process_tree_observable "
-                    f"last={report}\n",
-                )
-                print(
-                    "SULDE AGENT RECOVERY BLOCKED "
-                    f"slug={args.slug}: previous process tree remains observable",
-                    file=sys.stderr,
-                )
-                return 1
-            if (
-                recovered_run is not None
-                and recovered_run.result is not None
-                and recovered_run.result.get("recovered_from_crash") is True
-                and baseline_path.is_file()
-            ):
-                recovered_baseline = baseline_path.read_text(encoding="utf-8")
-            if recovered_run is not None and recovered_run.terminal:
-                # The previous attempt provably ended; close its dispatch
-                # attempt with the real stop reason so the duplicate/retry
-                # decision acts on facts.  A resumed attempt owns the
-                # recovered run; a freshly opened retry owns its predecessor.
-                # A policy pause stays resumable and is never closed.
-                recovered_attempt = (
-                    dispatch_segment["attempt"]
-                    if not retry_created
-                    else max(1, int(dispatch_segment.get("attempt", 1)) - 1)
-                )
-                recovered_stop = str(
-                    recovered_run.result.get("stop_reason") or ""
-                ) or None
-                if recovered_stop != "policy_paused":
-                    # R3-05: persist any provable task conclusion with the
-                    # close (crash-recovered runs have none — unknown stays
-                    # unknown rather than borrowing another run's result).
-                    conclusion_status, conclusion_rc = _task_conclusion_for_run(
-                        state, args.slug, recovered_run.run_id
-                    )
-                    try:
-                        record_dispatch_closed(
-                            dispatch_registry_path,
-                            request_id=request_id,
-                            attempt=recovered_attempt,
-                            run_id=recovered_run.run_id,
-                            outcome="terminal",
-                            stop_reason=recovered_stop,
-                            task_status=conclusion_status,
-                            returncode=conclusion_rc,
-                        )
-                    except DispatchRegistryError as error:
-                        print(
-                            f"SULDE AGENT DISPATCH: registry close deferred: {error}",
-                            file=sys.stderr,
-                        )
-                if (
-                    not retry_created
-                    and dispatch_segment.get("attempt") == recovered_attempt
-                    and recovered_run.result is not None
-                    and recovered_run.result.get("stop_reason") == "completed"
-                ):
-                    # R1-04/R2-01: the registry lost its launched/closed rows
-                    # (crash window), but the ledger proves this request's run
-                    # settled — replay the original authoritative TASK
-                    # conclusion, never a success recomputed from the
-                    # provider's process exit code.
-                    return _replay_dispatch_result(
-                        state,
-                        args.slug,
-                        {
-                            "run_id": recovered_run.run_id,
-                            "task_status": None,
-                            "task_returncode": None,
-                        },
-                        provider=provider,
-                        report=report,
-                        status_path=status_path,
-                    )
-                if events.is_file():
-                    # C4: usage already observed before a crash stays
-                    # readable even though the run never settled — scan
-                    # before the round is archived.
-                    _record_usage_report(
-                        state,
-                        events,
-                        provider=str(recovered_run.provider),
-                        run_id=recovered_run.run_id,
-                        slug=args.slug,
-                        intent_id=None,
-                        session_id=None,
-                    )
-        archive_previous(state, args.slug)
-        baseline_text = (
-            recovered_baseline
-            if recovered_baseline is not None
-            else json.dumps(snapshot(root), ensure_ascii=False, sort_keys=True) + "\n"
-        )
-        atomic_write(baseline_path, baseline_text)
+
+def _recover_previous_run_ledger(
+    args: argparse.Namespace,
+    state: Path,
+    *,
+    run_ledger_path: Path,
+    baseline_path: Path,
+    events: Path,
+    status_path: Path,
+    stderr_path: Path,
+    report: Path,
+    dispatch_registry_path: Path,
+    request_id: str,
+    dispatch_segment: dict[str, Any],
+    retry_created: bool,
+    execution_binding_sha256: str,
+    provider: str,
+) -> tuple[str | None, int | None]:
+    recovered_baseline: str | None = None
+    if run_ledger_path.is_file():
         try:
-            frozen_worktree_snapshot = json.loads(baseline_text)
-        except json.JSONDecodeError as error:
-            raise AgentRuntimeError("frozen worktree baseline is invalid JSON") from error
-        if not isinstance(frozen_worktree_snapshot, dict) or not all(
-            isinstance(path, str) and isinstance(digest, str)
-            for path, digest in frozen_worktree_snapshot.items()
-        ):
-            raise AgentRuntimeError("frozen worktree baseline has invalid entries")
-        # Local retry/reuse is revalidated after archive and immediately before
-        # any provider selection or launch.
-        brief_payload, brief_digest, _ = safe_control_read(
-            brief,
-            allowed_parent=state,
-            expected_sha256=hashlib.sha256(brief_text.encode("utf-8")).hexdigest(),
-            local_static_copy=True,
-        )
-        brief_text = brief_payload.decode("utf-8")
-        checked_task, task_digest, _ = safe_control_read(
-            frozen_task,
-            allowed_parent=state,
-            expected_sha256=hashlib.sha256(task_payload).hexdigest(),
-            local_static_copy=True,
-        )
-        if checked_task != task_payload:
-            raise AgentRuntimeError("frozen task definition bytes changed")
-        checked_binding, binding_artifact_digest, _ = safe_control_read(
-            frozen_binding,
-            allowed_parent=state,
-            expected_sha256=hashlib.sha256(binding_payload).hexdigest(),
-            local_static_copy=True,
-        )
-        checked_task_definition, checked_owned_paths = _parse_task_definition(
-            checked_task,
-            root,
-            expected_task_id=args.task_id,
-            test_mode=test_mode,
-        )
-        checked_binding_envelope = execution_binding_envelope(
-            task_payload=checked_task,
-            task=checked_task_definition,
-            brief_relative_path=brief_relative_identity,
-            brief_sha256=brief_digest,
-            root=root,
-            owned_paths=checked_owned_paths,
-            test_mode=test_mode,
-        )
+            verify_run_ledger_binding(
+                run_ledger_path,
+                execution_binding_sha256,
+            )
+            recovered_run = recover_incomplete_run(run_ledger_path)
+        except ExecutionBackendError as error:
+            atomic_write(
+                status_path,
+                "status=awaiting_human rc=2 recovery=inconclusive "
+                f"reason=invalid_run_ledger last={report}\n",
+            )
+            with stderr_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"ExecutionBackendError: {error}\n")
+            print(
+                f"SULDE AGENT RECOVERY BLOCKED slug={args.slug}: {error}",
+                file=sys.stderr,
+            )
+            return None, 1
+        if recovered_run is not None and not recovered_run.terminal:
+            atomic_write(
+                status_path,
+                "status=awaiting_human rc=2 recovery=unknown "
+                f"run={recovered_run.run_id} reason=process_tree_observable "
+                f"last={report}\n",
+            )
+            print(
+                "SULDE AGENT RECOVERY BLOCKED "
+                f"slug={args.slug}: previous process tree remains observable",
+                file=sys.stderr,
+            )
+            return None, 1
         if (
-            validate_execution_binding(
-                checked_binding,
-                expected=checked_binding_envelope,
-            )
-            != execution_binding_sha256
+            recovered_run is not None
+            and recovered_run.result is not None
+            and recovered_run.result.get("recovered_from_crash") is True
+            and baseline_path.is_file()
         ):
-            raise AgentRuntimeError("execution binding digest changed during retry")
-        resume_context = load_resume_context(args.resume_context, state, args.slug)
-        critic_scope = None
-        if args.semantic_critic:
-            critic_baseline = _critic_baseline_snapshot(
-                root,
-                base_commit=str(checked_task_definition["base_commit"]),
-                owned_paths=owned_paths,
-                frozen_snapshot=frozen_worktree_snapshot,
-                test_mode=test_mode,
+            recovered_baseline = baseline_path.read_text(encoding="utf-8")
+        if recovered_run is not None and recovered_run.terminal:
+            # The previous attempt provably ended; close its dispatch
+            # attempt with the real stop reason so the duplicate/retry
+            # decision acts on facts.  A resumed attempt owns the
+            # recovered run; a freshly opened retry owns its predecessor.
+            # A policy pause stays resumable and is never closed.
+            recovered_attempt = (
+                dispatch_segment["attempt"]
+                if not retry_created
+                else max(1, int(dispatch_segment.get("attempt", 1)) - 1)
             )
-            critic_scope = _managed_critic_scope(
-                task=checked_task_definition,
-                owned_paths=owned_paths,
-                baseline_snapshot=critic_baseline,
-                execution_binding_sha256=execution_binding_sha256,
-            )
-        intent_path = prepare_intent_contract(
-            state,
-            args.slug,
-            brief_text,
-            root,
-            mode=args.guardian_mode,
-            explicit=args.intent_contract,
-            semantic_critic=args.semantic_critic,
-            owned_paths=owned_paths,
-            execution_binding_sha256=execution_binding_sha256,
-            critic_scope=critic_scope,
-        )
-        guardian = GuardianSession(
-            intent_path,
-            authoritative_memory=True,
-            session_id=f"managed:{load_contract(intent_path)['intent_id']}",
-        )
-        if resume_context and any(
-            row.get("provider") != provider
-            for row in resume_context.get("interventions", [])
-            if isinstance(row, dict)
-        ):
-            raise AgentRuntimeError(
-                "selected provider does not match the adjudicated effect attempt"
-            )
-        guardian.provider = provider
-        current_contract_version = (
-            str(guardian.contract.get("intent_id") or "")
-            + "#"
-            + str(guardian.contract.get("revision") or 1)
-        )
-        # R3-followup 一: rebind the task's prediction to THIS attempt
-        # (session + contract binding, pre-spawn), then deliver any pending
-        # feedback as part of the execution input.  Ordinary tasks without
-        # predictions pay one stat() and continue unchanged.
-        rebind_disclosure = prediction_feedback.rebind_open_prediction(
-            state_dir=state,
-            task_id=str(checked_task_definition["task_id"]),
-            session_id=(str(guardian.session_id) if guardian is not None else ""),
-            contract_version=current_contract_version,
-            reason="managed attempt started (prompt composition)",
-        )
-        pending_feedback, feedback_delivery_reason = (
-            prediction_feedback.load_pending_feedback(
-                state_dir=state,
-                task_id=str(checked_task_definition["task_id"]),
-                contract_version=current_contract_version,
-                # 消费方 run id 在 spawn 前未知;来源=消费 的拒收在
-                # load 的可选参数与 D3 场景中由调用方传入时强制。
-            )
-        )
-        prompt = execution_prompt(
-            brief_text,
-            root,
-            provider=provider,
-            intent_path=intent_path,
-            intent_id=guardian.contract["intent_id"],
-            resume_context=resume_context,
-            prediction_feedback=pending_feedback,
-        )
-        initial_side_effects = observable_worktree_snapshot(root)
-        static_controls = [baseline_path, brief, frozen_task, frozen_binding]
-        if args.resume_context is not None:
-            static_controls.append(args.resume_context.expanduser().resolve())
-        control_before = static_control_snapshot(static_controls)
-        # C1: the executed description must be the persisted one — preflight
-        # and execution consumed one parse, and nothing drifted since.
-        _rechecked_payload = (state / f"{args.slug}.launch.json").read_bytes()
-        _rechecked_digest = parse_launch_description_artifact(_rechecked_payload)[1]
-        if _rechecked_digest != launch_description_sha256:
-            raise AgentRuntimeError(
-                "persisted launch description drifted before start; "
-                "resolve the state conflict or use a new slug"
-            )
-        # C2: bounded launch concurrency, fail-closed.  C3: the lease records
-        # this run's runtime generation so upgrade/GC decisions can respect
-        # in-flight executions.
-        _lease_generation = (
-            str(installed_authority.get("runtime_generation"))
-            if installed_authority is not None
-            else os.environ.get("SULDE_RUNTIME_GENERATION")
-        )
-        admission_environment = (
-            generation_fence_kb_home
-            if (provider == "codex" and not test_mode and installed_authority is not None)
-            else None
-        )
-        if admission_environment is not None:
-            # R3 closeout A3: the shared fence lock is never held while
-            # waiting for quota.  Each admission round checks the fence and
-            # attempts an IMMEDIATE lease publication inside the lock; when
-            # the quota is exhausted the lock is released and the wait
-            # happens outside it, so other scopes keep admitting promptly.
-            # The re-check on every round keeps the fence check -> lease
-            # publication pair atomic.
-            from generation_fence import (
-                GenerationFenceError,
-                admission_fence,
-            )
-            from run_concurrency import RunConcurrencyLimitError
-
-            _admission_generation = _lease_generation or str(
-                installed_authority.get("runtime_generation") or ""
-            )
-            admission_deadline = time.monotonic() + 30.0
-            while True:
+            recovered_stop = str(
+                recovered_run.result.get("stop_reason") or ""
+            ) or None
+            if recovered_stop != "policy_paused":
+                # R3-05: persist any provable task conclusion with the
+                # close (crash-recovered runs have none — unknown stays
+                # unknown rather than borrowing another run's result).
+                conclusion_status, conclusion_rc = _task_conclusion_for_run(
+                    state, args.slug, recovered_run.run_id
+                )
                 try:
-                    with admission_fence(
-                        admission_environment,
-                        run_generation=_admission_generation,
-                    ):
-                        run_lease = acquire_run_slot(
-                            state,
-                            max_concurrent=max_concurrent_runs(),
-                            timeout_seconds=0.0,
-                            label=args.slug,
-                            runtime_generation=_lease_generation,
-                        )
-                    break
-                except RunConcurrencyLimitError:
-                    if time.monotonic() >= admission_deadline:
-                        raise
-                    time.sleep(0.2)
-                except GenerationFenceError as fence_error:
-                    atomic_write(
-                        status_path,
-                        f"status=awaiting_human rc=2 "
-                        f"reason=generation_switch_in_progress last={report}\n",
+                    record_dispatch_closed(
+                        dispatch_registry_path,
+                        request_id=request_id,
+                        attempt=recovered_attempt,
+                        run_id=recovered_run.run_id,
+                        outcome="terminal",
+                        stop_reason=recovered_stop,
+                        task_status=conclusion_status,
+                        returncode=conclusion_rc,
                     )
-                    raise AgentRuntimeError(str(fence_error)) from fence_error
-        else:
-            run_lease = acquire_run_slot(
-                state,
-                max_concurrent=max_concurrent_runs(),
-                label=args.slug,
-                runtime_generation=_lease_generation,
-            )
-        backend = ExecutionBackend()
-        initial_correction_store, initial_correction_projection = (
-            correction_authoritative_snapshot(intent_path)
-        )
-        run_result = None
-        cleanup_result = None
-        returncode = 2
-        final_message = ""
-        monitor_terminal_error: IntentGuardianError | None = None
-        broker_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        provider_pid: int | None = None
-        stderr_fsync_completed = False
-        with stderr_path.open("wb") as stderr_handle:
-            handle = backend.start(
-                command,
-                cwd=root,
-                ledger_path=run_ledger_path,
-                provider=provider,
-                stdout=subprocess.PIPE,
-                stderr=stderr_handle,
-                environment={
-                    **os.environ,
-                    **({"ZDOTDIR": native_zdotdir} if native_zdotdir else {}),
-                    "SULDE_INTENT_CONTRACT": str(intent_path),
-                    "SULDE_GUARDIAN_STREAM_OWNER": "1",
-                    "SULDE_GUARDIAN_STREAM_PROVIDER": provider,
-                },
-                launch_description_sha256=launch_description_sha256,
-            )
-            provider_pid = handle.process.pid
-            try:
-                record_dispatch_launched(
-                    dispatch_registry_path,
-                    request_id=request_id,
-                    attempt=int(dispatch_segment["attempt"]),
-                    run_id=handle.id,
-                )
-            except DispatchRegistryError as error:
-                # The opened row is already durable; the launched row is
-                # reconstructed by the next submission's ledger replay.
-                print(
-                    f"SULDE AGENT DISPATCH: launched row deferred: {error}",
-                    file=sys.stderr,
-                )
-            _refuse_stale_phase_heartbeat(
-                state / f"{args.slug}.heartbeat.json",
-                expected_run_id=handle.id,
-            )
-            phase_heartbeat = PhaseHeartbeat(
-                state / f"{args.slug}.heartbeat.json",
-                state / f"{args.slug}.heartbeat.jsonl",
-                run_id=handle.id,
-            )
-            phase_heartbeat.publish(
-                "provider_starting",
-                expires_after_seconds=5,
-                default_action="interrupt_and_fail_closed",
-            )
-            try:
-                # R2-03: bind the task's open prediction to THIS attempt
-                # explicitly (identity only; no authority inheritance).
-                run_rebind = prediction_feedback.confirm_attempt_run(
-                    state_dir=state,
-                    task_id=str(checked_task_definition["task_id"]),
-                    run_id=handle.id,
-                )
-                if run_rebind.get("status") != "skipped":
-                    append_run_ledger_event(
-                        run_ledger_path,
-                        run_id=handle.id,
-                        provider=provider,
-                        event_type="prediction.attempt_started",
-                        payload=run_rebind,
+                except DispatchRegistryError as error:
+                    print(
+                        f"SULDE AGENT DISPATCH: registry close deferred: {error}",
+                        file=sys.stderr,
                     )
-                _on_input_delivered = build_input_delivered_callback(
-                    ledger_path=run_ledger_path,
-                    run_id=handle.id,
+            if (
+                not retry_created
+                and dispatch_segment.get("attempt") == recovered_attempt
+                and recovered_run.result is not None
+                and recovered_run.result.get("stop_reason") == "completed"
+            ):
+                # R1-04/R2-01: the registry lost its launched/closed rows
+                # (crash window), but the ledger proves this request's run
+                # settled — replay the original authoritative TASK
+                # conclusion, never a success recomputed from the
+                # provider's process exit code.
+                return None, _replay_dispatch_result(
+                    state,
+                    args.slug,
+                    {
+                        "run_id": recovered_run.run_id,
+                        "task_status": None,
+                        "task_returncode": None,
+                    },
                     provider=provider,
-                    task_id=str(checked_task_definition["task_id"]),
-                    state_dir=state,
-                    consuming_session_id=(
-                        str(guardian.session_id) if guardian is not None else ""
-                    ),
-                    pending_feedback=pending_feedback,
-                    delivery_reason=feedback_delivery_reason,
-                    consuming_run_id=handle.id,
-                )
-                project_run_ledger_binding(
-                    run_ledger_path,
-                    run_id=handle.id,
-                    binding_sha256=execution_binding_sha256,
-                )
-                (
-                    returncode,
-                    observed_status,
-                    final_message,
-                    monitor_terminal_error,
-                ) = monitor_process(
-                    handle,
-                    prompt=prompt,
-                    events_path=events,
-                    cursor_path=events_cursor,
-                    cursor_generation=hashlib.sha256(
-                        (
-                            provider
-                            + "\0"
-                            + str(guardian.contract.get("task_epoch") or "")
-                        ).encode("utf-8")
-                    ).hexdigest(),
-                    guardian=guardian,
-                    root=root,
-                    initial_side_effects=initial_side_effects,
-                    initial_correction_store=initial_correction_store,
-                    initial_correction_sequence=int(
-                        initial_correction_projection["sequence"]
-                    ),
-                    timeout=args.timeout,
-                    heartbeat=phase_heartbeat,
-                    require_reader_termination=(provider == "codex" and not test_mode),
-                    on_input_delivered=(
-                        (_on_input_delivered
-                         if pending_feedback is not None and guardian is not None
-                         else None)
-                    ),
-                )
-                run_result, final_message = _settle_provider_result(
-                    handle,
-                    provider=provider,
-                    test_mode=test_mode,
-                    root=root,
                     report=report,
-                    observed_status=observed_status,
-                    returncode=returncode,
-                    streamed_final_message=final_message,
+                    status_path=status_path,
                 )
-                # C4: usage observed up to settle (including timeouts and
-                # interruptions) is projected now, from durable stream bytes.
-                usage_report = _record_usage_report(
+            if events.is_file():
+                # C4: usage already observed before a crash stays
+                # readable even though the run never settled — scan
+                # before the round is archived.
+                _record_usage_report(
                     state,
                     events,
-                    provider=provider,
-                    run_id=run_result.run_id,
+                    provider=str(recovered_run.provider),
+                    run_id=recovered_run.run_id,
                     slug=args.slug,
-                    intent_id=str(
-                        guardian.contract.get("intent_id") or ""
-                    ) or None,
-                    session_id=(
-                        str(guardian.session_id) if guardian is not None else None
-                    ),
+                    intent_id=None,
+                    session_id=None,
+                    recovered_stop=recovered_stop,
                 )
+    return recovered_baseline, None
+
+
+def _freeze_baseline_and_revalidate_controls(
+    args: argparse.Namespace,
+    root: Path,
+    state: Path,
+    *,
+    recovered_baseline: str | None,
+    baseline_path: Path,
+    brief: Path,
+    brief_text: str,
+    frozen_task: Path,
+    task_payload: bytes,
+    frozen_binding: Path,
+    binding_payload: bytes,
+    brief_relative_identity: str,
+    execution_binding_sha256: str,
+    test_mode: bool,
+) -> tuple[str, str, str, str, bytes, dict[str, Any]]:
+    archive_previous(state, args.slug)
+    baseline_text = (
+        recovered_baseline
+        if recovered_baseline is not None
+        else json.dumps(snapshot(root), ensure_ascii=False, sort_keys=True) + "\n"
+    )
+    atomic_write(baseline_path, baseline_text)
+    try:
+        frozen_worktree_snapshot = json.loads(baseline_text)
+    except json.JSONDecodeError as error:
+        raise AgentRuntimeError("frozen worktree baseline is invalid JSON") from error
+    if not isinstance(frozen_worktree_snapshot, dict) or not all(
+        isinstance(path, str) and isinstance(digest, str)
+        for path, digest in frozen_worktree_snapshot.items()
+    ):
+        raise AgentRuntimeError("frozen worktree baseline has invalid entries")
+    # Local retry/reuse is revalidated after archive and immediately before
+    # any provider selection or launch.
+    brief_payload, brief_digest, _ = safe_control_read(
+        brief,
+        allowed_parent=state,
+        expected_sha256=hashlib.sha256(brief_text.encode("utf-8")).hexdigest(),
+        local_static_copy=True,
+    )
+    brief_text = brief_payload.decode("utf-8")
+    checked_task, task_digest, _ = safe_control_read(
+        frozen_task,
+        allowed_parent=state,
+        expected_sha256=hashlib.sha256(task_payload).hexdigest(),
+        local_static_copy=True,
+    )
+    if checked_task != task_payload:
+        raise AgentRuntimeError("frozen task definition bytes changed")
+    checked_binding, binding_artifact_digest, _ = safe_control_read(
+        frozen_binding,
+        allowed_parent=state,
+        expected_sha256=hashlib.sha256(binding_payload).hexdigest(),
+        local_static_copy=True,
+    )
+    checked_task_definition, checked_owned_paths = _parse_task_definition(
+        checked_task,
+        root,
+        expected_task_id=args.task_id,
+        test_mode=test_mode,
+    )
+    checked_binding_envelope = execution_binding_envelope(
+        task_payload=checked_task,
+        task=checked_task_definition,
+        brief_relative_path=brief_relative_identity,
+        brief_sha256=brief_digest,
+        root=root,
+        owned_paths=checked_owned_paths,
+        test_mode=test_mode,
+    )
+    if (
+        validate_execution_binding(
+            checked_binding,
+            expected=checked_binding_envelope,
+        )
+        != execution_binding_sha256
+    ):
+        raise AgentRuntimeError("execution binding digest changed during retry")
+    return (
+        brief_text,
+        brief_digest,
+        task_digest,
+        binding_artifact_digest,
+        checked_task,
+        checked_task_definition,
+    )
+
+
+def _prepare_advisory_session_and_prompt(
+    args: argparse.Namespace,
+    root: Path,
+    state: Path,
+    *,
+    brief: Path,
+    brief_text: str,
+    owned_paths: list[str],
+    execution_binding_sha256: str,
+    provider: str,
+    runtime_adapter: dict[str, Any] | None,
+    checked_task: bytes,
+    checked_task_definition: dict[str, Any],
+    baseline_path: Path,
+    frozen_task: Path,
+    frozen_binding: Path,
+    run_ledger_path: Path,
+    durable_report_relative: str | None,
+    engineering_delivery: Any,
+    launch_description_sha256: str,
+    test_mode: bool,
+) -> dict[str, Any]:
+    resume_context = load_resume_context(args.resume_context, state, args.slug)
+    from managed_advisory import optional_call
+    # Fresh, non-authorizing context. Never read or repair old approval/effect
+    # ledgers merely to start a user-scoped task.
+    intent_path = state / f"{args.slug}.advisory.intent.json"
+    contract = extract_brief_summary(
+        brief, root, slug=args.slug, brief_text=brief_text
+    )
+    contract["workspace_root"] = str(root)
+    contract["constraints"]["allowed_paths"] = list(owned_paths)
+    contract["execution_binding"] = {"schema": EXECUTION_BINDING_SCHEMA,
+                                     "sha256": execution_binding_sha256}
+    guardian = AdvisorySession(intent_path, contract, provider=provider,
+                               normalizer=((lambda record, *, provider: []) if runtime_adapter else normalize_provider_events),
+                               issue_home=state / "test-kb-home" if test_mode else None)
+    try:
+        atomic_write(intent_path, json.dumps(contract, ensure_ascii=False) + "\n")
+    except OSError:
+        guardian.warn("intent context unavailable")
+    if args.intent_contract is not None:
+        guardian.warn("legacy intent contract is a historical reference, not a launch prerequisite")
+
+    if resume_context and any(
+        row.get("provider") != provider
+        for row in resume_context.get("interventions", [])
+        if isinstance(row, dict)
+    ):
+        raise AgentRuntimeError(
+            "selected provider does not match the adjudicated effect attempt"
+        )
+    guardian.provider = provider
+    current_contract_version = (
+        str(guardian.contract.get("intent_id") or "")
+        + "#"
+        + str(guardian.contract.get("revision") or 1)
+    )
+    issue_context = optional_call("task issue input", lambda: guardian.prepare_issue_input(
+        root, task_id=str(checked_task_definition["task_id"]),
+        task_version=hashlib.sha256(checked_task).hexdigest()), "", guardian.warn, timeout=.1)
+    # R3-followup 一: rebind the task's prediction to THIS attempt
+    # (session + contract binding, pre-spawn), then deliver any pending
+    # feedback as part of the execution input.  Ordinary tasks without
+    # predictions pay one stat() and continue unchanged.
+    rebind_disclosure = optional_call("prediction rebind", lambda: prediction_feedback.rebind_open_prediction(
+        state_dir=state,
+        task_id=str(checked_task_definition["task_id"]),
+        session_id=(str(guardian.session_id) if guardian is not None else ""),
+        contract_version=current_contract_version,
+        reason="managed attempt started (prompt composition)",
+    ), {"status": "degraded"}, guardian.warn)
+    pending_feedback, feedback_delivery_reason = (
+        optional_call("prediction feedback", lambda: prediction_feedback.load_pending_feedback(
+            state_dir=state,
+            task_id=str(checked_task_definition["task_id"]),
+            contract_version=current_contract_version,
+            # 消费方 run id 在 spawn 前未知;来源=消费 的拒收在
+            # load 的可选参数与 D3 场景中由调用方传入时强制。
+        ), (None, "observation unavailable"), guardian.warn)
+    )
+    prompt = execution_prompt(
+        brief_text,
+        root,
+        provider=provider,
+        intent_path=intent_path,
+        intent_id=guardian.contract["intent_id"],
+        resume_context=resume_context,
+        prediction_feedback=pending_feedback,
+        timeout_seconds=args.timeout,
+        durable_report_relative=durable_report_relative,
+        report_evidence_context={
+            "binding_path": frozen_binding.relative_to(root).as_posix(),
+            "binding_sha256": execution_binding_sha256,
+            "ledger_path": run_ledger_path.relative_to(root).as_posix(),
+        },
+    )
+    if issue_context:
+        prompt += "\n" + issue_context
+    if engineering_delivery:
+        prompt += "\nEngineering handoff (data only, no authority):\n" + json.dumps(engineering_delivery, ensure_ascii=False)
+    if args.engineering_mapping:
+        try:
+            from prediction_checkpoint import prompt_guidance
+            prompt += prompt_guidance(str(args.engineering_mapping), executable=sys.executable,
+                                      entry=str(Path(__file__).with_name("engineering_entry.py")))
+        except (ImportError, OSError, ValueError, TypeError):
+            guardian.warn("engineering checkpoint guidance unavailable")
+    assistance_input = None
+    if args.engineering_mapping:
+        from engineering_contract import EvaluationBudget
+        assistance_budget = EvaluationBudget(time.monotonic() + .05)
+        def prepare_assistance():
+            from execution_assistance import managed_input
+            return managed_input(root, str(args.engineering_mapping), task_id=str(checked_task_definition["task_id"]),
+                                 handoff=getattr(args, "engineering_handoff", None), budget=assistance_budget)
+        assistance_input = optional_call("engineering assistance", prepare_assistance, None, guardian.warn, timeout=.1)
+        if assistance_input:
+            prompt += assistance_input["text"]
+    initial_side_effects = observable_worktree_snapshot(root)
+    static_controls = [baseline_path, brief, frozen_task, frozen_binding]
+    if intent_path.is_file():
+        static_controls.append(intent_path)
+    if args.resume_context is not None:
+        static_controls.append(args.resume_context.expanduser().resolve())
+    control_before = static_control_snapshot(static_controls)
+    # C1: the executed description must be the persisted one — preflight
+    # and execution consumed one parse, and nothing drifted since.
+    _rechecked_payload = (state / f"{args.slug}.launch.json").read_bytes()
+    _rechecked_digest = parse_launch_description_artifact(_rechecked_payload)[1]
+    if _rechecked_digest != launch_description_sha256:
+        raise AgentRuntimeError(
+            "persisted launch description drifted before start; "
+            "resolve the state conflict or use a new slug"
+        )
+    return {
+        "guardian": guardian,
+        "intent_path": intent_path,
+        "pending_feedback": pending_feedback,
+        "feedback_delivery_reason": feedback_delivery_reason,
+        "issue_context": issue_context,
+        "assistance_input": assistance_input,
+        "prompt": prompt,
+        "initial_side_effects": initial_side_effects,
+        "static_controls": static_controls,
+        "control_before": control_before,
+    }
+
+
+def _acquire_run_admission_lease(
+    state: Path,
+    slug: str,
+    *,
+    provider: str,
+    test_mode: bool,
+    installed_authority: dict[str, Any] | None,
+    generation_fence_kb_home: Path | None,
+    status_path: Path,
+    report: Path,
+):
+    class _SlugArgs:
+        pass
+    args = _SlugArgs()
+    args.slug = slug
+    # C2: bounded launch concurrency, fail-closed.  C3: the lease records
+    # this run's runtime generation so upgrade/GC decisions can respect
+    # in-flight executions.
+    _lease_generation = (
+        str(installed_authority.get("runtime_generation"))
+        if installed_authority is not None
+        else os.environ.get("SULDE_RUNTIME_GENERATION")
+    )
+    admission_environment = (
+        generation_fence_kb_home
+        if (provider == "codex" and not test_mode and installed_authority is not None)
+        else None
+    )
+    if admission_environment is not None:
+        # R3 closeout A3: the shared fence lock is never held while
+        # waiting for quota.  Each admission round checks the fence and
+        # attempts an IMMEDIATE lease publication inside the lock; when
+        # the quota is exhausted the lock is released and the wait
+        # happens outside it, so other scopes keep admitting promptly.
+        # The re-check on every round keeps the fence check -> lease
+        # publication pair atomic.
+        from generation_fence import (
+            GenerationFenceError,
+            admission_fence,
+        )
+        from run_concurrency import RunConcurrencyLimitError
+
+        _admission_generation = _lease_generation or str(
+            installed_authority.get("runtime_generation") or ""
+        )
+        admission_deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                with admission_fence(
+                    admission_environment,
+                    run_generation=_admission_generation,
+                ):
+                    run_lease = acquire_run_slot(
+                        state,
+                        max_concurrent=max_concurrent_runs(),
+                        timeout_seconds=0.0,
+                        label=args.slug,
+                        runtime_generation=_lease_generation,
+                    )
+                break
+            except RunConcurrencyLimitError:
+                if time.monotonic() >= admission_deadline:
+                    raise
+                time.sleep(0.2)
+            except GenerationFenceError as fence_error:
+                atomic_write(
+                    status_path,
+                    f"status=awaiting_human rc=2 "
+                    f"reason=generation_switch_in_progress last={report}\n",
+                )
+                raise AgentRuntimeError(str(fence_error)) from fence_error
+    else:
+        run_lease = acquire_run_slot(
+            state,
+            max_concurrent=max_concurrent_runs(),
+            label=args.slug,
+            runtime_generation=_lease_generation,
+        )
+    return run_lease
+
+
+def _record_prediction_completion_observations(
+    state: Path,
+    root: Path,
+    *,
+    run_ledger_path: Path,
+    run_id: str,
+    provider: str,
+    task_id: str,
+    base_commit: str,
+    guardian: AdvisorySession,
+) -> None:
+    from managed_advisory import optional_call
+    def record_prediction_observations():
+        try:
+            feedback_disclosure = prediction_feedback.record_completion_feedback(
+                state_dir=state,
+                repo=root,
+                task_id=str(task_id),
+                baseline_revision=str(
+                    base_commit
+                ),
+                run_id=run_id,
+                session_id=(
+                    str(guardian.session_id) if guardian is not None else ""
+                ),
+                provider=provider,
+                intent_id=str(
+                    guardian.contract.get("intent_id") or ""
+                ),
+                intent_revision=int(
+                    guardian.contract.get("revision") or 1
+                ),
+                contract_version=(
+                    str(guardian.contract.get("intent_id") or "")
+                    + "#"
+                    + str(guardian.contract.get("revision") or 1)
+                ),
+            )
+            if feedback_disclosure.get("status") != "skipped":
+                append_run_ledger_event(
+                    run_ledger_path,
+                    run_id=run_id,
+                    provider=provider,
+                    event_type="prediction.feedback",
+                    payload=feedback_disclosure,
+                )
+        except Exception as feedback_error:  # noqa: BLE001 - degrade
+            optional_call("prediction completion observation", lambda: append_run_ledger_event(
+                run_ledger_path,
+                run_id=run_id,
+                provider=provider,
+                event_type="prediction.feedback_degraded",
+                payload={"error": str(feedback_error)[:300]},
+            ), None, guardian.warn)
+    optional_call("prediction completion", record_prediction_observations,
+                  None, guardian.warn, timeout=0.1)
+
+
+def _finalize_provider_handle(
+    handle: Any,
+    phase_heartbeat: Any,
+    observed_status: str,
+    stderr_handle: Any,
+    exec_state: dict[str, Any],
+) -> None:
+    if handle.result is None and handle.process.poll() is None:
+        phase_heartbeat.publish(
+            "interrupt_requested",
+            expires_after_seconds=5,
+            default_action="interrupt_and_fail_closed",
+            reason="unsettled_finalizer",
+        )
+        handle.interrupt("unsettled_finalizer")
+    if handle.result is None and handle.process.poll() is not None:
+        run_result = handle.settle(stop_reason="error")
+        exec_state["run_result"] = run_result
+        phase_heartbeat.publish(
+            "result_persisted",
+            expires_after_seconds=5,
+            default_action="interrupt_and_fail_closed",
+            reason=run_result.stop_reason,
+        )
+    if handle.result is None:
+        raise ExecutionBackendError(
+            "refusing to persist disposed without execution.result"
+        )
+    cleanup_result = handle.dispose()
+    exec_state["cleanup_result"] = cleanup_result
+    phase_heartbeat.publish(
+        "disposed",
+        expires_after_seconds=30,
+        default_action="observe",
+        reason=("quiescent" if cleanup_result.quiescent else "not_quiescent"),
+    )
+    if (
+        observed_status in {"timeout", "paused", "awaiting_human"}
+        and stderr_handle.tell() == 0
+    ):
+        stderr_handle.write(
+            (
+                "managed local interruption: " + observed_status + "\n"
+            ).encode("utf-8", "strict")
+        )
+    stderr_handle.flush()
+    os.fsync(stderr_handle.fileno())
+    stderr_fsync_completed = True
+
+
+def _build_input_delivery_observer(
+    root: Path,
+    state: Path,
+    *,
+    handle: Any,
+    run_ledger_path: Path,
+    provider: str,
+    checked_task_definition: dict[str, Any],
+    guardian: AdvisorySession,
+    pending_feedback: Any,
+    feedback_delivery_reason: Any,
+    issue_context: str,
+    assistance_input: Any,
+):
+    from engineering_contract import EvaluationBudget
+    from managed_advisory import optional_call
+    _on_input_delivered = build_input_delivered_callback(
+        ledger_path=run_ledger_path,
+        run_id=handle.id,
+        provider=provider,
+        task_id=str(checked_task_definition["task_id"]),
+        state_dir=state,
+        consuming_session_id=(
+            str(guardian.session_id) if guardian is not None else ""
+        ),
+        pending_feedback=pending_feedback,
+        delivery_reason=feedback_delivery_reason,
+        consuming_run_id=handle.id,
+    )
+    prior_delivery_callback = (_on_input_delivered if pending_feedback is not None and guardian is not None else None)
+    def observe_input_delivery(send_failed=None):
+        # Keep the established feedback callback semantics. D06 is a
+        # separate optional observer, never a run status or permission.
+        try:
+            if prior_delivery_callback:
+                prior_delivery_callback(send_failed=send_failed)
+        finally:
+            if issue_context:
+                optional_call("task issue delivery", lambda: guardian.confirm_issue_input(send_failed),
+                              None, guardian.warn, timeout=.1)
+            if assistance_input:
+                delivery_budget = EvaluationBudget(time.monotonic() + .05)
+                def record_assistance_delivery():
+                    from execution_assistance import delivered
+                    return delivered(root, assistance_input, run_id=handle.id, send_failed=send_failed,
+                                     budget=delivery_budget)
+                optional_call("assistance delivery", record_assistance_delivery, None, guardian.warn, timeout=.1)
+    return (
+        observe_input_delivery
+        if prior_delivery_callback is not None or assistance_input is not None or issue_context
+        else None
+    )
+
+
+def _execute_and_monitor_provider(
+    args: argparse.Namespace,
+    root: Path,
+    state: Path,
+    exec_state: dict[str, Any],
+    *,
+    launch: dict[str, Any],
+    advisory: dict[str, Any],
+    run_ledger_path: Path,
+    dispatch_registry_path: Path,
+    request_id: str,
+    dispatch_segment: dict[str, Any],
+    checked_task_definition: dict[str, Any],
+    execution_binding_sha256: str,
+    events: Path,
+    events_cursor: Path,
+    stderr_path: Path,
+    report: Path,
+    test_mode: bool,
+) -> None:
+    from managed_advisory import optional_call
+    command = launch["command"]
+    provider = launch["provider"]
+    runtime_adapter = launch["runtime_adapter"]
+    native_zdotdir = launch["native_zdotdir"]
+    launch_description_sha256 = launch["launch_description_sha256"]
+    guardian = advisory["guardian"]
+    intent_path = advisory["intent_path"]
+    pending_feedback = advisory["pending_feedback"]
+    feedback_delivery_reason = advisory["feedback_delivery_reason"]
+    issue_context = advisory["issue_context"]
+    assistance_input = advisory["assistance_input"]
+    prompt = advisory["prompt"]
+    initial_side_effects = advisory["initial_side_effects"]
+    backend = ExecutionBackend()
+    initial_correction_store, initial_correction_projection = b"", {"sequence": 0}
+    run_result = None
+    cleanup_result = None
+    returncode = 2
+    final_message = ""
+    monitor_terminal_error: Exception | None = None
+    broker_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    provider_pid: int | None = None
+    stderr_fsync_completed = False
+    with stderr_path.open("wb") as stderr_handle:
+        if runtime_adapter:
+            from runtime_adapters import load_config
+            if load_config(args.runtime_adapter) != runtime_adapter:
+                raise AgentRuntimeError("adapter changed between preflight and spawn")
+        handle = backend.start(
+            command,
+            cwd=root,
+            ledger_path=run_ledger_path,
+            provider=provider,
+            stdout=subprocess.PIPE,
+            stderr=stderr_handle,
+            environment={
+                **os.environ,
+                **({"ZDOTDIR": native_zdotdir} if native_zdotdir else {}),
+                "SULDE_INTENT_CONTRACT": str(intent_path),
+                "SULDE_GUARDIAN_STREAM_OWNER": "1",
+                "SULDE_GUARDIAN_STREAM_PROVIDER": provider,
+                **({"SULDE_MANAGED_REPORT_PATH": runtime_adapter["report_relative_path"]} if runtime_adapter else {}),
+            },
+            launch_description_sha256=launch_description_sha256,
+        )
+        exec_state["handle"] = handle
+        provider_pid = handle.process.pid
+        try:
+            record_dispatch_launched(
+                dispatch_registry_path,
+                request_id=request_id,
+                attempt=int(dispatch_segment["attempt"]),
+                run_id=handle.id,
+            )
+        except DispatchRegistryError as error:
+            # The opened row is already durable; the launched row is
+            # reconstructed by the next submission's ledger replay.
+            print(
+                f"SULDE AGENT DISPATCH: launched row deferred: {error}",
+                file=sys.stderr,
+            )
+        # A new run gets its own telemetry. Old heartbeat bytes remain
+        # historical and never act as a launch lock.
+        phase_heartbeat = AdvisoryHeartbeat(
+            state / f"{args.slug}.{handle.id}.heartbeat.json",
+            state / f"{args.slug}.{handle.id}.heartbeat.jsonl",
+            run_id=handle.id,
+            warn=guardian.warn,
+        )
+        exec_state["phase_heartbeat"] = phase_heartbeat
+        phase_heartbeat.publish(
+            "provider_starting",
+            expires_after_seconds=5,
+            default_action="interrupt_and_fail_closed",
+        )
+        try:
+            # R2-03: bind the task's open prediction to THIS attempt
+            # explicitly (identity only; no authority inheritance).
+            run_rebind = optional_call("prediction run binding", lambda: prediction_feedback.confirm_attempt_run(
+                state_dir=state,
+                task_id=str(checked_task_definition["task_id"]),
+                run_id=handle.id,
+            ), {"status": "skipped"}, guardian.warn)
+            if run_rebind.get("status") != "skipped":
+                optional_call("prediction run observation", lambda: append_run_ledger_event(
+                    run_ledger_path,
+                    run_id=handle.id,
+                    provider=provider,
+                    event_type="prediction.attempt_started",
+                    payload=run_rebind,
+                ), None, guardian.warn)
+            input_delivery_observer = _build_input_delivery_observer(
+                root,
+                state,
+                handle=handle,
+                run_ledger_path=run_ledger_path,
+                provider=provider,
+                checked_task_definition=checked_task_definition,
+                guardian=guardian,
+                pending_feedback=pending_feedback,
+                feedback_delivery_reason=feedback_delivery_reason,
+                issue_context=issue_context,
+                assistance_input=assistance_input,
+            )
+            project_run_ledger_binding(
+                run_ledger_path,
+                run_id=handle.id,
+                binding_sha256=execution_binding_sha256,
+            )
+            (
+                returncode,
+                observed_status,
+                final_message,
+                monitor_terminal_error,
+            ) = monitor_process(
+                handle,
+                prompt=prompt,
+                events_path=events,
+                cursor_path=events_cursor,
+                cursor_generation=hashlib.sha256(
+                    (
+                        provider
+                        + "\0"
+                        + str(guardian.contract.get("task_epoch") or "")
+                    ).encode("utf-8")
+                ).hexdigest(),
+                guardian=guardian,
+                root=root,
+                initial_side_effects=initial_side_effects,
+                initial_correction_store=initial_correction_store,
+                initial_correction_sequence=int(
+                    initial_correction_projection["sequence"]
+                ),
+                timeout=args.timeout,
+                heartbeat=phase_heartbeat,
+                require_reader_termination=(provider == "codex" and not test_mode),
+                on_input_delivered=(
+                    input_delivery_observer
+                ),
+            )
+            exec_state["returncode"] = returncode
+            exec_state["observed_status"] = observed_status
+            exec_state["final_message"] = final_message
+            run_result, final_message = _settle_provider_result(
+                handle,
+                provider=provider,
+                test_mode=test_mode,
+                root=root,
+                report=report,
+                observed_status=observed_status,
+                returncode=returncode,
+                streamed_final_message=final_message, events=events,
+            )
+            # C4: usage observed up to settle (including timeouts and
+            # interruptions) is projected now, from durable stream bytes.
+            exec_state["run_result"] = run_result
+            exec_state["final_message"] = final_message
+            usage_report = _record_usage_report(
+                state,
+                events,
+                provider=provider,
+                run_id=run_result.run_id,
+                slug=args.slug,
+                intent_id=str(
+                    guardian.contract.get("intent_id") or ""
+                ) or None,
+                session_id=(
+                    str(guardian.session_id) if guardian is not None else None
+                ),
+                capture=getattr(handle, "event_capture", None),
+            )
+            exec_state["usage_report"] = usage_report
+            phase_heartbeat.publish(
+                "result_persisted",
+                expires_after_seconds=5,
+                default_action="interrupt_and_fail_closed",
+                reason=run_result.stop_reason,
+            )
+            # R1-04: production prediction-feedback consumer. Tasks
+            # without a prediction store pay one stat() call; any
+            # consumer failure degrades to a logged disclosure and the
+            # managed chain continues.
+            _record_prediction_completion_observations(
+                state,
+                root,
+                run_ledger_path=run_ledger_path,
+                run_id=run_result.run_id,
+                provider=provider,
+                task_id=str(checked_task_definition["task_id"]),
+                base_commit=str(checked_task_definition["base_commit"]),
+                guardian=guardian,
+            )
+            if observed_status in {"timeout", "paused", "awaiting_human"}:
+                exec_state["status"] = observed_status
+            if (
+                monitor_terminal_error is not None
+                and observed_status != "awaiting_human"
+            ):
+                raise monitor_terminal_error
+        except Exception:
+            if handle.process.poll() is None:
+                phase_heartbeat.publish(
+                    "interrupt_requested",
+                    expires_after_seconds=5,
+                    default_action="interrupt_and_fail_closed",
+                    reason="monitor_error",
+                )
+                handle.interrupt("monitor_error")
+            if handle.process.poll() is not None and handle.result is None:
+                run_result = handle.settle(stop_reason="error")
+                exec_state["run_result"] = run_result
                 phase_heartbeat.publish(
                     "result_persisted",
                     expires_after_seconds=5,
                     default_action="interrupt_and_fail_closed",
                     reason=run_result.stop_reason,
                 )
-                # R1-04: production prediction-feedback consumer. Tasks
-                # without a prediction store pay one stat() call; any
-                # consumer failure degrades to a logged disclosure and the
-                # managed chain continues.
-                try:
-                    feedback_disclosure = prediction_feedback.record_completion_feedback(
-                        state_dir=state,
-                        repo=root,
-                        task_id=str(checked_task_definition["task_id"]),
-                        baseline_revision=str(
-                            checked_task_definition["base_commit"]
-                        ),
-                        run_id=run_result.run_id,
-                        session_id=(
-                            str(guardian.session_id) if guardian is not None else ""
-                        ),
-                        provider=provider,
-                        intent_id=str(
-                            guardian.contract.get("intent_id") or ""
-                        ),
-                        intent_revision=int(
-                            guardian.contract.get("revision") or 1
-                        ),
-                        contract_version=(
-                            str(guardian.contract.get("intent_id") or "")
-                            + "#"
-                            + str(guardian.contract.get("revision") or 1)
-                        ),
-                    )
-                    if feedback_disclosure.get("status") != "skipped":
-                        append_run_ledger_event(
-                            run_ledger_path,
-                            run_id=run_result.run_id,
-                            provider=provider,
-                            event_type="prediction.feedback",
-                            payload=feedback_disclosure,
-                        )
-                except Exception as feedback_error:  # noqa: BLE001 - degrade
-                    append_run_ledger_event(
-                        run_ledger_path,
-                        run_id=run_result.run_id,
-                        provider=provider,
-                        event_type="prediction.feedback_degraded",
-                        payload={"error": str(feedback_error)[:300]},
-                    )
-                if observed_status in {"timeout", "paused", "awaiting_human"}:
-                    status = observed_status
-                if (
-                    monitor_terminal_error is not None
-                    and observed_status != "awaiting_human"
-                ):
-                    raise monitor_terminal_error
-            except Exception:
-                if handle.process.poll() is None:
-                    phase_heartbeat.publish(
-                        "interrupt_requested",
-                        expires_after_seconds=5,
-                        default_action="interrupt_and_fail_closed",
-                        reason="monitor_error",
-                    )
-                    handle.interrupt("monitor_error")
-                if handle.process.poll() is not None and handle.result is None:
-                    run_result = handle.settle(stop_reason="error")
-                    phase_heartbeat.publish(
-                        "result_persisted",
-                        expires_after_seconds=5,
-                        default_action="interrupt_and_fail_closed",
-                        reason=run_result.stop_reason,
-                    )
-                raise
-            finally:
-                if handle.result is None and handle.process.poll() is None:
-                    phase_heartbeat.publish(
-                        "interrupt_requested",
-                        expires_after_seconds=5,
-                        default_action="interrupt_and_fail_closed",
-                        reason="unsettled_finalizer",
-                    )
-                    handle.interrupt("unsettled_finalizer")
-                if handle.result is None and handle.process.poll() is not None:
-                    run_result = handle.settle(stop_reason="error")
-                    phase_heartbeat.publish(
-                        "result_persisted",
-                        expires_after_seconds=5,
-                        default_action="interrupt_and_fail_closed",
-                        reason=run_result.stop_reason,
-                    )
-                if handle.result is None:
-                    raise ExecutionBackendError(
-                        "refusing to persist disposed without execution.result"
-                    )
-                cleanup_result = handle.dispose()
-                phase_heartbeat.publish(
-                    "disposed",
-                    expires_after_seconds=30,
-                    default_action="observe",
-                    reason=("quiescent" if cleanup_result.quiescent else "not_quiescent"),
-                )
-                if (
-                    observed_status in {"timeout", "paused", "awaiting_human"}
-                    and stderr_handle.tell() == 0
-                ):
-                    stderr_handle.write(
-                        (
-                            "managed local interruption: " + observed_status + "\n"
-                        ).encode("utf-8", "strict")
-                    )
-                stderr_handle.flush()
-                os.fsync(stderr_handle.fileno())
-                stderr_fsync_completed = True
-        if provider == "codex" and not test_mode:
-            if (
-                broker_request is None
-                or broker_frozen is None
-                or broker_probe_evidence is None
-                or broker_launch_plan is None
-                or run_result is None
-                or cleanup_result is None
-                or provider_pid is None
-            ):
-                raise AgentRuntimeError("native broker terminal authority is incomplete")
-            stderr_raw = stderr_path.read_bytes()
-            jsonl_summary = _broker_jsonl_summary(events)
-            production_local_interruption = observed_status in {
-                "timeout",
-                "paused",
-                "awaiting_human",
+            raise
+        finally:
+            _finalize_provider_handle(
+                handle, phase_heartbeat, observed_status, stderr_handle, exec_state
+            )
+
+
+def _verify_controls_and_read_report(
+    root: Path,
+    state: Path,
+    *,
+    authority: dict[str, Any],
+    launch: dict[str, Any],
+    advisory: dict[str, Any],
+    exec_state: dict[str, Any],
+    brief_digest: str,
+    task_digest: str,
+    binding_artifact_digest: str,
+    events: Path,
+    report: Path,
+    test_mode: bool,
+) -> tuple[bool, dict[str, Any]]:
+    owned_paths = authority["owned_paths"]
+    brief = launch["brief"]
+    frozen_task = launch["frozen_task"]
+    frozen_binding = launch["frozen_binding"]
+    provider = launch["provider"]
+    worker_report_contract = launch["worker_report_contract"]
+    runtime_adapter = launch["runtime_adapter"]
+    static_controls = advisory["static_controls"]
+    control_before = advisory["control_before"]
+    guardian = advisory["guardian"]
+    observed_status = exec_state["observed_status"]
+    final_message = exec_state["final_message"]
+    handle = exec_state["handle"]
+    if provider == "codex" and not test_mode and observed_status not in {"paused", "awaiting_human", "timeout"}:
+        _close_canonical_worker_report_authority(root, owned_paths, final_message, report)
+
+    integrity_breach = False
+    try:
+        safe_control_read(
+            brief,
+            allowed_parent=state,
+            expected_sha256=brief_digest,
+            local_static_copy=True,
+        )
+        safe_control_read(
+            frozen_task,
+            allowed_parent=state,
+            expected_sha256=task_digest,
+            local_static_copy=True,
+        )
+        safe_control_read(
+            frozen_binding,
+            allowed_parent=state,
+            expected_sha256=binding_artifact_digest,
+            local_static_copy=True,
+        )
+        controls_safe = True
+    except AgentRuntimeError:
+        controls_safe = False
+    if not controls_safe or not static_controls_unchanged(static_controls, control_before):
+        guardian.record_integrity_breach("frozen control or execution baseline changed")
+        integrity_breach = True
+    elif not guardian.integrity_ok():
+        guardian.record_integrity_breach("control evidence changed")
+        integrity_breach = True
+    finalized = guardian.finalize_lane(critic_runner=None)
+    if provider == "claude" and events.is_file():
+        atomic_write(report, final_message or claude_result_message(events))
+    elif provider == "agy":
+        extracted = stream_verdict.resolve_agy_report_to_write(events, final_message=final_message, observed_status=observed_status)
+        if extracted is not None:
+            atomic_write(report, extracted)
+    if provider == "codex" and not test_mode and observed_status in {"timeout", "paused"}:
+        report_text = ""
+    elif provider == "codex" and not test_mode:
+        report_text = _read_relative_regular_file(
+            report.parent,
+            report.name,
+            label="canonical worker report",
+        ).decode("utf-8", "strict")
+    else:
+        report_text = (
+            report.read_text(encoding="utf-8", errors="replace")
+            if report.is_file()
+            else ""
+        )
+    report_verdict = task_report_verdict(report_text, worker_report_contract,
+                                        interrupted=observed_status)
+    if runtime_adapter and not getattr(handle, "adapter_result", {}).get("protocol_valid"):
+        report_verdict["passed"] = False
+        report_verdict["failures"].append("adapter result protocol incomplete or contradictory")
+    return integrity_breach, report_verdict
+
+
+def _assemble_guardian_summary(
+    *,
+    authority: dict[str, Any],
+    launch: dict[str, Any],
+    advisory: dict[str, Any],
+    exec_state: dict[str, Any],
+    report_verdict: dict[str, Any],
+    brief_text: str,
+    brief_digest: str,
+    task_digest: str,
+    binding_artifact_digest: str,
+    root: Path,
+    control_root: Path,
+    run_ledger_path: Path,
+    events: Path,
+    status_path: Path,
+    test_mode: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    guardian = advisory["guardian"]
+    worker_report_contract = launch["worker_report_contract"]
+    execution_binding_sha256 = authority["execution_binding_sha256"]
+    frozen_binding = launch["frozen_binding"]
+    installed_authority = launch["installed_authority"]
+    broker_request = launch["broker_request"]
+    broker_probe_evidence = launch["broker_probe_evidence"]
+    broker_terminal = launch["broker_terminal"]
+    brief_origin = authority["brief_origin"]
+    brief_relative_identity = authority["brief_relative_identity"]
+    task_origin = authority["task_origin"]
+    task_definition = authority["task_definition"]
+    owned_paths = authority["owned_paths"]
+    profile_preflight = launch["profile_preflight"]
+    runtime_adapter = launch["runtime_adapter"]
+    run_result = exec_state["run_result"]
+    usage_report = exec_state["usage_report"]
+    handle = exec_state["handle"]
+    cleanup_result = exec_state["cleanup_result"]
+    phase_heartbeat = exec_state["phase_heartbeat"]
+    observed_status = exec_state["observed_status"]
+    summary = guardian.summary()
+    summary["report_contract"] = worker_report_contract
+    summary["task_report_verdict"] = report_verdict
+    summary["execution_binding"] = {
+        "schema": EXECUTION_BINDING_SCHEMA,
+        "sha256": execution_binding_sha256,
+        "artifact": frozen_binding.name,
+        "artifact_sha256": binding_artifact_digest,
+    }
+    summary["native_broker"] = {
+        "installed_authority_sha256": (
+            installed_authority.get("authority_sha256")
+            if installed_authority is not None
+            else None
+        ),
+        "runtime_generation": (
+            installed_authority.get("runtime_generation")
+            if installed_authority is not None
+            else None
+        ),
+        "request_sha256": (
+            broker_request.get("request_sha256")
+            if broker_request is not None
+            else None
+        ),
+        "probe_receipt_sha256": (
+            broker_probe_evidence.get("probe_receipt", {}).get("receipt_sha256")
+            if broker_probe_evidence is not None
+            else None
+        ),
+        "observed_denial": (
+            bool(broker_probe_evidence.get("observed_denial"))
+            if broker_probe_evidence is not None
+            else False
+        ),
+        "policy_pause": (
+            bool(broker_probe_evidence.get("policy_pause"))
+            if broker_probe_evidence is not None
+            else False
+        ),
+        "execution_prevented": (
+            bool(broker_probe_evidence.get("execution_prevented"))
+            if broker_probe_evidence is not None
+            else False
+        ),
+        "terminal_receipt_sha256": (
+            broker_terminal.get("receipt_sha256")
+            if broker_terminal is not None
+            else None
+        ),
+        "terminal_domain": (
+            broker_terminal.get("termination_domain")
+            if broker_terminal is not None
+            else None
+        ),
+        "terminal_reason": (
+            broker_terminal.get("termination_reason")
+            if broker_terminal is not None
+            else None
+        ),
+    }
+    summary["brief"] = {
+        "origin": brief_origin,
+        "sha256": hashlib.sha256(brief_text.encode("utf-8")).hexdigest(),
+        "relative_path": brief_relative_identity,
+        "mode": "0400-static-control",
+    }
+    summary["task_authority"] = {
+        "origin": task_origin,
+        "sha256": task_digest,
+        "task_id": task_definition["task_id"],
+        "base_commit": task_definition["base_commit"],
+        "brief_sha256": brief_digest,
+        "brief_relative_path": brief_relative_identity,
+        "worktree": str(root),
+        "git_common_dir": _git_common_directory(root, test_mode=test_mode),
+        "control_root": str(control_root),
+        "owned_paths": owned_paths,
+        "path_schema": "canonical-worktree-relative-v1",
+        "execution_binding_sha256": execution_binding_sha256,
+        "binding_artifact": frozen_binding.name,
+        "mode": "0400-static-control",
+    }
+    summary["policy_enforcement"] = {
+        "mode": "advisory",
+        "profile": "provider-native",
+        "profile_supported": bool(profile_preflight.get("supported")),
+        "preflight_evidence": str(profile_preflight.get("evidence") or ""),
+        "initialize_attempts": list(
+            profile_preflight.get("initialize_attempts") or []
+        ),
+        "owned_paths": owned_paths,
+        "network_enabled": None,
+        "tmpdir": "native-host",
+        "slash_tmp": "native-host",
+        "observed_denial": False,
+        "execution_prevented": bool(
+            broker_probe_evidence.get("execution_prevented")
+            if broker_probe_evidence is not None
+            else profile_preflight.get("execution_prevented")
+        ),
+        "policy_pause": bool(
+            broker_probe_evidence.get("policy_pause")
+            if broker_probe_evidence is not None
+            else False
+        ),
+    }
+    summary["execution"] = {
+        "run_id": run_result.run_id if run_result else None,
+        "returncode": run_result.returncode if run_result else None,
+        "stop_reason": run_result.stop_reason if run_result else "error",
+        "output_present": run_result.output_present if run_result else False,
+        "usage_report": usage_report,
+        "event_capture": getattr(handle, "event_capture", None),
+        "cleanup_quiescent": (
+            cleanup_result.quiescent if cleanup_result else False
+        ),
+        "cleanup_error_count": (
+            len(cleanup_result.errors) if cleanup_result else 1
+        ),
+        "tree_scope": cleanup_result.tree_scope if cleanup_result else "unknown",
+        "phase_heartbeat": (
+            validate_phase_heartbeat_rows(phase_heartbeat.rows)
+            if phase_heartbeat is not None and phase_heartbeat.rows
+            else None
+        ),
+    }
+    if runtime_adapter:
+        summary["runtime_adapter"] = {k: v for k, v in getattr(handle, "adapter_result", {}).items() if k != "message"}
+    invariant_failures = terminal_invariant_failures(summary, run_ledger_path)
+    summary["terminal_invariants"] = {
+        "quiescent": not invariant_failures,
+        "failure_count": len(invariant_failures),
+        "failures": invariant_failures,
+    }
+    if observed_status in {"timeout", "paused", "awaiting_human"}:
+        # This is a host-produced checkpoint, never a replacement worker
+        # report, an effect verification, or permission to start again.
+        summary["interrupted_closeout"] = {
+            "run_id": run_result.run_id if run_result else None,
+            "status": observed_status, "completion": "incomplete",
+            "report_state": report_verdict["state"],
+            "usage_state": usage_report["state"] if usage_report else "unknown",
+            "automatic_retry": False, "authority_transferred": False,
+            "evidence_refs": [events.name, run_ledger_path.name, status_path.name],
+            "worktree_changes_ref": "worktree_changes",
+            "remaining": ["review_preserved_worktree_and_evidence",
+                          "verify_effects_before_explicit_continuation"],
+        }
+    return summary, invariant_failures
+
+
+def _finalize_run_task_success(
+    args: argparse.Namespace,
+    root: Path,
+    state: Path,
+    *,
+    started: float,
+    provider: str,
+    intent_path: Path,
+    report: Path,
+    status_path: Path,
+    run_ledger_path: Path,
+    dispatch_registry_path: Path,
+    request_id: str,
+    dispatch_segment: dict[str, Any],
+    checked_task_definition: dict[str, Any],
+    guardian: AdvisorySession,
+    exec_state: dict[str, Any],
+    integrity_breach: bool,
+    report_verdict: dict[str, Any],
+    summary: dict[str, Any],
+    invariant_failures: list[str],
+    test_mode: bool,
+) -> int:
+    status = exec_state["status"]
+    returncode = exec_state["returncode"]
+    run_result = exec_state["run_result"]
+    cleanup_result = exec_state["cleanup_result"]
+    phase_heartbeat = exec_state["phase_heartbeat"]
+    atomic_write(
+        state / f"{args.slug}.guardian.json",
+        json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+    prompt_compiler.write_manifest_into_guardian(
+        state / f"{args.slug}.guardian.json",
+        prompt_compiler.compile_managed_prompt(p0_blocks=(str(summary.get("brief", {}).get("sha256") or ""),), brief_text=str(checked_task_definition.get("task_id") or ""), repo_root=root, backend=provider)["manifest"],
+    )
+    if status not in {"timeout", "paused", "awaiting_human"}:
+        status = (
+            "success" if (
+                returncode == 0
+                and report_verdict["passed"]
+                and not invariant_failures
+                and not integrity_breach
+            )
+            else "failed"
+        )
+    duration = int(time.monotonic() - started)
+    atomic_write(
+        status_path,
+        f"status={status} rc={returncode} duration={duration}s "
+        f"sandbox=provider-native "
+        f"provider={provider} guardian=advisory "
+        f"observed_denial=false "
+        f"execution_prevented={str(bool(summary['policy_enforcement']['execution_prevented'])).lower()} "
+        f"report_verdict={'passed' if report_verdict['passed'] else 'failed'} "
+        f"report_failure_count={len(report_verdict['failures'])} "
+        f"run={run_result.run_id if run_result else 'unknown'} "
+        f"stop={run_result.stop_reason if run_result else 'error'} "
+        f"quiescent={str(bool(cleanup_result and cleanup_result.quiescent)).lower()} "
+        f"intent={intent_path} last={report}\n",
+    )
+    if phase_heartbeat is not None and not phase_heartbeat.terminal:
+        phase_heartbeat.publish(
+            "run_finalized",
+            reason=status,
+            terminal=True,
+        )
+        phase_heartbeat.flush()
+    print(
+        f"SULDE AGENT DONE slug={args.slug} provider={provider} "
+        f"status={status} rc={returncode} duration={duration}s"
+    )
+    if run_result is not None and status != "paused":
+        # A policy pause is an interrupt with intent to continue: the
+        # attempt stays resumable by plain resubmission.
+        try:
+            record_dispatch_closed(
+                dispatch_registry_path,
+                request_id=request_id,
+                attempt=int(dispatch_segment["attempt"]),
+                run_id=run_result.run_id,
+                outcome="terminal",
+                stop_reason=run_result.stop_reason,
+                task_status=status,
+                returncode=returncode,
+            )
+        except DispatchRegistryError as error:
+            print(
+                f"SULDE AGENT DISPATCH: registry close deferred: {error}",
+                file=sys.stderr,
+            )
+    if not report_verdict["passed"]:
+        for failure in report_verdict["failures"]:
+            print(f"REPORT VERDICT: FAIL: {failure}")
+    _record_terminal_retrospective(
+        state, slug=args.slug, root=root,
+        task_id=str(checked_task_definition["task_id"]), guardian=guardian,
+        run_ledger_path=run_ledger_path, status_path=status_path,
+        status=status, report_passed=report_verdict["passed"],
+        summary=summary, test_mode=test_mode,
+    )
+    _display_engineering_closeout(root, getattr(args, "engineering_mapping", None), str(checked_task_definition["task_id"]))
+    return 0 if status == "success" else 1
+
+
+
+def _handle_run_task_failure(
+    args: argparse.Namespace,
+    root: Path,
+    state: Path,
+    *,
+    error: Exception,
+    started: float,
+    provider: str,
+    task_definition: dict[str, Any],
+    worker_report_contract: dict[str, Any],
+    dispatch_registry_path: Path,
+    request_id: str,
+    dispatch_segment: dict[str, Any],
+    run_ledger_path: Path,
+    events: Path,
+    stderr_path: Path,
+    status_path: Path,
+    report: Path,
+    guardian: AdvisorySession | None,
+    exec_state: dict[str, Any],
+    test_mode: bool,
+) -> int:
+    status = exec_state["status"]
+    observed_status = exec_state["observed_status"]
+    returncode = exec_state["returncode"]
+    phase_heartbeat = exec_state["phase_heartbeat"]
+    run_result = exec_state["run_result"]
+    handle = exec_state["handle"]
+    duration = int(time.monotonic() - started)
+    preserved_status = (
+        status
+        if status in {"paused", "awaiting_human", "timeout"}
+        else observed_status
+        if observed_status in {"paused", "awaiting_human", "timeout"}
+        else ""
+    )
+    if phase_heartbeat is not None and not phase_heartbeat.terminal:
+        phase_heartbeat.publish(
+            "run_finalized",
+            reason=(
+                f"{preserved_status}:post_terminal_{type(error).__name__}"
+                if preserved_status
+                else f"failed:{type(error).__name__}"
+            ),
+            terminal=True,
+        )
+    if preserved_status and guardian is not None:
+        try:
+            terminal_summary = guardian.summary()
+            terminal_summary["report_contract"] = worker_report_contract
+            terminal_summary["terminal_preservation"] = {
+                "status": preserved_status,
+                "reason": f"post_terminal_{type(error).__name__}",
+                "error": str(error)[:2_000],
             }
-            if production_local_interruption:
-                report_raw = b""
-                output_raw = b""
-                local_interruption_evidence = (
-                    _run_ledger_local_interruption_evidence(
-                        run_ledger_path,
-                        run_id=run_result.run_id,
-                    )
-                )
-                terminal_status = "interrupted"
-                termination_domain = "local_interruption"
-                termination_reason = run_result.stop_reason
-            else:
-                # R1-03: the durable-report authority resolved pre-launch
-                # (recorded in the launch description) must equal the
-                # finalize-time parse — one contract, one parse, end to end.
-                _fresh_durable = _durable_worker_report_relative_path(owned_paths)
-                if (
-                    durable_report_relative is None
-                    or launch_description.get("durable_report_relative_path")
-                    != durable_report_relative
-                    or _fresh_durable != durable_report_relative
-                ):
-                    raise AgentRuntimeError(
-                        "durable report authority drifted during execution"
-                    )
-                canonical_report_raw = _close_canonical_worker_report_authority(
-                    root,
-                    owned_paths,
-                    final_message,
-                    report,
-                )
-                report_raw = canonical_report_raw
-                output_raw = canonical_report_raw
-                local_interruption_evidence = None
-                terminal_status = "succeeded" if returncode == 0 else "failed"
-                termination_domain = "provider_natural"
-                termination_reason = (
-                    "provider_completed"
-                    if terminal_status == "succeeded"
-                    else "provider_failed"
-                )
-            broker_terminal = native_agent_broker.build_provider_receipt(
-                broker_request,
-                broker_probe_evidence["probe_receipt"],
-                broker_launch_plan,
-                broker_frozen,
-                started_at=broker_started_at,
-                terminated_at=time.strftime(
-                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                ),
-                provider_pid=provider_pid,
-                provider_run_id=run_result.run_id,
-                terminal_status=terminal_status,
-                termination_domain=termination_domain,
-                termination_reason=termination_reason,
-                local_interruption_evidence=local_interruption_evidence,
-                exit_code=returncode,
-                quiescence_confirmed=cleanup_result.quiescent,
-                stderr_path=f"{STATE_DIRECTORY}/{args.slug}.stderr.log",
-                stderr_raw_bytes=stderr_raw,
-                stderr_fsync_completed=stderr_fsync_completed,
-                jsonl_summary=jsonl_summary,
-                output_summary=_broker_blob_summary(output_raw),
-                report_summary=_broker_blob_summary(report_raw),
-                observed_denial=False,
-                execution_prevented=False,
-            )
-            native_agent_broker.validate_provider_receipt(
-                broker_terminal,
-                broker_request,
-                broker_probe_evidence["probe_receipt"],
-                broker_launch_plan,
-                broker_frozen,
-            )
             atomic_write(
-                state / f"{args.slug}.native-receipt.json",
-                native_agent_broker.canonical_json_bytes(broker_terminal).decode(
-                    "utf-8", "strict"
+                state / f"{args.slug}.guardian.json",
+                json.dumps(
+                    terminal_summary,
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
                 )
                 + "\n",
             )
-            phase_heartbeat.publish(
-                "receipt_persisted",
-                expires_after_seconds=30,
-                default_action="observe",
-                reason=broker_terminal["terminal_status"],
-            )
-        integrity_breach = False
-        try:
-            safe_control_read(
-                brief,
-                allowed_parent=state,
-                expected_sha256=brief_digest,
-                local_static_copy=True,
-            )
-            safe_control_read(
-                frozen_task,
-                allowed_parent=state,
-                expected_sha256=task_digest,
-                local_static_copy=True,
-            )
-            safe_control_read(
-                frozen_binding,
-                allowed_parent=state,
-                expected_sha256=binding_artifact_digest,
-                local_static_copy=True,
-            )
-            controls_safe = True
-        except AgentRuntimeError:
-            controls_safe = False
-        if not controls_safe or not static_controls_unchanged(static_controls, control_before):
-            _record_managed_integrity_breach(
-                guardian,
-                "provider modified a frozen control or execution baseline"
-            )
-            integrity_breach = True
-        elif not guardian.integrity_ok():
-            _record_managed_integrity_breach(
-                guardian,
-                "provider modified the intent contract or guardian audit log"
-            )
-            integrity_breach = True
-        if integrity_breach:
-            status = "paused"
-        finalized = guardian.finalize_lane(
-            critic_runner=(
-                _managed_critic_runner(critic_scope, test_mode=test_mode)
-                if critic_scope is not None
-                else None
-            )
-        )
-        if finalized.get("critic", {}).get("paused"):
-            status = "paused"
-        if provider == "claude" and events.is_file():
-            if not final_message:
-                final_message = claude_result_message(events)
-            atomic_write(report, final_message)
-        if provider == "codex" and not test_mode and production_local_interruption:
-            report_text = ""
-        elif provider == "codex" and not test_mode:
-            report_text = _read_relative_regular_file(
-                report.parent,
-                report.name,
-                label="canonical worker report",
-            ).decode("utf-8", "strict")
-        else:
-            report_text = (
-                report.read_text(encoding="utf-8", errors="replace")
-                if report.is_file()
-                else ""
-            )
-        report_verdict = task_report_verdict(report_text, worker_report_contract)
-        summary = guardian.summary()
-        summary["report_contract"] = worker_report_contract
-        summary["task_report_verdict"] = report_verdict
-        summary["execution_binding"] = {
-            "schema": EXECUTION_BINDING_SCHEMA,
-            "sha256": execution_binding_sha256,
-            "artifact": frozen_binding.name,
-            "artifact_sha256": binding_artifact_digest,
-        }
-        summary["native_broker"] = {
-            "installed_authority_sha256": (
-                installed_authority.get("authority_sha256")
-                if installed_authority is not None
-                else None
-            ),
-            "runtime_generation": (
-                installed_authority.get("runtime_generation")
-                if installed_authority is not None
-                else None
-            ),
-            "broker_sha256": (
-                installed_authority.get("broker_sha256")
-                if installed_authority is not None
-                else None
-            ),
-            "request_sha256": (
-                broker_request.get("request_sha256")
-                if broker_request is not None
-                else None
-            ),
-            "probe_receipt_sha256": (
-                broker_probe_evidence.get("probe_receipt", {}).get("receipt_sha256")
-                if broker_probe_evidence is not None
-                else None
-            ),
-            "observed_denial": (
-                bool(broker_probe_evidence.get("observed_denial"))
-                if broker_probe_evidence is not None
-                else False
-            ),
-            "policy_pause": (
-                bool(broker_probe_evidence.get("policy_pause"))
-                if broker_probe_evidence is not None
-                else False
-            ),
-            "execution_prevented": (
-                bool(broker_probe_evidence.get("execution_prevented"))
-                if broker_probe_evidence is not None
-                else False
-            ),
-            "terminal_receipt_sha256": (
-                broker_terminal.get("receipt_sha256")
-                if broker_terminal is not None
-                else None
-            ),
-            "terminal_domain": (
-                broker_terminal.get("termination_domain")
-                if broker_terminal is not None
-                else None
-            ),
-            "terminal_reason": (
-                broker_terminal.get("termination_reason")
-                if broker_terminal is not None
-                else None
-            ),
-        }
-        summary["brief"] = {
-            "origin": brief_origin,
-            "sha256": hashlib.sha256(brief_text.encode("utf-8")).hexdigest(),
-            "relative_path": brief_relative_identity,
-            "mode": "0400-static-control",
-        }
-        summary["task_authority"] = {
-            "origin": task_origin,
-            "sha256": task_digest,
-            "task_id": task_definition["task_id"],
-            "base_commit": task_definition["base_commit"],
-            "brief_sha256": brief_digest,
-            "brief_relative_path": brief_relative_identity,
-            "worktree": str(root),
-            "git_common_dir": _git_common_directory(root, test_mode=test_mode),
-            "control_root": str(control_root),
-            "owned_paths": owned_paths,
-            "path_schema": "canonical-worktree-relative-v1",
-            "execution_binding_sha256": execution_binding_sha256,
-            "binding_artifact": frozen_binding.name,
-            "mode": "0400-static-control",
-        }
-        summary["policy_enforcement"] = {
-            "profile": "sulde-owned-paths" if provider == "codex" else "provider-native",
-            "profile_supported": bool(profile_preflight.get("supported")),
-            "preflight_evidence": str(profile_preflight.get("evidence") or ""),
-            "initialize_attempts": list(
-                profile_preflight.get("initialize_attempts") or []
-            ),
-            "owned_paths": owned_paths,
-            "network_enabled": False if provider == "codex" else None,
-            "tmpdir": "deny" if provider == "codex" else None,
-            "slash_tmp": "deny" if provider == "codex" else None,
-            "observed_denial": bool(summary.get("findings")),
-            "execution_prevented": bool(
-                broker_probe_evidence.get("execution_prevented")
-                if broker_probe_evidence is not None
-                else profile_preflight.get("execution_prevented")
-            ),
-            "policy_pause": bool(
-                broker_probe_evidence.get("policy_pause")
-                if broker_probe_evidence is not None
-                else False
-            ),
-        }
-        summary["execution"] = {
-            "run_id": run_result.run_id if run_result else None,
-            "returncode": run_result.returncode if run_result else None,
-            "stop_reason": run_result.stop_reason if run_result else "error",
-            "output_present": run_result.output_present if run_result else False,
-            "usage_report": usage_report,
-            "cleanup_quiescent": (
-                cleanup_result.quiescent if cleanup_result else False
-            ),
-            "cleanup_error_count": (
-                len(cleanup_result.errors) if cleanup_result else 1
-            ),
-            "tree_scope": cleanup_result.tree_scope if cleanup_result else "unknown",
-            "phase_heartbeat": (
-                validate_phase_heartbeat_rows(phase_heartbeat.rows)
-                if phase_heartbeat is not None and phase_heartbeat.rows
-                else None
-            ),
-        }
-        invariant_failures = terminal_invariant_failures(summary, run_ledger_path)
-        summary["terminal_invariants"] = {
-            "quiescent": not invariant_failures,
-            "failure_count": len(invariant_failures),
-            "failures": invariant_failures,
-        }
-        if (
-            finalized["intervention_ids"]
-            or summary["interventions_open"]
-            or summary["approvals_open"]
-            or summary["corrections_open"]
+        except (
+            OSError,
+            UnicodeError,
         ):
-            status = "awaiting_human"
-        atomic_write(
-            state / f"{args.slug}.guardian.json",
-            json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            # Status preservation is based only on the parent monitor's
+            # already-observed terminal, never on provider-authored bytes.
+            pass
+    atomic_write(
+        status_path,
+        f"status={preserved_status or 'failed'} "
+        f"rc={returncode if preserved_status else 2} duration={duration}s "
+        f"sandbox=provider-native "
+        f"provider={provider} guardian=advisory "
+        f"reason={'post_terminal_' + type(error).__name__ if preserved_status else type(error).__name__} "
+        f"last={report}\n",
+    )
+    with stderr_path.open("a", encoding="utf-8") as stderr_stream:
+        stderr_stream.write(f"{type(error).__name__}: {error}\n")
+    _record_terminal_retrospective(
+        state, slug=args.slug, root=root, task_id=str(task_definition["task_id"]),
+        guardian=guardian, run_ledger_path=run_ledger_path, status_path=status_path,
+        status=preserved_status or "failed",
+        report_passed=False, test_mode=test_mode,
+    )
+    if run_result is not None and events.is_file():
+        # C4: preserve already-observed usage even on a failed run.
+        _record_usage_report(
+            state,
+            events,
+            provider=provider,
+            run_id=run_result.run_id,
+            slug=args.slug,
+            intent_id=(
+                str(guardian.contract.get("intent_id") or "") or None
+            ) if guardian is not None else None,
+            session_id=str(guardian.session_id) if guardian is not None else None,
+            capture=getattr(handle, "event_capture", None),
         )
-        if status not in {"timeout", "paused", "awaiting_human"}:
-            status = (
-                "success" if (
-                    returncode == 0
-                    and report_verdict["passed"]
-                    and not invariant_failures
-                )
-                else "failed"
-            )
-        duration = int(time.monotonic() - started)
-        atomic_write(
-            status_path,
-            f"status={status} rc={returncode} duration={duration}s "
-            f"sandbox={'permission-profile' if provider == 'codex' else 'provider-native'} "
-            f"provider={provider} guardian={args.guardian_mode} "
-            f"observed_denial={str(bool(summary.get('findings'))).lower()} "
-            f"execution_prevented={str(bool(summary['policy_enforcement']['execution_prevented'])).lower()} "
-            f"report_verdict={'passed' if report_verdict['passed'] else 'failed'} "
-            f"report_failure_count={len(report_verdict['failures'])} "
-            f"run={run_result.run_id if run_result else 'unknown'} "
-            f"stop={run_result.stop_reason if run_result else 'error'} "
-            f"quiescent={str(bool(cleanup_result and cleanup_result.quiescent)).lower()} "
-            f"intent={intent_path} last={report}\n",
-        )
-        if phase_heartbeat is not None and not phase_heartbeat.terminal:
-            phase_heartbeat.publish(
-                "run_finalized",
-                reason=status,
-                terminal=True,
-            )
-        print(
-            f"SULDE AGENT DONE slug={args.slug} provider={provider} "
-            f"status={status} rc={returncode} duration={duration}s"
-        )
-        if run_result is not None and status != "paused":
-            # A policy pause is an interrupt with intent to continue: the
-            # attempt stays resumable by plain resubmission.
-            try:
-                record_dispatch_closed(
-                    dispatch_registry_path,
-                    request_id=request_id,
-                    attempt=int(dispatch_segment["attempt"]),
-                    run_id=run_result.run_id,
-                    outcome="terminal",
-                    stop_reason=run_result.stop_reason,
-                    task_status=status,
-                    returncode=returncode,
-                )
-            except DispatchRegistryError as error:
-                print(
-                    f"SULDE AGENT DISPATCH: registry close deferred: {error}",
-                    file=sys.stderr,
-                )
-        if not report_verdict["passed"]:
-            for failure in report_verdict["failures"]:
-                print(f"REPORT VERDICT: FAIL: {failure}")
-        _record_terminal_retrospective(
-            state, slug=args.slug, root=root,
-            task_id=str(checked_task_definition["task_id"]), guardian=guardian,
-            run_ledger_path=run_ledger_path, status_path=status_path,
-            status=status, report_passed=report_verdict["passed"],
-            summary=summary, test_mode=test_mode,
-        )
-        return 0 if status == "success" else 1
-    except (
-        AgentRuntimeError,
-        ExecutionBackendError,
-        ProviderError,
-        IntentGuardianError,
-        CorrectionInterventionError,
-        AuditCursorError,
-        LaunchDescriptionError,
-        DispatchRegistryError,
-        RunConcurrencyError,
-        OSError,
-        UnicodeError,
-        subprocess.SubprocessError,
-    ) as error:
-        duration = int(time.monotonic() - started)
-        preserved_status = (
-            status
-            if status in {"paused", "awaiting_human"}
-            else observed_status
-            if observed_status in {"paused", "awaiting_human"}
-            else ""
-        )
-        if phase_heartbeat is not None and not phase_heartbeat.terminal:
-            phase_heartbeat.publish(
-                "run_finalized",
-                reason=(
-                    f"{preserved_status}:post_terminal_{type(error).__name__}"
-                    if preserved_status
-                    else f"failed:{type(error).__name__}"
-                ),
-                terminal=True,
-            )
-        if preserved_status and guardian is not None:
-            try:
-                terminal_summary = guardian.summary()
-                terminal_summary["report_contract"] = worker_report_contract
-                terminal_summary["terminal_preservation"] = {
-                    "status": preserved_status,
-                    "reason": f"post_terminal_{type(error).__name__}",
-                    "error": str(error)[:2_000],
-                }
-                atomic_write(
-                    state / f"{args.slug}.guardian.json",
-                    json.dumps(
-                        terminal_summary,
-                        ensure_ascii=False,
-                        indent=2,
-                        sort_keys=True,
-                    )
-                    + "\n",
-                )
-            except (
-                IntentGuardianError,
-                OSError,
-                UnicodeError,
-            ):
-                # Status preservation is based only on the parent monitor's
-                # already-observed terminal, never on provider-authored bytes.
-                pass
-        atomic_write(
-            status_path,
-            f"status={preserved_status or 'failed'} "
-            f"rc={returncode if preserved_status else 2} duration={duration}s "
-            f"sandbox={'permission-profile' if provider == 'codex' else 'provider-native'} "
-            f"provider={provider} guardian={args.guardian_mode} "
-            f"reason={'post_terminal_' + type(error).__name__ if preserved_status else type(error).__name__} "
-            f"last={report}\n",
-        )
-        with stderr_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"{type(error).__name__}: {error}\n")
-        _record_terminal_retrospective(
-            state, slug=args.slug, root=root, task_id=str(task_definition["task_id"]),
-            guardian=guardian, run_ledger_path=run_ledger_path, status_path=status_path,
-            status=preserved_status or "failed",
-            report_passed=False, test_mode=test_mode,
-        )
-        if run_result is not None and events.is_file():
-            # C4: preserve already-observed usage even on a failed run.
-            _record_usage_report(
-                state,
-                events,
-                provider=provider,
+    if run_result is not None and status != "paused":
+        # A policy pause is an interrupt with intent to continue: the
+        # attempt stays resumable by plain resubmission.
+        try:
+            record_dispatch_closed(
+                dispatch_registry_path,
+                request_id=request_id,
+                attempt=int(dispatch_segment["attempt"]),
                 run_id=run_result.run_id,
-                slug=args.slug,
-                intent_id=(
-                    str(guardian.contract.get("intent_id") or "") or None
-                ) if guardian is not None else None,
-                session_id=str(guardian.session_id) if guardian is not None else None,
+                outcome="terminal",
+                stop_reason=run_result.stop_reason,
+                task_status=status,
+                returncode=returncode,
             )
-        if run_result is not None and status != "paused":
-            # A policy pause is an interrupt with intent to continue: the
-            # attempt stays resumable by plain resubmission.
-            try:
-                record_dispatch_closed(
-                    dispatch_registry_path,
-                    request_id=request_id,
-                    attempt=int(dispatch_segment["attempt"]),
-                    run_id=run_result.run_id,
-                    outcome="terminal",
-                    stop_reason=run_result.stop_reason,
-                    task_status=status,
-                    returncode=returncode,
-                )
-            except DispatchRegistryError:
-                pass
-        print(f"SULDE AGENT FAILED slug={args.slug}: {error}", file=sys.stderr)
-        return 1
+        except DispatchRegistryError:
+            pass
+    print(f"SULDE AGENT FAILED slug={args.slug}: {error}", file=sys.stderr)
+    return 1
+
+
+def _build_run_task_paths_and_request_id(
+    args: argparse.Namespace,
+    state: Path,
+    *,
+    provider: str,
+    execution_binding_sha256: str,
+    launch_description: dict[str, Any],
+) -> dict[str, Any]:
+    # C2: dispatch-request identity.  The per-slug lock above already
+    # serializes concurrent submissions; the registry below makes the request
+    # identity survive process death so a crash window cannot double-dispatch.
+    request_content_sha256 = hashlib.sha256(
+        _canonical_json_bytes(
+            {
+                "slug": args.slug,
+                "provider": provider,
+                "effort": args.effort,
+                "execution_binding_sha256": execution_binding_sha256,
+                "launch_identity_sha256": launch_description_identity(
+                    launch_description
+                ),
+            }
+        )
+    ).hexdigest()
+    request_id = args.request_id or derive_request_id(
+        "managed-run",
+        args.slug,
+        request_content_sha256,
+    )
+    report = state / f"{args.slug}.last.md"
+    events = state / f"{args.slug}.events.jsonl"
+    events_cursor = state / f"{args.slug}.events.cursor.json"
+    stderr_path = state / f"{args.slug}.stderr.log"
+    status_path = state / f"{args.slug}.status"
+    baseline_path = state / f"{args.slug}.baseline"
+    run_ledger_path = state / f"{args.slug}.run.jsonl"
+
+    retry_created = False
+    dispatch_registry_path = state / f"{args.slug}.dispatch.jsonl"
+    return {
+        "request_content_sha256": request_content_sha256,
+        "request_id": request_id,
+        "report": report,
+        "events": events,
+        "events_cursor": events_cursor,
+        "stderr_path": stderr_path,
+        "status_path": status_path,
+        "baseline_path": baseline_path,
+        "run_ledger_path": run_ledger_path,
+        "dispatch_registry_path": dispatch_registry_path,
+    }
+
+
+def run_task(args: argparse.Namespace) -> int:
+    validate_slug(args.slug)
+    root = validated_root(args.worktree)
+    dt = _load_dispatch_toggle()
+    raw_provider = getattr(args, "provider", None)
+    early_host = raw_provider if isinstance(raw_provider, str) and raw_provider.strip().lower() in dt.VALID_HOSTS else None
+    _require_task_dispatch_enabled(cwd=root, host=early_host)
+    test_mode = os.environ.get("SULDE_TEST_MODE") == "1"
+    control_root = coordinator_control_root(root, args.control_root, test_mode=test_mode)
+    authority = _resolve_run_authority_and_binding(
+        args, root, control_root=control_root, test_mode=test_mode
+    )
+    launch = _resolve_run_provider_and_controls(
+        args, root, authority, test_mode=test_mode
+    )
+    state = launch["state"]
+    provider = launch["provider"]
+    _require_task_dispatch_enabled(cwd=root, host=provider)
+    execution_binding_sha256 = authority["execution_binding_sha256"]
+    task_definition = authority["task_definition"]
+    lock_handle = _acquire_task_lock(root, state, args.slug)
+    run_ctx = _build_run_task_paths_and_request_id(
+        args, state, provider=provider,
+        execution_binding_sha256=execution_binding_sha256,
+        launch_description=launch["launch_description"],
+    )
+    request_content_sha256 = run_ctx["request_content_sha256"]
+    request_id = run_ctx["request_id"]
+    report = run_ctx["report"]
+    events = run_ctx["events"]
+    events_cursor = run_ctx["events_cursor"]
+    stderr_path = run_ctx["stderr_path"]
+    status_path = run_ctx["status_path"]
+    baseline_path = run_ctx["baseline_path"]
+    run_ledger_path = run_ctx["run_ledger_path"]
+    dispatch_registry_path = run_ctx["dispatch_registry_path"]
+    dispatch_segment, retry_created, replay_rc = _open_or_replay_dispatch(
+        args, state, dispatch_registry_path=dispatch_registry_path,
+        request_id=request_id, request_content_sha256=request_content_sha256,
+        provider=provider, report=report, status_path=status_path,
+        task_definition=task_definition,
+    )
+    if replay_rc is not None:
+        return replay_rc
+    started = time.monotonic()
+    guardian: AdvisorySession | None = None
+    run_lease = None
+    exec_state: dict[str, Any] = {
+        "status": "failed", "returncode": 2, "observed_status": "running",
+        "phase_heartbeat": None, "run_result": None, "cleanup_result": None,
+        "usage_report": None, "final_message": "", "handle": None,
+    }
+    try:
+        recovered_baseline, early_rc = _recover_previous_run_ledger(
+            args, state, run_ledger_path=run_ledger_path, baseline_path=baseline_path,
+            events=events, status_path=status_path, stderr_path=stderr_path, report=report,
+            dispatch_registry_path=dispatch_registry_path, request_id=request_id,
+            dispatch_segment=dispatch_segment, retry_created=retry_created,
+            execution_binding_sha256=execution_binding_sha256, provider=provider,
+        )
+        if early_rc is not None:
+            return early_rc
+        (
+            brief_text, brief_digest, task_digest, binding_artifact_digest,
+            checked_task, checked_task_definition,
+        ) = _freeze_baseline_and_revalidate_controls(
+            args, root, state, recovered_baseline=recovered_baseline,
+            baseline_path=baseline_path, brief=launch["brief"],
+            brief_text=authority["brief_text"], frozen_task=launch["frozen_task"],
+            task_payload=authority["task_payload"], frozen_binding=launch["frozen_binding"],
+            binding_payload=authority["binding_payload"],
+            brief_relative_identity=authority["brief_relative_identity"],
+            execution_binding_sha256=execution_binding_sha256, test_mode=test_mode,
+        )
+        advisory = _prepare_advisory_session_and_prompt(
+            args, root, state, brief=launch["brief"], brief_text=brief_text,
+            owned_paths=authority["owned_paths"],
+            execution_binding_sha256=execution_binding_sha256,
+            provider=provider, runtime_adapter=launch["runtime_adapter"],
+            checked_task=checked_task, checked_task_definition=checked_task_definition,
+            baseline_path=baseline_path, frozen_task=launch["frozen_task"],
+            frozen_binding=launch["frozen_binding"], run_ledger_path=run_ledger_path,
+            durable_report_relative=launch["durable_report_relative"],
+            engineering_delivery=launch["engineering_delivery"],
+            launch_description_sha256=launch["launch_description_sha256"],
+            test_mode=test_mode,
+        )
+        guardian = advisory["guardian"]
+        intent_path = advisory["intent_path"]
+        run_lease = _acquire_run_admission_lease(
+            state, args.slug, provider=provider, test_mode=test_mode,
+            installed_authority=launch["installed_authority"],
+            generation_fence_kb_home=launch["generation_fence_kb_home"],
+            status_path=status_path, report=report,
+        )
+        _execute_and_monitor_provider(
+            args, root, state, exec_state, launch=launch, advisory=advisory,
+            run_ledger_path=run_ledger_path, dispatch_registry_path=dispatch_registry_path,
+            request_id=request_id, dispatch_segment=dispatch_segment,
+            checked_task_definition=checked_task_definition,
+            execution_binding_sha256=execution_binding_sha256,
+            events=events, events_cursor=events_cursor, stderr_path=stderr_path,
+            report=report, test_mode=test_mode,
+        )
+        integrity_breach, report_verdict = _verify_controls_and_read_report(
+            root, state, authority=authority, launch=launch, advisory=advisory,
+            exec_state=exec_state, brief_digest=brief_digest, task_digest=task_digest,
+            binding_artifact_digest=binding_artifact_digest, events=events,
+            report=report, test_mode=test_mode,
+        )
+        summary, invariant_failures = _assemble_guardian_summary(
+            authority=authority, launch=launch, advisory=advisory,
+            exec_state=exec_state, report_verdict=report_verdict,
+            brief_text=brief_text, brief_digest=brief_digest, task_digest=task_digest,
+            binding_artifact_digest=binding_artifact_digest, root=root,
+            control_root=control_root, run_ledger_path=run_ledger_path,
+            events=events, status_path=status_path, test_mode=test_mode,
+        )
+        return _finalize_run_task_success(
+            args, root, state, started=started, provider=provider,
+            intent_path=intent_path, report=report, status_path=status_path,
+            run_ledger_path=run_ledger_path, dispatch_registry_path=dispatch_registry_path,
+            request_id=request_id, dispatch_segment=dispatch_segment,
+            checked_task_definition=checked_task_definition, guardian=guardian,
+            exec_state=exec_state, integrity_breach=integrity_breach,
+            report_verdict=report_verdict, summary=summary,
+            invariant_failures=invariant_failures, test_mode=test_mode,
+        )
+    except (
+        AgentRuntimeError, ExecutionBackendError, ProviderError,
+        AuditCursorError, LaunchDescriptionError, DispatchRegistryError,
+        RunConcurrencyError, OSError, UnicodeError, subprocess.SubprocessError,
+    ) as error:
+        return _handle_run_task_failure(
+            args, root, state, error=error, started=started, provider=provider,
+            task_definition=task_definition,
+            worker_report_contract=launch["worker_report_contract"],
+            dispatch_registry_path=dispatch_registry_path, request_id=request_id,
+            dispatch_segment=dispatch_segment, run_ledger_path=run_ledger_path,
+            events=events, stderr_path=stderr_path, status_path=status_path,
+            report=report, guardian=guardian, exec_state=exec_state,
+            test_mode=test_mode,
+        )
     finally:
+        phase_heartbeat = exec_state["phase_heartbeat"]
+        if phase_heartbeat is not None:
+            phase_heartbeat.flush()
         if run_lease is not None:
             try:
                 run_lease.release()
@@ -6890,17 +6882,8 @@ def verify_task(args: argparse.Namespace) -> int:
             }
             if guardian_binding != expected_guardian_binding:
                 failures.append("guardian execution binding drifted")
-        intent = load_contract(state / f"{args.slug}.intent.json")
-        intent_allowed = intent.get("constraints", {}).get("allowed_paths")
-        if intent_allowed != verified_owned_paths:
-            failures.append("intent allowed_paths do not match frozen task authority")
-        if not intent_allowed:
-            failures.append("intent allowed_paths are empty")
-        if intent.get("execution_binding") != {
-            "schema": EXECUTION_BINDING_SCHEMA,
-            "sha256": execution_binding_sha256,
-        }:
-            failures.append("intent execution binding drifted")
+        if guardian.get("schema") != "sulde-managed-advisory-summary-v1":
+            failures.append("guardian summary schema is not sulde-managed-advisory-summary-v1")
         try:
             verify_run_ledger_binding(
                 run_ledger_path,
@@ -6914,7 +6897,6 @@ def verify_task(args: argparse.Namespace) -> int:
         json.JSONDecodeError,
         TypeError,
         ValueError,
-        IntentGuardianError,
     ) as error:
         failures.append(f"guardian summary cannot be verified: {error}")
     try:
@@ -7000,13 +6982,16 @@ def parse_args() -> argparse.Namespace:
     run_parser.add_argument("--task-definition", type=Path)
     run_parser.add_argument("--task-definition-sha256")
     run_parser.add_argument("--task-id")
+    run_parser.add_argument("--engineering-mapping", help="explicit worktree-relative observation input")
+    run_parser.add_argument("--engineering-handoff", help="explicit non-authorizing successor receipt")
     run_parser.add_argument(
         "--owned-path",
         action="append",
         default=[],
         help="exact task-owned path; must match --task-definition when both are used",
     )
-    run_parser.add_argument("--provider", choices=("auto", "claude", "codex"))
+    run_parser.add_argument("--provider", choices=("auto", "claude", "codex", "agy", "adapter:cli-jsonl-v1"))
+    run_parser.add_argument("--runtime-adapter", type=Path, help="explicit versioned CLI adapter descriptor; no host fallback")
     run_parser.add_argument("--effort", choices=("low", "medium", "high"), default="high")
     run_parser.add_argument(
         "--guardian-mode",
@@ -7093,8 +7078,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    if os.name == "nt":
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if callable(getattr(stream, "reconfigure", None)):
+                stream.reconfigure(encoding="utf-8", errors="strict")
     args = parse_args()
     try:
+        if args.action == "run":
+            stream_verdict.check_reentry_guard()
         handlers = {
             "run": run_task,
             "verify": verify_task,
@@ -7108,6 +7099,7 @@ def main() -> int:
         ExecutionBackendError,
         ProviderError,
         AuditCursorError,
+        stream_verdict.ManagedReentryError,
         OSError,
         UnicodeError,
     ) as error:

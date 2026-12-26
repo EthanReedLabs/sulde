@@ -43,7 +43,7 @@ class ExperienceRecallDrivesPredictionsTests(unittest.TestCase):
                 "test_run", "scoped regression completed", {"exit": 0})],
             source_summary="command-effect repair",
             occurred_at=occurred_at,
-            recommended_tests=["tests.test_intent_guardian_resources"],
+            recommended_tests=["tests.test_legacy_ledger_inspect"],
             affected_components=["_command_effect"],
         )
         return experience.record(self.home, record)
@@ -71,7 +71,7 @@ class ExperienceRecallDrivesPredictionsTests(unittest.TestCase):
                                    ttl_seconds=30 * 86400)
         self.assertEqual(recall["strategy"]["source"], "verified_experience")
         recommended = recall["strategy"]["recommended_tests"]
-        self.assertIn("tests.test_intent_guardian_resources", recommended)
+        self.assertIn("tests.test_legacy_ledger_inspect", recommended)
         # the later DIFFERENT task's verification plan actually runs the
         # recommended tests (behavior change), alongside the prediction hint
         import subprocess

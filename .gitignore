@@ -35,3 +35,39 @@ __pycache__/
 
 # Private public-release review payloads and provenance (never publish these).
 /.sulde/public-export/
+# macOS
+
+# Editor
+
+# Logs / tmp
+
+# Python
+
+# Local secrets (just in case — sulde-cc itself has none, but defends against future drift)
+
+# AI workspace — handoffs / drafts / 接力文档, never committed
+
+# codex delegation workflow state (local only)
+# KB local hybrid index (derived, per-machine)
+
+# Private, reproducible control-composition test evidence
+
+# Private public-release review payloads and provenance (never publish these).
+
+# Process-evidence logs, blobs, and derived local analysis artifacts (never commit)
+/.ua/
+/.sulde/data/test-evidence/
+*.stdout
+*.stderr
+*.blob
+
+# Runtime data must remain local
+/.sulde/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.jsonl
+*.jsonl.zst
+.env*

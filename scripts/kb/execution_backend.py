@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -25,17 +26,18 @@ from typing import Any, Mapping, Sequence, TextIO
 import uuid
 
 
+def _load_sibling(name: str, script: str | None = None):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        loader = sys.modules.get("sulde.loader") or importlib.import_module("sulde.loader")
+        return loader.load_module(Path(__file__).resolve().with_name(script or f"{name}.py"), name=name)
+
+
 RUN_EVENT_SCHEMA = "sulde-run-event-v1"
-RUN_STOP_REASONS = frozenset(
-    {
-        "completed",
-        "error",
-        "aborted",
-        "timeout",
-        "policy_paused",
-        "awaiting_human",
-    }
-)
+RUN_STOP_REASONS = frozenset({"completed", "error", "aborted", "timeout", "policy_paused", "awaiting_human"})
 
 
 class ExecutionBackendError(RuntimeError):
@@ -92,16 +94,12 @@ def _digest_text(value: str) -> str:
 
 
 def _workspace_identifier(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(
-        str(path.resolve()).encode("utf-8", errors="replace")
-    ).hexdigest()[:24]
+    return "sha256:" + hashlib.sha256(str(path.resolve()).encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 def _append_event(path: Path, row: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(dict(row), ensure_ascii=False, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
+    encoded = (json.dumps(dict(row), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
         written = os.write(descriptor, encoded)
@@ -488,6 +486,7 @@ class RunHandle:
         self.ledger_path = ledger_path
         self.provider = provider
         self._windows_job = windows_job
+        self._windows_cleanup: tuple[bool, str, list[str]] | None = None
         self._watchdog_fd = watchdog_fd
         self._cleanup_grace = cleanup_grace
         self._result: RunResult | None = None
@@ -523,17 +522,24 @@ class RunHandle:
     def _terminate_tree(self) -> tuple[bool, str, list[str]]:
         errors: list[str] = []
         if os.name == "nt":
+            if self._windows_cleanup is not None:
+                quiescent, scope, prior = self._windows_cleanup
+                return quiescent, scope, list(prior)
             if self._windows_job is not None:
                 handle = self._windows_job
                 self._windows_job = None
-                closed = _close_windows_handle(handle)
-                if not closed:
-                    errors.append("CloseHandle(job) failed")
+                self._windows_cleanup = (False, "windows-job", ["job cleanup unconfirmed"])
+                finish_windows_job = _load_sibling("process_lifecycle", "process_lifecycle.py").finish_windows_job
+                try:
+                    finish_windows_job(handle, timeout=max(1.0, self._cleanup_grace))
+                except OSError as error:
+                    errors.append("job cleanup unconfirmed: " + type(error).__name__)
                 try:
                     self.process.wait(timeout=self._cleanup_grace)
                 except subprocess.TimeoutExpired:
                     errors.append("job close did not settle leader")
-                return closed and self.process.poll() is not None, "windows-job", errors
+                self._windows_cleanup = (not errors and self.process.poll() is not None, "windows-job", errors)
+                return self._windows_cleanup[0], "windows-job", list(errors)
             if self.process.poll() is None:
                 try:
                     completed = subprocess.run(
@@ -684,6 +690,13 @@ class RunHandle:
             return cleanup
 
 
+def _merge_prompt_lineage(extra: dict[str, Any], lineage: Mapping[str, Any] | None) -> None:
+    if isinstance(lineage, Mapping):
+        for key in ("route_domains", "backend", "prompt_sha256"):
+            if key in lineage and lineage[key] is not None:
+                extra[key] = lineage[key]
+
+
 class ExecutionBackend:
     """Start provider processes only after a durable non-secret request fact."""
 
@@ -704,6 +717,7 @@ class ExecutionBackend:
         stderr: int | TextIO | None = None,
         environment: Mapping[str, str] | None = None,
         launch_description_sha256: str | None = None,
+        prompt_lineage: Mapping[str, Any] | None = None,
     ) -> RunHandle:
         if not command:
             raise ExecutionBackendError("execution command must not be empty")
@@ -712,10 +726,9 @@ class ExecutionBackend:
         requested_extra: dict[str, Any] = {}
         if launch_description_sha256 is not None:
             if re.fullmatch(r"[0-9a-f]{64}", launch_description_sha256) is None:
-                raise ExecutionBackendError(
-                    "launch description digest is not a sha256 digest"
-                )
+                raise ExecutionBackendError("launch description digest is not a sha256 digest")
             requested_extra["launch_description_sha256"] = launch_description_sha256
+        _merge_prompt_lineage(requested_extra, prompt_lineage)
         _append_event(
             ledger_path,
             _event(
@@ -730,23 +743,13 @@ class ExecutionBackend:
         )
         selected_environment = dict(environment or os.environ)
         executable = str(command[0])
-        resolved_executable = shutil.which(
-            executable,
-            path=selected_environment.get("PATH"),
-        )
+        resolved_executable = shutil.which(executable, path=selected_environment.get("PATH"))
         if resolved_executable is None:
             _append_event(
                 ledger_path,
-                _event(
-                    run_id,
-                    "execution.start_failed",
-                    provider=provider,
-                    error_type="ExecutableNotFound",
-                ),
+                _event(run_id, "execution.start_failed", provider=provider, error_type="ExecutableNotFound"),
             )
-            raise ExecutionBackendError(
-                f"provider process did not start: executable not found: {executable}"
-            )
+            raise ExecutionBackendError(f"provider process did not start: executable not found: {executable}")
         options: dict[str, Any] = {
             "cwd": root,
             "stdin": stdin,
@@ -780,7 +783,11 @@ class ExecutionBackend:
                 *launch_command,
             ]
         try:
-            process = subprocess.Popen(launch_command, **options)
+            if os.name == "nt":
+                spawn_owned = _load_sibling("process_lifecycle", "process_lifecycle.py").spawn_owned
+                process = spawn_owned(launch_command, **options)
+            else:
+                process = subprocess.Popen(launch_command, **options)
         except (OSError, subprocess.SubprocessError) as error:
             for descriptor in (watchdog_read_fd, watchdog_fd):
                 if descriptor is not None:
@@ -800,7 +807,8 @@ class ExecutionBackend:
             raise ExecutionBackendError(f"provider process did not start: {error}") from error
         if watchdog_read_fd is not None:
             os.close(watchdog_read_fd)
-        windows_job = _windows_job_for(process)
+        take_windows_job = _load_sibling("process_lifecycle", "process_lifecycle.py").take_windows_job
+        windows_job = take_windows_job(process) if os.name == "nt" else None
         try:
             _append_event(
                 ledger_path,

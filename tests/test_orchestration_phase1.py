@@ -567,15 +567,15 @@ class LedgerEmbeddingTests(unittest.TestCase):
 
 
 class ManagedRunProviderTests(unittest.TestCase):
-    def test_production_codex_host_shortcut_skips_path(self) -> None:
+    def test_production_codex_resolves_a_real_native_executable(self) -> None:
         environment = {
             "CODEX_THREAD_ID": "thread-1",
             "PATH": "",
         }
-        provider, executable = runtime_provider.resolve_managed_run_provider(
-            None, environment=environment, which=lambda name: None, test_mode=False
-        )
-        self.assertEqual((provider, executable), ("codex", ""))
+        with mock.patch.object(runtime_provider, "resolve_executable", return_value="/tmp/codex-fixture"):
+            provider, executable = runtime_provider.resolve_managed_run_provider(
+                None, environment=environment, which=lambda name: None, test_mode=False)
+        self.assertEqual((provider, executable), ("codex", "/tmp/codex-fixture"))
 
     def test_explicit_unavailable_provider_never_falls_back(self) -> None:
         environment = {"PATH": ""}

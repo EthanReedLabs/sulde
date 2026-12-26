@@ -7,15 +7,20 @@ import argparse
 import json
 import os
 from pathlib import Path
-import runpy
 import sys
-from types import SimpleNamespace
 from typing import Any, Callable
 
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = ROOT / "tools" / "kb-index" / "sedimentation-paraphrase.jsonl"
-kb_cli = SimpleNamespace(**runpy.run_path(str(ROOT / "hooks" / "lib" / "kb_cli.py")))
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
 
 CASE_FIELDS = {
     "case_id",
@@ -41,13 +46,6 @@ PREDICTION_BY_ROLE = {
 
 class SearchEvaluationError(ValueError):
     pass
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def load_cases(path: Path) -> list[dict[str, str]]:

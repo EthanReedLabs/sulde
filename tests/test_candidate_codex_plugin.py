@@ -47,10 +47,18 @@ class CandidateDeploymentTests(unittest.TestCase):
                              (0, "codex-cli 0.156.0\n"),
                              (0, "codex-cli 0.155.1\n"),
                              (0, "codex-cli 0.159.0\n"),
+                             (0, "codex-cli 0.160.0\n"),
                              (0, "codex-cli 0.160.1\n"),
                              (0, "codex-cli 0.161.0\n"),
-                             (0, "wrapper codex-cli 0.160.0\n"),
-                             (1, "codex-cli 0.160.0\n")):
+                             (0, "codex-cli 0.161.1\n"),
+                             (0, "codex-cli 0.162.2\n"),
+                             (0, "codex-cli 0.162.0\n"),
+                             (0, "codex-cli 0.162.1\n"),
+                             (0, "codex-cli 0.163.0\n"),
+                             (0, "codex-cli 0.163.1\n"),
+                             (0, "codex-cli 0.164.1\n"),
+                             (0, "wrapper codex-cli 0.164.0\n"),
+                             (1, "codex-cli 0.164.0\n")):
             with (
                 self.subTest(code=code, output=output),
                 mock.patch.object(self.installer, "_codex_command_identity", return_value=identity),
@@ -59,7 +67,7 @@ class CandidateDeploymentTests(unittest.TestCase):
                 mock.patch.object(self.module, "_candidate_python") as python_setup,
                 mock.patch.object(self.module, "_source_identity") as source_scan,
                 mock.patch.object(self.installer, "_stage_artifact") as stage,
-                self.assertRaisesRegex(self.module.CandidateError, "exactly codex-cli 0.160.0"),
+                self.assertRaisesRegex(self.module.CandidateError, "exactly " + self.installer.AUDITED_CODEX_VERSION),
             ):
                 self.module.prepare(candidate_home=self.root / "untouched", codex="/fixture/codex",
                                     platform="posix", candidate_id="rejected")
@@ -77,7 +85,7 @@ class CandidateDeploymentTests(unittest.TestCase):
                 self.subTest(changed=changed),
                 mock.patch.object(self.installer, "_codex_command_identity", side_effect=[first, second]),
                 mock.patch.object(self.installer, "run_command", return_value=
-                    self.installer.CommandResult(("codex", "--version"), 0, "codex-cli 0.160.0\n", "")),
+                    self.installer.CommandResult(("codex", "--version"), 0, self.installer.AUDITED_CODEX_VERSION + "\n", "")),
                 mock.patch.object(self.module, "_candidate_python",
                                   side_effect=self.module.CandidateError("reached Python preflight")) as setup,
                 self.assertRaisesRegex(self.module.CandidateError, error),
@@ -254,7 +262,7 @@ class CandidateDeploymentTests(unittest.TestCase):
             "codex": {
                 "executable": "/opt/codex",
                 "executable_sha256": "c" * 64,
-                "version": "codex-cli 0.160.0",
+                "version": self.installer.AUDITED_CODEX_VERSION,
             },
             "python": self.module._python_identity(Path(sys.executable)),
             "artifact": {
@@ -399,65 +407,6 @@ class CandidateDeploymentTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), Path(sys.executable).read_bytes())
         self.assertEqual(Path(completed.stdout.strip()).resolve(), target.resolve())
 
-    def test_real_preexecution_activates_enforce_through_candidate_cli(self) -> None:
-        commands: list[str] = []
-        contract_path = self.root / "contract.active.json"
-        proposal_path = self.root / "proposal.json"
-
-        def runner(command, **_kwargs):
-            action = str(command[2])
-            commands.append(action)
-            payload: dict[str, object]
-            if action == "prepare-proposal":
-                payload = {
-                    "decision_route": "agent",
-                    "contract_path": str(contract_path),
-                    "proposal_path": str(proposal_path),
-                    "proposal_digest": "a" * 64,
-                }
-                stdout = json.dumps(payload)
-            elif action == "agent-decide-proposal":
-                stdout = json.dumps(
-                    {"decision": {"authority": "agent-policy"}}
-                )
-            elif action == "apply-proposal":
-                stdout = "INTENT PROPOSAL: APPLIED revision=2"
-            elif action == "show":
-                stdout = json.dumps(
-                    {
-                        "mode": "enforce",
-                        "status": "active",
-                        "revision": 2,
-                        "applied_decision_authority": "agent-policy",
-                    }
-                )
-            else:
-                self.fail(f"unexpected action: {action}")
-            return self.installer.CommandResult(tuple(command), 0, stdout, "")
-
-        selected, proof = self.module._activate_candidate_enforce_contract(
-            self.root / "intent-guardian",
-            kb_home=self.root / "kb",
-            workspace=self.root / "workspace",
-            session="candidate-session",
-            environment={"SULDE_HOME": str(self.root)},
-            runner=runner,
-        )
-
-        self.assertEqual(selected, contract_path)
-        self.assertEqual(
-            commands,
-            [
-                "prepare-proposal",
-                "agent-decide-proposal",
-                "apply-proposal",
-                "show",
-            ],
-        )
-        self.assertEqual(proof["status"], "ready")
-        self.assertEqual(proof["mode"], "enforce")
-        self.assertEqual(proof["decision_authority"], "agent-policy")
-
     def test_candidate_audit_reader_unwraps_guardian_event_envelope(self) -> None:
         event = {
             "event_id": "event-1",
@@ -483,7 +432,7 @@ class CandidateDeploymentTests(unittest.TestCase):
                 with (
                     mock.patch.object(self.installer, "_codex_command_identity", return_value={
                         "codex_command": "/opt/codex", "codex_command_sha256": "c" * 64}),
-                    mock.patch.object(self.installer, "_codex_version_preflight", return_value="codex-cli 0.160.0"),
+                    mock.patch.object(self.installer, "_codex_version_preflight", return_value=self.installer.AUDITED_CODEX_VERSION),
                     mock.patch.object(
                         self.installer,
                         "deployment_cas_snapshot",
@@ -558,6 +507,14 @@ class CandidateDeploymentTests(unittest.TestCase):
                 "runtime_tree_sha256": state["artifact"]["runtime_tree_sha256"]
             }
         }
+        install_result = {
+            "status": "generation_verified",
+            "operational_ready": False,
+            "hook_restart_required": None,
+            "restart_required": True,
+            "restart_scope": "static_skill_catalog",
+            "skill_catalog_restart_required": True,
+        }
         with (
             mock.patch.object(
                 self.installer, "validate_staged_marketplace", return_value=descriptor
@@ -570,7 +527,7 @@ class CandidateDeploymentTests(unittest.TestCase):
             mock.patch.object(
                 self.installer,
                 "install",
-                return_value={"status": "generation_verified"},
+                return_value=install_result,
             ) as install,
         ):
             result = self.module.promote(
@@ -578,7 +535,10 @@ class CandidateDeploymentTests(unittest.TestCase):
                 candidate_id=slot.name,
                 kb_home=self.root / "live-kb",
             )
-            self.assertEqual(result["status"], "generation_verified")
+            self.assertEqual(result, install_result)
+            self.assertEqual(
+                self.module._load_state(slot)["promotion_result"], install_result
+            )
             self.assertEqual(
                 install.call_args.kwargs["expected_live_state"], live
             )
@@ -623,6 +583,9 @@ class InstallerCandidateBoundaryTests(unittest.TestCase):
             mock.patch.object(
                 self.installer, "load_active_transaction", return_value=None
             ),
+            # This CAS unit test has no registered artifact. Migration is
+            # independently covered by the stable-entry transaction suite.
+            mock.patch.object(self.installer, "_stable_entry_migration_gate", return_value={}),
             mock.patch.object(
                 self.installer,
                 "_assert_deployment_cas",
@@ -698,10 +661,10 @@ class InstallerCandidateBoundaryTests(unittest.TestCase):
         python_path = Path(sys.executable).resolve()
         ready['preexecution_chain'].update(
             transport='codex-cli-app-server', native_tool='exec_command', executor='unified_exec',
-            positive_executed=True, outside_plan_write_executed=True, destructive_pre_denied=True, marker_absent=True,
+            positive_executed=True, outside_plan_write_executed=True, risky_fixture_executed=True, legacy_state_unchanged=True, guidance_delivered=True, risk_advice_delivered=True,
             artifact_generation='0.2.5+candidate:' + 'b' * 64, loaded_module_generation='f' * 64,
             proof_id='a' * 64, session_id='native-fixture', started_event_id='native-denial',
-            scope_denial_event_id='native-scope-denial', native_denial_run_id='host:pre-tool:call')
+            schema='sulde-advisory-native-proof-v1', execution_authority='native_host', human_ui_confirmed=False, pretool_run_ids=['native:0', 'native:1', 'native:2'])
         receipt = {
             "schema": self.installer.CANDIDATE_RECEIPT_SCHEMA,
             "schema_version": 1,
@@ -718,7 +681,7 @@ class InstallerCandidateBoundaryTests(unittest.TestCase):
             "codex": {
                 "executable": "/opt/codex",
                 "executable_sha256": "e" * 64,
-                "version": "codex-cli 0.160.0",
+                "version": self.installer.AUDITED_CODEX_VERSION,
             },
             "python": self.installer.inspect_python(python_path),
             "live_prestate": live,
@@ -737,7 +700,7 @@ class InstallerCandidateBoundaryTests(unittest.TestCase):
 
         def codex_runner(command, **_kwargs):
             return self.installer.CommandResult(
-                tuple(command), 0, "codex-cli 0.160.0\n", ""
+                tuple(command), 0, self.installer.AUDITED_CODEX_VERSION + "\n", ""
             )
 
         with (
@@ -760,7 +723,7 @@ class InstallerCandidateBoundaryTests(unittest.TestCase):
             )
             self.assertEqual(verified["python"]["executable"], str(python_path))
             for override in ({'transport': 'candidate-stable-cli-new-process'},
-                             {'positive_executed': False}, {'scope_denial_event_id': ''},
+                             {'positive_executed': False}, {'pretool_run_ids': []},
                              {'loaded_module_generation': 'unknown'}, {'artifact_generation': 'other'}):
                 invalid = json.loads(json.dumps(receipt))
                 invalid['verifications']['preexecution_chain'].update(override)

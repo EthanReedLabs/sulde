@@ -17,12 +17,13 @@ from execution_method import execution_method_prompt
 
 class IsolatedChain(_Chain):
     def environment(self):
-        return {
+        environment = {
             **super().environment(),
             "PYTHONDONTWRITEBYTECODE": "1",
             "SULDE_KB_HOME": str(self.tmp / "kb-home"),
             "SULDE_TEST_EVIDENCE_HOME": str(self.tmp / "test-evidence"),
         }
+        return environment
 
 
 class RuntimeConsumerTests(unittest.TestCase):
@@ -45,8 +46,23 @@ class RuntimeConsumerTests(unittest.TestCase):
             result = chain.run()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(
-                "--- Sulde 有界执行方法（不新增权限） ---", chain.captured_prompt()
+                "Sulde方法（不新增权限）", chain.captured_prompt()
             )
+            self.assertIn(execution_method_prompt(), chain.captured_prompt())
+            self.assertIn("按项目惯例复用/最小设计/预期失败明确", chain.captured_prompt())
+            self.assertIn("图仅辅助定位", chain.captured_prompt())
+            self.assertEqual(chain.probe().stdout.strip(), "ok 2")
+
+    def test_project_evidence_in_old_brief_reaches_stdin_without_new_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            chain = IsolatedChain(Path(directory), mode="wellbehaved")
+            facts = "Project rule: preserve AIClient and generated notices. Source: consumer.py.\n"
+            chain.brief.chmod(0o600)
+            chain.brief.write_text(chain.brief.read_text() + facts, encoding="utf-8")
+            chain.brief.chmod(0o400)
+            completed = chain.run()
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertIn(facts, chain.captured_prompt())
             self.assertIn(execution_method_prompt(), chain.captured_prompt())
             self.assertEqual(chain.probe().stdout.strip(), "ok 2")
 
@@ -89,7 +105,7 @@ class RuntimeConsumerTests(unittest.TestCase):
             chain = IsolatedChain(Path(directory), mode="wellbehaved")
             completed = chain.run()
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-            contract = json.loads((chain.state / "embed.intent.json").read_text(encoding="utf-8"))
+            contract = json.loads((chain.state / "embed.advisory.intent.json").read_text(encoding="utf-8"))
             summary = json.loads((chain.state / "embed.guardian.json").read_text(encoding="utf-8"))
             status_path = chain.state / "embed.status"
             # Inject a coordinator error after a real provider result was settled.
@@ -137,12 +153,21 @@ class RuntimeConsumerTests(unittest.TestCase):
                         while not chain.prompt_capture.exists() and process.poll() is None and time.monotonic() < deadline:
                             time.sleep(0.02)
                         self.assertTrue(chain.prompt_capture.exists())
-                        correction = subprocess.run([
-                            sys.executable, "-B", str(RUNTIME.with_name("intent-guardian.py")),
-                            "correction-propose", "Pause at the current task boundary", "--provider", "codex",
-                            "--session-id", "managed:l3:embed", "--contract", str(chain.state / "embed.intent.json"),
-                        ], capture_output=True, text=True, encoding="utf-8", errors="replace", env=chain.environment(), timeout=15)
-                        self.assertEqual(correction.returncode, 0, correction.stdout + correction.stderr)
+                        # Inject a human pause request at the advisory-v1 pause boundary
+                        # without calling retired legacy correction-propose commands.
+                        context = chain.state / "embed.advisory.intent.json"
+                        contract = json.loads(context.read_text(encoding="utf-8"))
+                        pause_path = context.with_name(context.stem + ".pause.json")
+                        pause_path.write_text(
+                            json.dumps({
+                                "actor": "human",
+                                "state": "requested",
+                                "provider": "codex",
+                                "session_id": "managed:" + contract["intent_id"],
+                                "reason": "Pause at the current task boundary",
+                            }),
+                            encoding="utf-8",
+                        )
                     stdout, stderr = process.communicate(timeout=20)
                 self.assertEqual(process.returncode, 1, stdout + stderr)
                 envelope, _ = self.inbox(chain)

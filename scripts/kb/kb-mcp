@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 from types import SimpleNamespace
 from typing import Sequence
 
@@ -25,15 +26,67 @@ def kb_home_text() -> str:
     return str(Path.home() / ".sulde" / "data" / "kb")
 
 
+def stdio_environment(home: Path, environment: dict[str, str]) -> dict[str, str]:
+    result = environment.copy()
+    result.update(SULDE_KB_HOME=str(home.expanduser().resolve()),
+                  PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    for name in ("SULDE_HOME", "SULDE_LAUNCHER_HOME"):
+        if result.get(name):
+            result[name] = str(Path(result[name]).expanduser().resolve())
+    return result
+
+
+def launch(python: Path, target: Path, arguments: Sequence[str], environment: dict[str, str],
+           cwd: Path | None = None) -> int:
+    command = [str(python), str(target), *arguments]
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        if os.name != "nt":
+            os.execve(str(python), command, environment)
+            return 0
+        return subprocess.run(command, env=environment, check=False).returncode
+    except OSError as error:
+        print(f"sulde-kb-mcp: failed to launch {target}: {error}", file=sys.stderr)
+        return 2
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if arguments is None else arguments)
     home_text = kb_home_text()
+    if args[:1] == ["--stable"]:
+        from sulde_paths import launcher_home
+        try:
+            environment = stdio_environment(Path(home_text), os.environ.copy())
+            target = launcher_home(Path(home_text)) / "bin" / "sulde-kb-mcp"
+            if not target.is_file():
+                print("sulde-kb-mcp: stable launcher unavailable; run Sulde bootstrap", file=sys.stderr)
+                return 2
+            starter = Path(sys.executable)
+            starter = starter.parent.resolve() / starter.name
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"sulde-kb-mcp: cannot resolve stable launcher: {error}", file=sys.stderr)
+            return 2
+        # Drop --stable before forwarding, including on Windows where this
+        # bootstrap remains alive while waiting for its child. Do not hold cache CWD.
+        return launch(starter, target, args[1:], environment, target.parent)
     if args and args[0] == "--print-home":
         print(home_text)
         return 0
 
     home = Path(home_text)
-    python = kb_cli.resolve_venv_python(home, require_executable=True)
+    # An explicit stdlib runtime keeps independent engineering usable without KB dependencies.
+    engineering_runtime = None
+    if args and args[0] == "--engineering-python":
+        if len(args) < 2 or (len(args) > 2 and args[2] != "--engineering-query"):
+            print("--engineering-python requires one explicit executable", file=sys.stderr)
+            return 2
+        engineering_runtime = Path(args[1])
+        if not engineering_runtime.is_absolute() or not os.access(engineering_runtime, os.X_OK):
+            print("engineering Python is not executable", file=sys.stderr)
+            return 2
+        args = args[2:]
+    python = engineering_runtime or kb_cli.resolve_venv_python(home, require_executable=True)
     if python is None:
         print(
             f"sulde-kb-mcp: venv Python not found under {home / 'venv'} "
@@ -45,24 +98,33 @@ def main(arguments: Sequence[str] | None = None) -> int:
     environment = os.environ.copy()
     environment["SULDE_KB_HOME"] = str(home)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    if args and args[0] == "--status":
+    if engineering_runtime is not None:
+        environment["SULDE_MCP_OBSERVE_INITIALIZE"] = "0"
+    stdio = False
+    if args and args[0] == "--engineering-query":
+        # Reuse the stable launcher's current runtime without touching an existing
+        # MCP connection. The fixed action cannot become a record/write fallback.
+        target = REPO_ROOT / "scripts" / "kb" / "engineering_entry.py"
+        target_arguments = ["query", *args[1:]]
+    elif args and args[0] == "--status":
         target = REPO_ROOT / "scripts" / "kb" / "sulde-status.py"
         target_arguments = ["--json"]
     else:
         target = REPO_ROOT / "tools" / "kb-mcp" / "server.py"
         target_arguments = []
-        environment["PYTHONUNBUFFERED"] = "1"
+        # Preserve caller-relative data/interpreter paths before leaving a host
+        # cache CWD. The server keeps this code generation for its whole life.
+        try:
+            environment = stdio_environment(home, environment)
+            # Resolve directories, preserving the venv executable's invocation
+            # name: resolving the final symlink could select the system Python.
+            python = python.parent.resolve() / python.name
+        except (OSError, RuntimeError) as error:
+            print(f"sulde-kb-mcp: cannot resolve runtime paths: {error}", file=sys.stderr)
+            return 2
+        stdio = True
 
-    command = [str(python), str(target), *target_arguments]
-    try:
-        if os.name != "nt":
-            os.execve(str(python), command, environment)
-            return 0
-        completed = subprocess.run(command, env=environment, check=False)
-        return completed.returncode
-    except OSError as error:
-        print(f"sulde-kb-mcp: failed to launch {target}: {error}", file=sys.stderr)
-        return 2
+    return launch(python, target, target_arguments, environment, REPO_ROOT if stdio else None)
 
 
 if __name__ == "__main__":

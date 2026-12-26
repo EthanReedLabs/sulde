@@ -11,18 +11,22 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import tempfile
 import threading
 import time
 from typing import Any, Iterable
 
-_file_lock = runpy.run_path(str(Path(__file__).resolve().with_name("file_lock.py")))
-lock_exclusive_nonblocking = _file_lock["lock_exclusive_nonblocking"]
-unlock = _file_lock["unlock"]
+try:
+    from sulde.loader import load_module as _load_module
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
 
 
 SCHEMA = "sulde-agent-experience-v1"
+RESULT_SCHEMA = "sulde-agent-experience-v2"
 RECALL_SCHEMA = "sulde-agent-experience-recall-v1"
 CANDIDATE_SCHEMA = "sulde-experience-sedimentation-candidates-v1"
 OUTCOMES = frozenset({"verified", "inconclusive", "unresolved"})
@@ -176,20 +180,30 @@ def build_record(
     return record
 
 
-@lru_cache(maxsize=1)
-def _policy_validator():
-    return runpy.run_path(str(Path(__file__).with_name("guardian_policy_review.py")))["validate_experience"]
+def _validate_policy_dispute(value: dict[str, Any]) -> None:
+    metadata = value.get("policy_dispute")
+    if (
+        value.get("problem_type") != "guardian_policy_dispute"
+        or not isinstance(metadata, dict)
+        or not str(metadata.get("schema") or "").strip()
+        or value.get("knowledge_boundary") != "candidate_only_single_writer_required"
+    ):
+        raise ValueError("invalid audit-only policy dispute")
 
 
 def validate_record(value: Any) -> None:
     optional = {"recommended_tests", "affected_components", "knowledge_boundary", "policy_dispute"}
+    if isinstance(value, dict) and value.get("schema") == RESULT_SCHEMA:
+        optional.add("result_link")
     if not isinstance(value, dict) or set(value) - optional != _REQUIRED:
-        raise ExperienceError("experience fields do not match the v1 contract")
-    if value.get("schema") != SCHEMA or value.get("outcome") not in OUTCOMES:
+        raise ExperienceError("experience fields do not match the versioned contract")
+    if value.get("schema") not in {SCHEMA, RESULT_SCHEMA} or value.get("outcome") not in OUTCOMES:
         raise ExperienceError("experience schema or outcome is invalid")
+    if value["schema"] == RESULT_SCHEMA and "result_link" not in value:
+        raise ExperienceError("v2 experience needs its result link")
     if "policy_dispute" in value or value.get("problem_type") == "guardian_policy_dispute":
         try:
-            _policy_validator()(value)
+            _validate_policy_dispute(value)
         except (TypeError, KeyError, ValueError) as error:
             raise ExperienceError("invalid audit-only policy dispute") from error
     for key in (
@@ -224,6 +238,127 @@ def validate_record(value: Any) -> None:
             or _SECRET.search(str(item.get("summary") or ""))
         ):
             raise ExperienceError("evidence item is invalid")
+    if "result_link" in value:
+        _validate_result_link(value["result_link"])
+        binding = value["result_link"]["binding"]
+        if value["task_id_sha256"] != _digest(binding["task_id"]):
+            raise ExperienceError("experience result task identity mismatch")
+        if value["session_id_sha256"] != _digest(binding["caller_instance"]):
+            raise ExperienceError("experience result session identity mismatch")
+
+
+def _validate_result_link(link):
+    from engineering_contract import _sha, relative_path
+    from requirement_evidence import identity
+    if (type(link) is not dict or set(link) != {"schema", "binding", "source_sha256", "actions", "recalled", "adoption", "supersedes", "semantic_verification"}
+            or link["schema"] != "sulde-experience-result-link-v1"
+            or link["semantic_verification"] != "not_inferred"
+            or link["adoption"] not in {"reported_adopted", "reported_not_adopted", "unobserved"}
+            or type(link["actions"]) is not list or len(link["actions"]) > 5
+            or type(link["recalled"]) is not list or len(link["recalled"]) > 20):
+        raise ExperienceError("invalid experience result link")
+    identity(link["binding"])
+    _sha(link["source_sha256"])
+    for ref in link["actions"]:
+        if type(ref) is not dict or set(ref) != {"path", "sha256"}:
+            raise ExperienceError("invalid action reference")
+        relative_path(ref["path"])
+        _sha(ref["sha256"])
+    for ref in link["recalled"]:
+        _sha(ref)
+    if link["supersedes"] is not None:
+        _sha(link["supersedes"])
+
+
+def build_result_record(*, root, requirement_view, actions=(), recalled=(), adoption="unobserved", supersedes=None, **context):
+    """Associate recall/adoption/action with current cases; never rewrite history."""
+    from engineering_contract import EvaluationBudget, digest
+    from requirement_evidence import read_bytes, source_sha256, workspace_key
+    if "outcome" in context:
+        raise ExperienceError("result outcome is derived, not caller verified")
+    if requirement_view.get("schema") != "sulde-requirement-evidence-v1":
+        raise ExperienceError("current requirements required")
+    binding = requirement_view["binding"]
+    if (workspace_key(Path(root)) != binding["workspace_key"]
+            or context.get("task_id") != binding["task_id"]):
+        raise ExperienceError("experience result belongs to another task")
+    if context.get("session_id") != binding["caller_instance"]:
+        raise ExperienceError("experience result belongs to another caller instance")
+    link = {"schema": "sulde-experience-result-link-v1", "binding": binding,
+            "source_sha256": digest(requirement_view), "actions": list(actions),
+            "recalled": list(recalled), "adoption": adoption, "supersedes": supersedes,
+            "semantic_verification": "not_inferred"}
+    _validate_result_link(link)
+    budget = EvaluationBudget(time.monotonic() + .5)
+    for ref in actions:
+        if source_sha256(Path(root), ref["path"], read_bytes(Path(root), ref["path"], budget)) != ref["sha256"]:
+            raise ExperienceError("action evidence changed")
+    for clause in requirement_view["requirements"]:
+        if any(ref["target"]["session_key"] != _digest(context.get("session_id")) for ref in clause.get("issue_refs", [])):
+            raise ExperienceError("experience result belongs to another session")
+    outcome = _result_outcome(requirement_view, link)
+    row = build_record(**context, outcome=outcome)
+    row["schema"] = RESULT_SCHEMA
+    row["result_link"] = link
+    validate_record(row)
+    if not _result_current(row, root):
+        raise ExperienceError("persisted current requirement evidence required")
+    return row
+
+
+def _result_outcome(view, link):
+    clauses = [c for c in view["requirements"] if c["required"]]
+    failed = any(c["assessment"] in {"contradicted", "conflicting"} for c in clauses)
+    supported = bool(clauses) and all(c["assessment"] == "supported" and any(
+        o.get("validity") == "current" and o.get("outcome") == "passed" and o.get("assertions")
+        for o in c.get("observations", [])) for c in clauses)
+    return "unresolved" if failed else "verified" if supported and link["actions"] and link["adoption"] == "reported_adopted" else "inconclusive"
+
+
+def _result_current(row, root):
+    """Linked results need current source readback; absent root stays unknown."""
+    if "result_link" not in row:
+        return True  # Legacy attribution is unchanged, not upgraded by this API.
+    if root is None:
+        return False
+    from engineering_contract import EvaluationBudget, digest
+    from requirement_evidence import FrozenReadSet, project, receipts, read_bytes, source_sha256
+    link = row["result_link"]
+    try:
+        if row["session_id_sha256"] != _digest(link["binding"]["caller_instance"]):
+            return False
+        budget = EvaluationBudget(time.monotonic() + .5)
+        with FrozenReadSet(budget) as snapshot:
+            history = receipts(Path(root), link["binding"], budget)
+            definition = next((r["payload"] for r in reversed(history) if r["operation"] == "requirements"), None)
+            if definition is None:
+                return False
+            view = project(Path(root), definition, budget, history=history)
+            if (digest(view) != link["source_sha256"] or _result_outcome(view, link) != row["outcome"]
+                    or not any(_digest(o.get("run_id")) == row["run_id_sha256"] for c in view["requirements"]
+                               for o in c.get("observations", []) if o.get("validity") == "current"
+                               and o.get("evidence_sha256") not in c.get("superseded", []))):
+                return False
+            actions_current = all(source_sha256(Path(root), ref["path"], read_bytes(Path(root), ref["path"], budget)) == ref["sha256"] for ref in link["actions"])
+            return actions_current and not snapshot.finish()["changed_domains"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _superseded(records, root, reference):
+    """A later current correction affects its own task/version/session only."""
+    by_id = {r["experience_id"]: r for r in records}
+    result = set()
+    for row in records:
+        link = row.get("result_link", {})
+        old = by_id.get(link.get("supersedes"))
+        if (old is not None and old["experience_id"] != row["experience_id"]
+                and old.get("result_link", {}).get("binding") == link.get("binding")
+                and all(old[k] == row[k] for k in ("task_id_sha256", "project_id_sha256", "session_id_sha256"))
+                and _timestamp(old["occurred_at"]) < _timestamp(row["occurred_at"]) <= _timestamp(reference)
+                and _result_current(row, root)):
+            result.add(old["experience_id"])
+    return result
 
 
 def store_path(home: Path) -> Path:
@@ -276,6 +411,31 @@ def record(home: Path, value: dict[str, Any]) -> dict[str, Any]:
     return record_many(home, [value])[0]
 
 
+@lru_cache(maxsize=1)
+def _windows_directory():
+    # Keep this leaf CLI independently loadable, without an installed launcher
+    # or a caller-provided sibling import path.
+    return _load_module(Path(__file__).with_name("windows_secure_store.py"), name="windows_secure_store").Directory
+
+
+def _flush_directory(path: Path) -> None:
+    if os.name == "nt":
+        # Experience is advisory data, not an authority journal. Retain native
+        # ancestor/identity checks for the flush without imposing or repairing
+        # a new private-DACL contract on an existing experience directory.
+        directory = _windows_directory()(path, private=False)
+        try:
+            directory.flush()
+        finally:
+            directory.close()
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def record_many(home: Path, values: list[dict[str, Any]], *, maximum_bytes: int | None = None) -> list[dict[str, Any]]:
     """Maintenance batch: one canonical-store read/rewrite, never a hot-path scan."""
     if not isinstance(values, list) or not 1 <= len(values) <= 250:
@@ -322,11 +482,7 @@ def record_many(home: Path, values: list[dict[str, Any]], *, maximum_bytes: int 
             # Maintenance may acknowledge transport only after the canonical
             # directory entry is durable, including an idempotent retry after
             # a previous writer's fsync failure.
-            directory_descriptor = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
+            _flush_directory(path.parent)
             return values
         finally:
             try:
@@ -348,6 +504,7 @@ def recall(
     affected_components: Iterable[str] = (),
     now: str | None = None,
     ttl_seconds: int | None = None,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Verified experience may select strategy; weaker states remain advisory.
 
@@ -360,6 +517,7 @@ def recall(
     matches: list[tuple[int, dict[str, Any]]] = []
     expired_verified = 0
     future_verified = 0
+    stale_results = 0
     if ttl_seconds is not None and (type(ttl_seconds) is not int or ttl_seconds < 0):
         raise ExperienceError("recall TTL must be a nonnegative integer")
     reference = datetime.fromisoformat(_timestamp(now if now is not None else _now().isoformat()).replace("Z", "+00:00"))
@@ -368,7 +526,12 @@ def recall(
         cutoff = reference - timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None
     except OverflowError as error:
         raise ExperienceError("recall TTL exceeds timestamp range") from error
-    for row in load_records(home):
+    records = load_records(home)
+    # Corrections remain separate rows, and cannot suppress another task/session.
+    superseded = _superseded(records, root, reference.isoformat())
+    for row in records:
+        if row["experience_id"] in superseded:
+            continue
         haystack = _tokens(
             " ".join(
                 [
@@ -384,6 +547,9 @@ def recall(
     matches.sort(key=lambda item: (-item[0], str(item[1].get("occurred_at") or "")))
     fresh_matches: list[tuple[int, dict[str, Any]]] = []
     for score, row in matches:
+        if not _result_current(row, root):
+            stale_results += 1
+            continue
         if row["outcome"] != "verified":
             fresh_matches.append((score, row))
             continue
@@ -419,12 +585,15 @@ def recall(
         "unresolved_retained": len(unresolved),
         "expired_verified_excluded": expired_verified,
         "future_verified_excluded": future_verified,
+        "stale_result_links_excluded": stale_results,
         "matched": len(matches),
     }
 
 
-def sedimentation_candidates(home: Path) -> dict[str, Any]:
+def sedimentation_candidates(home: Path, *, root: Path | None = None) -> dict[str, Any]:
     """Return candidates only; this module has no knowledge writer."""
+    records = load_records(home)
+    superseded = _superseded(records, root, _now().isoformat())
     rows = [
         {
             "experience_id": row["experience_id"],
@@ -435,8 +604,8 @@ def sedimentation_candidates(home: Path) -> dict[str, Any]:
             "evidence_sha256": hashlib.sha256(_canonical(row["evidence"]).encode("utf-8")).hexdigest(),
             "source_summary": row["source_summary"],
         }
-        for row in load_records(home)
-        if row["outcome"] == "verified"
+        for row in records
+        if row["outcome"] == "verified" and row["experience_id"] not in superseded and _result_current(row, root)
     ]
     return {
         "schema": CANDIDATE_SCHEMA,
@@ -448,13 +617,43 @@ def sedimentation_candidates(home: Path) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("list", "candidates"))
+    parser.add_argument("action", choices=("list", "candidates", "record-result"))
     parser.add_argument("--home", type=Path, default=Path.home() / ".sulde/data/kb")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--input-file", type=Path)
     args = parser.parse_args()
+    if args.action == "record-result":
+        try:
+            from engineering_contract import EvaluationBudget
+            from requirement_evidence import receipts, project
+            if args.root is None or args.input_file is None:
+                parser.error("record-result needs --root and --input-file")
+            with args.input_file.open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise ExperienceError("result input exceeds byte bound")
+            supplied = json.loads(raw)
+            if (type(supplied) is not dict or set(supplied) - {"binding", "actions", "recalled", "adoption", "supersedes", "context"}
+                    or type(supplied.get("context")) is not dict or not supplied["context"].get("occurred_at")):
+                raise ExperienceError("bounded result fields and existing occurrence time required")
+            budget = EvaluationBudget(time.monotonic() + 1)
+            history = receipts(args.root, supplied["binding"], budget)
+            definition = next((r["payload"] for r in reversed(history) if r["operation"] == "requirements"), None)
+            if definition is None:
+                raise ExperienceError("persisted requirements required")
+            row = build_result_record(root=args.root, requirement_view=project(args.root, definition, budget, history=history),
+                **{k: v for k, v in supplied.items() if k not in {"binding", "context"}}, **supplied["context"])
+            print(json.dumps(record(args.home.expanduser(), row), ensure_ascii=False, sort_keys=True))
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(json.dumps({"schema": "sulde-experience-result-error-v1", "status": "unavailable",
+                "reason": type(error).__name__, "persisted": "unknown",
+                "recovery": "list-existing-experience-before-any-authorized-retry", "business_authority": False}))
+            return 2
     payload: Any = (
         load_records(args.home.expanduser())
         if args.action == "list"
-        else sedimentation_candidates(args.home.expanduser())
+        else sedimentation_candidates(args.home.expanduser(), root=args.root)
     )
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
     return 0

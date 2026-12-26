@@ -30,6 +30,7 @@ from typing import Any
 
 import impact_prediction as ip
 import incremental_facts as facts
+from guardian_advisory import read_regular_text, write_regular_text
 
 PREDICTION_STORE_FILENAME = "predictions.jsonl"
 
@@ -103,11 +104,10 @@ def load_pending_feedback(
     task_digest = ip.digest(task_id)
     artifact_path = state_dir / f"prediction-feedback-{task_digest}.json"
     registry_path = state_dir / "prediction-feedback-consumed.json"
-    registry_path = state_dir / "prediction-feedback-consumed.json"
     try:
         registry = {"consumed": {}}
         if registry_path.exists():
-            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            registry = json.loads(read_regular_text(registry_path))
         if not artifact_path.exists():
             # R3-closeout 二:工件缺失但登记在案 → 已消费,不重复投递;
             # 工件在且登记在案 → 残留,绑定精确 request 清理(不误删不同请求)。
@@ -119,7 +119,7 @@ def load_pending_feedback(
                 residual = state_dir / f"prediction-feedback-{task_digest}.json"
                 residual.unlink(missing_ok=True)  # 仅清理与登记匹配的残留
             return None, "no pending feedback artifact"
-        artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+        artifact = json.loads(read_regular_text(artifact_path))
         # R3-closeout 二:发送结果不确定的反馈,在获得明确恢复决定前
         # 不再次纳入发送输入;显式恢复(recovered)后才可投递。
         request_id = str(artifact.get("request_id") or "")
@@ -164,14 +164,14 @@ def mark_feedback_recovered(
     registry_path = state_dir / "prediction-feedback-consumed.json"
     registry = {"consumed": {}, "send_unconfirmed": {}, "recovered": {}}
     if registry_path.exists():
-        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        registry = json.loads(read_regular_text(registry_path))
     registry.setdefault("recovered", {})[request_id] = {
         "task_id_sha256": task_digest, "decision": decision, "at": at,
     }
     registry_path.parent.mkdir(parents=True, exist_ok=True)
-    registry_path.write_text(
+    write_regular_text(registry_path,
         json.dumps(registry, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
+    )
     return registry
 
 
@@ -188,22 +188,22 @@ def confirm_feedback_consumed(
     registry_path = state_dir / "prediction-feedback-consumed.json"
     registry = {"consumed": {}}
     if registry_path.exists():
-        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        registry = json.loads(read_regular_text(registry_path))
     registry["consumed"][request_id] = {
         "consumed_at": _now(),
         "consuming_run_id_sha256": ip.digest(consuming_run_id),
         "consuming_session_id_sha256": ip.digest(consuming_session_id),
     }
     registry_path.parent.mkdir(parents=True, exist_ok=True)
-    registry_path.write_text(
+    write_regular_text(registry_path,
         json.dumps(registry, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
+    )
     artifact_path = state_dir / f"prediction-feedback-{task_digest}.json"
     # R3-closeout D2: 只清理与被确认 request 一致的工件;
     # 后来产生的新请求(不同 request)不受旧确认影响。
     if artifact_path.exists():
         try:
-            residual = json.loads(artifact_path.read_text(encoding="utf-8"))
+            residual = json.loads(read_regular_text(artifact_path))
             if residual.get("request_id") == request_id:
                 artifact_path.unlink()
         except (json.JSONDecodeError, OSError):
@@ -374,11 +374,11 @@ def record_completion_feedback(
         artifact_path = state_dir / f"prediction-feedback-{task_digest}.json"
         pending = None
         if artifact_path.exists():
-            pending = json.loads(artifact_path.read_text(encoding="utf-8"))
+            pending = json.loads(read_regular_text(artifact_path))
             if not isinstance(pending, dict) or pending.get("task_id_sha256") != task_digest:
                 raise ValueError("pending feedback identity is invalid; artifact retained")
             registry_path = state_dir / "prediction-feedback-consumed.json"
-            registry = (json.loads(registry_path.read_text(encoding="utf-8"))
+            registry = (json.loads(read_regular_text(registry_path))
                         if registry_path.exists() else {})
             if not isinstance(registry, dict) or any(
                 not isinstance(registry.get(key, {}), dict)
@@ -418,9 +418,9 @@ def record_completion_feedback(
                 "evidence": [f"worktree-delta-vs:{baseline_revision}"],
                 "created_at": _now(),
             }
-            artifact_path.write_text(
+            write_regular_text(artifact_path,
                 json.dumps(artifact, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8")
+            )
             disclosure["feedback_artifact"] = str(artifact_path)
         disclosure["feedback"] = {
             "request_id": request_id,
@@ -433,4 +433,3 @@ def record_completion_feedback(
         # explicit degradation: ordinary work and the correction channel keep
         # working; no forged verified state is produced.
         return {**disclosure, "status": "degraded", "error": str(error)[:300]}
-

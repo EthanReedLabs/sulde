@@ -1,9 +1,5 @@
 # Getting Started (v0.2.0)
 
-This is a historical v0.2.0 walkthrough. For the current source and MIT license,
-start with the [README](../README.md), [host setup](DEVELOPMENT.md), and
-[licensing guide](LICENSING.md).
-
 > Go from "I cloned sulde-cc" to "my first Dev session is running a task-md" in about 10 minutes.
 
 This walkthrough assumes you have Claude Code installed, Python 3.6+ available, and a mobile project (or empty directory) where you want to adopt the methodology.
@@ -13,8 +9,8 @@ This walkthrough assumes you have Claude Code installed, Python 3.6+ available, 
 ## 1. Install the plugin (~ 2 min)
 
 ```sh
-# Historical v0.2.0 (mobile-first, BSL 1.1, Python hooks)
-/plugin marketplace add EthanReedLabs/sulde-cc
+# Latest v0.2.0 (mobile-first, MIT, Python hooks)
+/plugin marketplace add EthanReedLabs/sulde
 /plugin install sulde-cc@sulde-cc
 
 # Python dependency (one time per machine)
@@ -24,8 +20,8 @@ pip install pyyaml>=6.0
 Codex 独立安装或升级使用一体化安装器：
 
 ```sh
-python3 /path/to/sulde-cc-pro/scripts/release/install_codex_plugin.py --dry-run
-python3 /path/to/sulde-cc-pro/scripts/release/install_codex_plugin.py --json
+python3 /path/to/sulde/scripts/release/install_codex_plugin.py --dry-run
+python3 /path/to/sulde/scripts/release/install_codex_plugin.py --json
 ```
 
 它只有在自包含 artifact、插件注册、缓存摘要、稳定 launcher、scheduler generation 和 Intent
@@ -209,7 +205,7 @@ sulde-cc ships three example ADRs (`0001`-`0003`) for mobile-generic anti-patter
 ## What to read next
 
 - [`docs/METHODOLOGY.md`](METHODOLOGY.md) — the 7-layer pyramid + reasoning
-- [`docs/V0.2.0-DESIGN-v2.md`](V0.2.0-DESIGN-v2.md) — hook protocol, schema details, grace mechanics
+- [`docs/dual-runtime-contract.md`](dual-runtime-contract.md) — hook protocol, schema details, grace mechanics
 - `<docs-hub>/00_shared-rules/*` (after `/sulde-init`) — data-sources / verify-build / self-fix-boundary / perf-diagnosis / model-strategy
 - `${CLAUDE_PLUGIN_ROOT}/skills/dev/assign/SKILL.md` + `dev/handoff/SKILL.md` — day-to-day Dev workflow
 
@@ -240,16 +236,51 @@ python3 -c "import yaml"        # verify pyyaml installed (silent = ok; error = 
 
 If project enforcement, KB recall or skill triggers still don't fire, check that `.sulde-config.yaml` exists in your project root or an ancestor. The intent guardian does not require that file; inspect it with `intent-guardian report --workspace /path/to/project`.
 
-如果状态显示 `🔴 接线未同步`，说明插件源码/缓存与共享 KB home 的派生 launcher 不一致：
+如果状态显示 `🔴 接线未同步`，先由 Agent 核对宿主实际配置的命令。
+Claude 的 `settings.json.statusLine` 可能仍引用旧数据目录；裸运行 `claude plugin update` 或刷新全局规则不会自动迁移该条目。推荐使用官方 Claude Code 安装器完成发布前 8-Hook 冒烟、安装、受管 `statusLine` 迁移与快照刷新（双宿主共存时自动保护 Codex 密封启动器）：
 
 ```sh
+python3 /path/to/sulde/scripts/release/install_claude_plugin.py --dry-run
+python3 /path/to/sulde/scripts/release/install_claude_plugin.py --json
+```
+
+也可直接运行当前运行目录中的配置器进行只读检查、迁移与探针验真：
+
+```sh
+# POSIX (macOS / Linux)
+"$HOME/.sulde/data/kb/venv/bin/python" -B /path/to/current/runtime/scripts/kb/configure-statusline.py --inspect --json
+"$HOME/.sulde/data/kb/venv/bin/python" -B /path/to/current/runtime/scripts/kb/configure-statusline.py --install --backup-limit 0
+"$HOME/.sulde/data/kb/venv/bin/python" -B /path/to/current/runtime/scripts/kb/configure-statusline.py --check
+```
+
+```powershell
+# Windows (PowerShell)
+& "$HOME\.sulde\data\kb\venv\Scripts\python.exe" -B "<runtime>\scripts\kb\configure-statusline.py" --inspect --json
+& "$HOME\.sulde\data\kb\venv\Scripts\python.exe" -B "<runtime>\scripts\kb\configure-statusline.py" --install --backup-limit 0
+& "$HOME\.sulde\data\kb\venv\Scripts\python.exe" -B "<runtime>\scripts\kb\configure-statusline.py" --check
+```
+
+只迁移受管 Sulde 状态栏并备份、保留其余设置；自定义状态栏严格保留交由用户决定。
+升级验收必须执行实际配置命令，不能仅验证新版统一入口存在。
+
+如果已确认当前稳定 launcher 自身与发布件不一致，再刷新派生入口：
+
+```sh
+# POSIX / Git Bash（--host claude 也会静默检测并迁移过期的受管 statusLine）
 bash /path/to/current/runtime/scripts/kb/bootstrap.sh --launchers-only --host codex
 ```
 
-该模式只刷新并验证六个 launcher，不创建 venv、不下载模型、不重建索引。
+```powershell
+# Windows (PowerShell，无需 bash 直接刷新)
+& "$HOME\.sulde\data\kb\venv\Scripts\python.exe" -B "<runtime>\scripts\kb\launcher_contract.py" install --source-root "<runtime>"
+```
+
+该模式只刷新并验证七个 launcher（含 `sulde-hygiene`），不创建 venv、不下载模型、不重建索引。
 若摘要错误由 `__pycache__/*.pyc` 引起，附加
 `--repair-generated-bytecode`；它仅在剩余树与 sealed generation 精确一致时清理字节码，
 其他漂移仍保持 fail-closed。
+
+Windows 已退役 `Sulde-Status-Refresh` 定时任务，状态栏快照（`projections/sulde-statusline-v1.json`）有效窗口为 **3 小时**（`MAX_AGE_SECONDS = 10800`）。`install_claude_plugin.py` 会在安装末尾显式刷新一次快照；日常超时后可执行 `sulde-status --json`（或运行当前活动运行根下的 `scripts/kb/sulde-status.py --json`）按需刷新，不拉起脱离会话的后台进程。
 
 **Pre-commit hook blocks `git commit`**
 

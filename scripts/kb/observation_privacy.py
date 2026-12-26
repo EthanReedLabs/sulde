@@ -1,43 +1,30 @@
 #!/usr/bin/env python3
-"""Privacy policy and one-shot export authority for event observation.
+"""Privacy policy and one-shot redacted export control for event observation.
 
-The authoritative event logs are deliberately outside this control plane.
-Privacy modes govern only the derived projection, its cache, and portable
-redacted exports.  A portable export requires a live host approval paired to
-one immutable proposal and is consumed before the output file is published.
+Authoritative domain logs remain outside this control plane and are never
+mutated or deleted by privacy mode transitions. Privacy modes govern only
+derived projections, caches, and explicit redacted exports.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import wraps
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import runpy
+import sys
 import tempfile
 import time
 from typing import Any, Iterator, Mapping, Sequence
-from types import SimpleNamespace
-from functools import wraps
 
-
-_approval = SimpleNamespace(
-    **runpy.run_path(
-        str(Path(__file__).resolve().with_name("approval_invariant.py"))
-    )
-)
-_file_lock = SimpleNamespace(
-    **runpy.run_path(str(Path(__file__).resolve().with_name("file_lock.py")))
-)
-ApprovalInvariantError = _approval.ApprovalInvariantError
-ask_approval = _approval.ask_approval
-decide_approval = _approval.decide_approval
-load_approval_projection = _approval.load_projection
-lock_exclusive_nonblocking = _file_lock.lock_exclusive_nonblocking
-unlock = _file_lock.unlock
+try:
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    from file_lock import lock_exclusive_nonblocking, unlock  # noqa: E402
 
 
 POLICY_SCHEMA = "sulde-observation-privacy-policy-v1"
@@ -45,7 +32,6 @@ PROPOSAL_SCHEMA = "sulde-observation-export-proposal-v1"
 EXPORT_SCHEMA = "sulde-observation-export-v1"
 LEDGER_EVENT_SCHEMA = "sulde-observation-export-event-v1"
 MODES = {"local", "approved-export", "disabled"}
-EXPORT_APPROVAL_KIND = "observation-export"
 MAX_POLICY_BYTES = 64 * 1024
 MAX_PROPOSAL_BYTES = 64 * 1024 * 1024
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -76,7 +62,7 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
-def _contract_digest(path: Path) -> str:
+def _scope_digest(path: Path) -> str:
     try:
         identity = str(path.expanduser().resolve())
     except OSError:
@@ -212,7 +198,7 @@ def privacy_envelope(policy: Mapping[str, Any]) -> dict[str, Any]:
         "policyError": policy.get("error"),
         "observationEnabled": mode != "disabled" and policy.get("healthy") is True,
         "portableExportEnabled": mode == "approved-export" and policy.get("healthy") is True,
-        "portableExportRequiresLiveApproval": True,
+        "portableExportRequiresExplicitProposal": True,
         "authoritativeLogsAffected": False,
     }
     if isinstance(policy.get("cleanup"), dict):
@@ -221,6 +207,20 @@ def privacy_envelope(policy: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _atomic_private_write(path: Path, payload: bytes, *, replace: bool) -> None:
+    if os.name == "nt":
+        import windows_secure_store as store
+
+        parent = store.ensure_private_directory(path.parent)
+        try:
+            try:
+                parent.publish(path.name, payload, replace=replace)
+            except FileExistsError as error:
+                raise ObservationPrivacyError(
+                    f"refusing to overwrite existing file: {path}"
+                ) from error
+        finally:
+            parent.close()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
@@ -228,8 +228,7 @@ def _atomic_private_write(path: Path, payload: bytes, *, replace: bool) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            if os.name != "nt":
-                os.fchmod(handle.fileno(), 0o600)
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -239,7 +238,9 @@ def _atomic_private_write(path: Path, payload: bytes, *, replace: bool) -> None:
             try:
                 os.link(temporary, path)
             except FileExistsError as error:
-                raise ObservationPrivacyError(f"refusing to overwrite existing file: {path}") from error
+                raise ObservationPrivacyError(
+                    f"refusing to overwrite existing file: {path}"
+                ) from error
     finally:
         try:
             temporary.unlink()
@@ -249,7 +250,7 @@ def _atomic_private_write(path: Path, payload: bytes, *, replace: bool) -> None:
 
 @_serialized_privacy_control
 def set_mode(home: Path, mode: str) -> dict[str, Any]:
-    """Persist a mode choice.  Enabling export never grants an export approval."""
+    """Persist a privacy mode choice. Enabling export never writes an export file."""
     if mode not in MODES:
         raise ObservationPrivacyError(f"privacy mode must be one of {sorted(MODES)}")
     path = policy_path(home)
@@ -265,23 +266,6 @@ def set_mode(home: Path, mode: str) -> dict[str, Any]:
     if mode == "disabled":
         policy["cleanup"] = _purge_derived_observation_data(home)
     return policy
-
-
-def _load_contract_identity(contract_path: Path) -> tuple[str, int]:
-    try:
-        value = json.loads(contract_path.read_text(encoding="utf-8", errors="strict"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ObservationPrivacyError(f"cannot read intent contract: {type(error).__name__}") from error
-    if not isinstance(value, dict):
-        raise ObservationPrivacyError("intent contract must be an object")
-    intent_id = str(value.get("intent_id") or "").strip()
-    try:
-        revision = int(value.get("revision") or 0)
-    except (TypeError, ValueError) as error:
-        raise ObservationPrivacyError("intent contract revision is invalid") from error
-    if not intent_id or revision < 1:
-        raise ObservationPrivacyError("intent contract identity is incomplete")
-    return intent_id, revision
 
 
 def _normal_query(
@@ -307,7 +291,9 @@ def _load_proposal_file(path: Path) -> dict[str, Any]:
             raise ObservationPrivacyError("export proposal file is missing or oversized")
         value = json.loads(path.read_text(encoding="utf-8", errors="strict"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ObservationPrivacyError(f"cannot read export proposal: {type(error).__name__}") from error
+        raise ObservationPrivacyError(
+            f"cannot read export proposal: {type(error).__name__}"
+        ) from error
     if not isinstance(value, dict) or value.get("schema") != PROPOSAL_SCHEMA:
         raise ObservationPrivacyError("unsupported export proposal schema")
     digest = str(value.get("proposalDigest") or "")
@@ -328,38 +314,10 @@ def load_export_proposal(home: Path, proposal_digest: str) -> dict[str, Any]:
     return value
 
 
-def _proposal_for_target_hash(home: Path, target_sha256: str) -> dict[str, Any]:
-    root = export_root(home) / "proposals"
-    if not root.is_dir() or not _safe_private_path(home, root):
-        raise ObservationPrivacyError("no readable observation export proposal exists")
-    matches: list[dict[str, Any]] = []
-    for path in sorted(root.glob("*.json")):
-        digest = path.stem
-        if _DIGEST_RE.fullmatch(digest) and _digest(digest) == target_sha256:
-            matches.append(load_export_proposal(home, digest))
-    if len(matches) != 1:
-        raise ObservationPrivacyError("approval does not bind exactly one export proposal")
-    return matches[0]
-
-
-def _open_export_requests(contract_path: Path) -> list[dict[str, Any]]:
-    try:
-        projection = load_approval_projection(contract_path)
-    except (ApprovalInvariantError, OSError, UnicodeError) as error:
-        raise ObservationPrivacyError(f"cannot replay export approvals: {error}") from error
-    return [
-        dict(row)
-        for row in projection["requests"].values()
-        if row["kind"] == EXPORT_APPROVAL_KIND
-        and row["status"] == "asked"
-        and row.get("source") == "observation_export_prepare"
-    ]
-
-
 @_serialized_privacy_control
 def prepare_export(
     home: Path,
-    contract_path: Path,
+    contract_path: Path | None = None,
     *,
     output: Path,
     snapshot: Mapping[str, Any],
@@ -373,8 +331,6 @@ def prepare_export(
     policy = load_policy(home)
     if policy["healthy"] is not True or policy["mode"] != "approved-export":
         raise ObservationPrivacyError("portable export requires approved-export privacy mode")
-    if _open_export_requests(contract_path):
-        raise ObservationPrivacyError("an observation export already awaits a human decision")
     if snapshot.get("privacy", {}).get("mode") != "approved-export":
         raise ObservationPrivacyError("snapshot was not collected under approved-export mode")
     source_revision = str(snapshot.get("sourceRevision") or "")
@@ -405,14 +361,11 @@ def prepare_export(
         )
     except OSError as error:
         raise ObservationPrivacyError("export destination parent is unreadable") from error
-    intent_id, intent_revision = _load_contract_identity(contract_path)
+    scope_ref = contract_path or (home / "advisory" / "export-scope")
     material: dict[str, Any] = {
         "schema": PROPOSAL_SCHEMA,
         "createdAt": _now(),
-        "contractSha256": _contract_digest(contract_path),
-        "contractPath": str(contract_path.expanduser().absolute()),
-        "intentIdSha256": _digest(intent_id),
-        "intentRevision": intent_revision,
+        "scopeSha256": _scope_digest(scope_ref),
         "stateVersion": snapshot.get("stateVersion"),
         "asOfSeq": as_of_seq,
         "sourceRevision": source_revision,
@@ -429,6 +382,8 @@ def prepare_export(
         "destinationSha256": _digest(str(destination)),
         "redactedProjectionOnly": True,
         "networkTransmissionAuthorized": False,
+        "authorizationMode": "agent-confirmation",
+        "humanApprovalObserved": False,
         "frozenSnapshot": {
             "stateVersion": snapshot.get("stateVersion"),
             "asOfSeq": as_of_seq,
@@ -447,27 +402,10 @@ def prepare_export(
     if len(encoded_proposal) > MAX_PROPOSAL_BYTES:
         raise ObservationPrivacyError("export proposal exceeds the local 64 MiB limit")
     _atomic_private_write(path, encoded_proposal, replace=False)
-    try:
-        request = ask_approval(
-            contract_path,
-            intent_id=intent_id,
-            intent_revision=intent_revision,
-            kind=EXPORT_APPROVAL_KIND,
-            target=proposal_digest,
-            provider="unknown",
-            session_id="",
-            source="observation_export_prepare",
-        )
-    except (ApprovalInvariantError, OSError, UnicodeError) as error:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        raise ObservationPrivacyError(f"cannot register export approval question: {error}") from error
     return {
         "schema": "sulde-observation-export-decision-card-v1",
         "proposalDigest": proposal_digest,
-        "requestId": request["request_id"],
+        "requestId": "",
         "privacyMode": "approved-export",
         "scope": {
             "workspaceCount": len(workspaces),
@@ -488,66 +426,14 @@ def prepare_export(
         "excludes": "权威原始日志、原始提示词、原始工具结果、隐藏思维与任何网络发送授权",
         "oneShot": True,
         "decisionSurface": {
-            "codex": {
-                "type": "PermissionRequest",
-                "choices": ["Allow", "Deny"],
-                "textAuthority": False,
-            },
-            "fallbackHosts": {
-                "type": "readable-approve-reject-choice",
-            },
+            "type": "agent-options-card",
+            "choices": ["继续本次操作", "取消本次操作"],
+            "humanApprovalObserved": False,
+            "reuseExistingScope": True,
+            "preferred": "native-host-confirmation",
+            "fallback": "conversation",
         },
     }
-
-
-def decide_current_export(
-    home: Path,
-    contract_path: Path,
-    *,
-    outcome: str,
-    provider: str,
-    session_id: str,
-    actor: str,
-    receipt_id: str,
-) -> dict[str, Any]:
-    if outcome not in {"approved", "rejected"}:
-        raise ObservationPrivacyError("export decision must be approved or rejected")
-    open_requests = _open_export_requests(contract_path)
-    if len(open_requests) != 1:
-        raise ObservationPrivacyError("human decision must match exactly one open export question")
-    proposal = _proposal_for_target_hash(home, open_requests[0]["target_sha256"])
-    if proposal["contractSha256"] != _contract_digest(contract_path):
-        raise ObservationPrivacyError("export proposal belongs to another intent contract")
-    try:
-        decision = decide_approval(
-            contract_path,
-            kind=EXPORT_APPROVAL_KIND,
-            target=proposal["proposalDigest"],
-            outcome=outcome,
-            provider=provider,
-            session_id=session_id,
-            actor=actor,
-            receipt_id=receipt_id,
-        )
-    except (ApprovalInvariantError, OSError, UnicodeError) as error:
-        raise ObservationPrivacyError(f"cannot persist export decision: {error}") from error
-    cleanup = "retained_for_approved_export"
-    if outcome == "rejected":
-        cleanup = _remove_proposal_payload(home, proposal["proposalDigest"])
-    return {"proposal": proposal, "decision": decision, "cleanup": cleanup}
-
-
-def current_export_proposal(home: Path, contract_path: Path) -> dict[str, Any]:
-    """Resolve the one human-readable proposal currently awaiting a decision."""
-    open_requests = _open_export_requests(contract_path)
-    if len(open_requests) != 1:
-        raise ObservationPrivacyError(
-            "human decision must match exactly one open export question"
-        )
-    proposal = _proposal_for_target_hash(home, open_requests[0]["target_sha256"])
-    if proposal["contractSha256"] != _contract_digest(contract_path):
-        raise ObservationPrivacyError("export proposal belongs to another intent contract")
-    return proposal
 
 
 def _remove_proposal_payload(home: Path, proposal_digest: str) -> str:
@@ -567,15 +453,39 @@ def _purge_derived_observation_data(home: Path) -> dict[str, Any]:
     """Delete only rebuildable cache/proposal payloads when observation is disabled."""
     removed = 0
     failed = 0
-    cache = home / "projections" / "event-observer-v1.json"
-    if cache.exists() or cache.is_symlink():
-        if _safe_private_path(home, cache) and cache.is_file():
-            try:
-                cache.unlink()
-                removed += 1
-            except OSError:
+    caches = [home / "projections" / "event-observer-v1.json"]
+    directories = [home / "projections" / "event-summary-v1"]
+    queries = home / "projections" / "event-query-v1"
+    try:
+        if queries.exists() or queries.is_symlink():
+            if not _safe_private_path(home, queries) or not queries.is_dir():
                 failed += 1
-        else:
+            else:
+                directories.extend(queries / str(slot) for slot in range(8))
+    except OSError:
+        failed += 1
+    for directory in directories:
+        try:
+            if directory.exists() or directory.is_symlink():
+                if not _safe_private_path(home, directory) or not directory.is_dir():
+                    failed += 1
+                else:
+                    caches.extend(
+                        path
+                        for path in directory.iterdir()
+                        if re.fullmatch(r"[0-9a-f]{64}\.json", path.name)
+                    )
+        except OSError:
+            failed += 1
+    for cache in caches:
+        try:
+            if cache.exists() or cache.is_symlink():
+                if _safe_private_path(home, cache) and cache.is_file():
+                    cache.unlink()
+                    removed += 1
+                else:
+                    failed += 1
+        except OSError:
             failed += 1
     proposals = export_root(home) / "proposals"
     if proposals.exists() or proposals.is_symlink():
@@ -587,26 +497,9 @@ def _purge_derived_observation_data(home: Path) -> dict[str, Any]:
                     failed += 1
                     continue
                 try:
-                    proposal = _load_proposal_file(path)
-                    contract_path = Path(str(proposal.get("contractPath") or ""))
-                    if _contract_digest(contract_path) == proposal["contractSha256"]:
-                        try:
-                            decide_approval(
-                                contract_path,
-                                kind=EXPORT_APPROVAL_KIND,
-                                target=proposal["proposalDigest"],
-                                outcome="cancelled",
-                                provider="unknown",
-                                session_id="",
-                                actor="observation-privacy-disabled",
-                            )
-                        except (ApprovalInvariantError, OSError, UnicodeError):
-                            # Already-decided approval needs no second decision;
-                            # deleting the frozen payload still revokes execution.
-                            pass
                     path.unlink()
                     removed += 1
-                except (OSError, ObservationPrivacyError):
+                except OSError:
                     failed += 1
     return {
         "status": "completed" if failed == 0 else "incomplete",
@@ -640,79 +533,6 @@ def _ledger_lock(home: Path, *, timeout: float = 3.0) -> Iterator[None]:
             unlock(handle)
 
 
-@contextmanager
-def _intent_contract_lock(
-    home: Path,
-    contract_path: Path,
-    *,
-    timeout: float = 3.0,
-) -> Iterator[None]:
-    del home  # Intent contracts may legitimately live in a managed L3 worktree.
-    contract_path = contract_path.expanduser().absolute()
-    lock_path = contract_path.with_name(f".{contract_path.name}.lock")
-    if (
-        contract_path.is_symlink()
-        or not contract_path.is_file()
-        or lock_path.is_symlink()
-    ):
-        raise ObservationPrivacyError("intent contract or lock path is unsafe")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        while True:
-            try:
-                lock_exclusive_nonblocking(handle)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise ObservationPrivacyError("intent contract lock is busy")
-                time.sleep(0.01)
-        try:
-            yield
-        finally:
-            unlock(handle)
-
-
-def _consume_export_receipt(
-    home: Path,
-    contract_path: Path,
-    proposal_digest: str,
-    approval: Mapping[str, Any],
-) -> None:
-    """Spend the live prompt receipt when the approved export starts."""
-    with _intent_contract_lock(home, contract_path):
-        try:
-            contract = json.loads(contract_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise ObservationPrivacyError(
-                f"cannot consume export receipt: {type(error).__name__}"
-            ) from error
-        runtime = contract.get("runtime") if isinstance(contract, dict) else None
-        receipts = runtime.get("approval_receipts") if isinstance(runtime, dict) else None
-        if not isinstance(receipts, list):
-            raise ObservationPrivacyError("intent contract has no approval receipts")
-        matches = [
-            row
-            for row in receipts
-            if isinstance(row, dict)
-            and row.get("action") == "approve-observation-export"
-            and row.get("target") == proposal_digest
-            and isinstance(row.get("receipt_id"), str)
-            and _digest(row["receipt_id"]) == approval.get("receipt_sha256")
-        ]
-        if len(matches) != 1:
-            raise ObservationPrivacyError("export approval has no unique live receipt")
-        receipt = matches[0]
-        if receipt.get("consumed_at"):
-            raise ObservationPrivacyError("export approval receipt was already consumed")
-        receipt["consumed_at"] = _now()
-        receipt["consumed_by"] = "observation-export-executor"
-        payload = (
-            json.dumps(contract, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        ).encode("utf-8")
-        _atomic_private_write(contract_path, payload, replace=True)
-
-
 def _read_ledger(home: Path) -> list[dict[str, Any]]:
     path = export_ledger_path(home)
     if not path.is_file():
@@ -725,7 +545,9 @@ def _read_ledger(home: Path) -> list[dict[str, Any]]:
             raise ObservationPrivacyError("export ledger has an incomplete tail")
         rows = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ObservationPrivacyError(f"cannot replay export ledger: {type(error).__name__}") from error
+        raise ObservationPrivacyError(
+            f"cannot replay export ledger: {type(error).__name__}"
+        ) from error
     for sequence, row in enumerate(rows, 1):
         if (
             not isinstance(row, dict)
@@ -738,7 +560,11 @@ def _read_ledger(home: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _append_ledger_locked(home: Path, rows: list[dict[str, Any]], spec: Mapping[str, Any]) -> dict[str, Any]:
+def _append_ledger_locked(
+    home: Path,
+    rows: list[dict[str, Any]],
+    spec: Mapping[str, Any],
+) -> dict[str, Any]:
     path = export_ledger_path(home)
     row = {
         "schema": LEDGER_EVENT_SCHEMA,
@@ -757,96 +583,7 @@ def _append_ledger_locked(home: Path, rows: list[dict[str, Any]], spec: Mapping[
     return row
 
 
-def _approved_request(contract_path: Path, proposal_digest: str) -> dict[str, Any]:
-    try:
-        projection = load_approval_projection(contract_path)
-    except (ApprovalInvariantError, OSError, UnicodeError) as error:
-        raise ObservationPrivacyError(f"cannot replay export approval: {error}") from error
-    target_sha256 = _digest(proposal_digest)
-    matches = [
-        dict(row)
-        for row in projection["requests"].values()
-        if row["kind"] == EXPORT_APPROVAL_KIND
-        and row["target_sha256"] == target_sha256
-        and row.get("source") in {
-            "observation_export_prepare",
-            "session_start_restore",
-            "user_prompt_restore",
-        }
-        and row["status"] == "decided"
-        and row["outcome"] == "approved"
-    ]
-    if len(matches) != 1:
-        raise ObservationPrivacyError("export has no unique approved decision")
-    request = matches[0]
-    provider = str(request.get("decision_provider") or "")
-    expected_actor = (
-        "permission-request:codex"
-        if provider == "codex"
-        else f"user-prompt:{provider}"
-    )
-    expected_channel = (
-        "codex-native-permission" if provider == "codex" else "user-prompt"
-    )
-    expected_event = "permission_request" if provider == "codex" else "user_prompt_submit"
-    if (
-        provider not in {"claude", "codex"}
-        or request.get("decision_actor") != expected_actor
-        or not str(request.get("decision_lane_sha256") or "")
-        or not _DIGEST_RE.fullmatch(str(request.get("receipt_sha256") or ""))
-    ):
-        raise ObservationPrivacyError("export approval lacks live host prompt evidence")
-    try:
-        contract = json.loads(
-            contract_path.read_text(encoding="utf-8", errors="strict")
-        )
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ObservationPrivacyError(
-            f"cannot verify live export receipt: {type(error).__name__}"
-        ) from error
-    runtime = contract.get("runtime") if isinstance(contract, dict) else None
-    receipts = runtime.get("approval_receipts") if isinstance(runtime, dict) else None
-    observations = runtime.get("host_observations") if isinstance(runtime, dict) else None
-    if not isinstance(receipts, list) or not isinstance(observations, list):
-        raise ObservationPrivacyError("intent contract has no live approval evidence")
-    receipt_matches = [
-        row
-        for row in receipts
-        if isinstance(row, dict)
-        and row.get("action") == "approve-observation-export"
-        and row.get("target") == proposal_digest
-        and row.get("provider") == provider
-        and row.get("actor") == expected_actor
-        and row.get("channel") == expected_channel
-        and row.get("observation_source") == "live_host_hook"
-        and isinstance(row.get("receipt_id"), str)
-        and _digest(row["receipt_id"]) == request["receipt_sha256"]
-    ]
-    if len(receipt_matches) != 1:
-        raise ObservationPrivacyError("export approval has no unique live receipt")
-    receipt = receipt_matches[0]
-    observation_matches = [
-        row
-        for row in observations
-        if isinstance(row, dict)
-        and row.get("event") == expected_event
-        and row.get("provider") == provider
-        and row.get("session_id") == receipt.get("session_id")
-        and row.get("source") == "live_host_hook"
-        and row.get("status") == "control_recorded"
-        and row.get("control_action") == "approve-observation-export"
-        and row.get("control_target") == proposal_digest
-        and row.get("receipt_id") == receipt.get("receipt_id")
-    ]
-    if len(observation_matches) != 1:
-        raise ObservationPrivacyError("export approval has no matching live host observation")
-    return request
-
-
-def _export_payload(
-    proposal: Mapping[str, Any],
-    approval: Mapping[str, Any],
-) -> dict[str, Any]:
+def _export_payload(proposal: Mapping[str, Any]) -> dict[str, Any]:
     snapshot = proposal.get("frozenSnapshot")
     if not isinstance(snapshot, dict):
         raise ObservationPrivacyError("export proposal has no frozen snapshot")
@@ -875,8 +612,9 @@ def _export_payload(
         "privacy": {
             "mode": "approved-export",
             "redactedProjectionOnly": True,
-            "oneShotApprovalConsumed": True,
-            "approvalRequestSha256": _digest(approval["request_id"]),
+            "oneShotProposalConsumed": True,
+            "confirmationProtocol": "agent-options-card",
+            "humanApprovalObserved": False,
             "networkTransmissionAuthorized": False,
             "authoritativeLogsAffected": False,
         },
@@ -886,14 +624,14 @@ def _export_payload(
 @_serialized_privacy_control
 def export_approved(
     home: Path,
-    contract_path: Path,
+    contract_path: Path | None,
     proposal_digest: str,
 ) -> dict[str, Any]:
-    """Consume one live approval and atomically publish one redacted file."""
+    """Consume one frozen proposal and atomically publish one redacted file."""
+    del contract_path
     policy = load_policy(home)
     if policy["healthy"] is not True or policy["mode"] != "approved-export":
         raise ObservationPrivacyError("privacy mode no longer permits portable export")
-    approval = _approved_request(contract_path, proposal_digest)
     try:
         proposal = load_export_proposal(home, proposal_digest)
     except ObservationPrivacyError as error:
@@ -901,11 +639,9 @@ def export_approved(
             rows = _read_ledger(home)
         if any(row["proposalDigest"] == proposal_digest for row in rows):
             raise ObservationPrivacyError(
-                "one-shot export approval was already consumed"
+                "one-shot export proposal was already consumed"
             ) from error
         raise
-    if proposal["contractSha256"] != _contract_digest(contract_path):
-        raise ObservationPrivacyError("export proposal belongs to another intent contract")
     snapshot = proposal.get("frozenSnapshot")
     if not isinstance(snapshot, dict):
         raise ObservationPrivacyError("export proposal has no frozen snapshot")
@@ -929,22 +665,17 @@ def export_approved(
         raise ObservationPrivacyError("export destination binding is invalid")
     try:
         if destination.parent.resolve(strict=True) != destination.parent:
-            raise ObservationPrivacyError("export destination parent changed after approval")
+            raise ObservationPrivacyError("export destination parent changed after proposal")
     except OSError as error:
-        raise ObservationPrivacyError("export destination parent is no longer available") from error
-    payload = _canonical(_export_payload(proposal, approval)) + b"\n"
-
-    _consume_export_receipt(
-        home,
-        contract_path,
-        proposal_digest,
-        approval,
-    )
+        raise ObservationPrivacyError(
+            "export destination parent is no longer available"
+        ) from error
+    payload = _canonical(_export_payload(proposal)) + b"\n"
 
     with _ledger_lock(home):
         rows = _read_ledger(home)
         if any(row["proposalDigest"] == proposal_digest for row in rows):
-            raise ObservationPrivacyError("one-shot export approval was already consumed")
+            raise ObservationPrivacyError("one-shot export proposal was already consumed")
         _append_ledger_locked(
             home,
             rows,
@@ -953,7 +684,7 @@ def export_approved(
                 "state": "reserved",
                 "destinationSha256": proposal["destinationSha256"],
                 "payloadSha256": _digest(payload),
-                "approvalRequestSha256": _digest(approval["request_id"]),
+                "confirmationProtocol": "agent-options-card",
             },
         )
     try:
@@ -972,7 +703,9 @@ def export_approved(
                 },
             )
         _remove_proposal_payload(home, proposal_digest)
-        raise ObservationPrivacyError(f"export write failed after approval was consumed: {type(error).__name__}") from error
+        raise ObservationPrivacyError(
+            f"export write failed after proposal was consumed: {type(error).__name__}"
+        ) from error
     with _ledger_lock(home):
         rows = _read_ledger(home)
         _append_ledger_locked(
@@ -997,3 +730,21 @@ def export_approved(
         "networkTransmissionAuthorized": False,
         "proposalCleanup": proposal_cleanup,
     }
+
+
+def prepare_advisory_export(
+    home: Path,
+    contract_path: Path | None = None,
+    **kwargs,
+) -> dict[str, Any]:
+    """Prepare a redacted export proposal for explicit confirmation."""
+    return prepare_export(home, contract_path, **kwargs)
+
+
+def export_advisory(
+    home: Path,
+    contract_path: Path | None,
+    proposal_digest: str,
+) -> dict[str, Any]:
+    """Execute a frozen one-shot redacted export proposal."""
+    return export_approved(home, contract_path, proposal_digest)

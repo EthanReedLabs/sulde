@@ -352,7 +352,7 @@ class DurableReportPreflightTests(unittest.TestCase):
             ["git", "init", "-q"], cwd=worktree, check=True, capture_output=True
         )
         subprocess.run(
-            ["git", "config", "user.email", "r1@example.invalid"],
+            ["git", "config", "user.email", "r1@example.com"],
             cwd=worktree, check=True, capture_output=True,
         )
         subprocess.run(
@@ -418,6 +418,10 @@ class DurableReportPreflightTests(unittest.TestCase):
         environment = os.environ.copy()
         environment.pop("SULDE_TEST_MODE", None)
         environment["SULDE_AGENT_PROVIDER"] = "codex"
+        provider = worktree / "fixture-codex"
+        provider.write_text("#!/bin/sh\nexit 67\n", encoding="utf-8")
+        provider.chmod(0o755)
+        environment["SULDE_CODEX_EXE"] = str(provider)
         completed = subprocess.run(
             [
                 sys.executable,
@@ -490,29 +494,16 @@ class DurableReportPreflightTests(unittest.TestCase):
         completed, worktree = self._run_production(
             ["guardian-program/reports/one.md"], slug="dur-ok"
         )
-        # The durable-report preflight passes; the run then proceeds to the
-        # production provider gates (no installed native authority in the
-        # test host), which is a *different*, later failure.
-        self.assertNotIn(
-            "task must own exactly one supported program durable report",
-            completed.stderr,
-        )
-        self.assertNotIn(
-            "durable report authority drifted", completed.stderr
-        )
-        # The durable-report preflight passed; the run proceeds to the
-        # production provider gates, whose failure message differs between a
-        # developer host (no installed authority) and the isolated runner
-        # (no deployment descriptor). Either proves the gate order.
-        self.assertTrue(
-            "not from the installed generation" in completed.stderr
-            or "installed deployment descriptor is unavailable" in completed.stderr,
-            completed.stderr,
-        )
-        self.assertFalse(
-            (worktree / ".codex-agent/dur-ok.run.jsonl").is_file(),
-            "still pre-provider: no model process was ever launched",
-        )
+        self.assertNotIn("task must own exactly one supported program durable report", completed.stderr)
+        self.assertNotIn("durable report authority drifted", completed.stderr)
+        ledger = worktree / ".codex-agent/dur-ok.run.jsonl"
+        self.assertTrue(ledger.is_file(), completed.stdout + completed.stderr)
+        rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+        results = [row for row in rows if row.get("type") == "execution.result"]
+        self.assertEqual(len(results), 1, rows)
+        self.assertEqual(results[0]["returncode"], 67, completed.stdout + completed.stderr)
+        self.assertNotEqual(completed.returncode, 0)
+
 
 
 class PreflightProbeSafetyTests(unittest.TestCase):

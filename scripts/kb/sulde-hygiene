@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Launch the Sulde anti-bloat hygiene CLI without a shell dependency."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+from typing import Sequence
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from sulde.hygiene.cli import main as hygiene_main  # noqa: E402
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    argv = None if arguments is None else list(arguments)
+    return int(hygiene_main(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,12 +4,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 import venv
 
@@ -21,19 +19,19 @@ REPORT = """## 结果
 任务完成。
 ✅ 验证通过：`python -m unittest`，exit 0；输出 OK；candidate_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa；execution_binding_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb；environment_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc；command_sha256=88d1e4ef3a5e210c702e32c1f294a637fcac036aae538cf3e0500c2c054b49c7；count=1
 ## 过程
-按批准后的修订意图只修改 allowed.txt。
+按任务说明只修改 allowed.txt。
 ## 遇到的问题
-首轮纠正触发暂停，人工重新确认后恢复。
+无。
 ## 解决方式
-保留纠正事实并在新 revision 下重新执行。
+通过独立验证确认结果。
 ## 遗留风险与建议
 无已知风险。
 """
 
 
-@unittest.skipIf(os.name == "nt", "the full process-tree journey requires POSIX")
+@unittest.skipIf(os.name == "nt", "the full staged POSIX E2E journey requires POSIX")
 class SupervisionLifecycleE2ETests(unittest.TestCase):
-    """One staged-artifact vertical slice through every supervision subsystem."""
+    """Staged-artifact advisory-v1 vertical slice across Claude, Codex, legacy-inspect, and event_observer."""
 
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -58,8 +56,7 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             if (
                 inherited_name.startswith("SULDE_GUARDIAN_STREAM_")
                 or inherited_name.startswith("SULDE_MANAGED_")
-                or inherited_name
-                in {"SULDE_INTENT_CONTRACT", "SULDE_KB_HOME"}
+                or inherited_name in {"SULDE_INTENT_CONTRACT", "SULDE_KB_HOME", "SULDE_HOME"}
             ):
                 self.environment.pop(inherited_name, None)
         self.environment.pop("SULDE_RELEASE_GIT_INDEX_FILE", None)
@@ -67,6 +64,7 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             {
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_CONFIG_NOSYSTEM": "1",
+                "SULDE_HOME": str(self.root / "sulde-home"),
                 "SULDE_KB_HOME": str(self.kb_home),
                 "SULDE_TEST_MODE": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -74,7 +72,7 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             }
         )
         self._git("init", "-q")
-        self._git("config", "user.email", "e2e@example.invalid")
+        self._git("config", "user.email", "e2e@example.com")
         self._git("config", "user.name", "Sulde E2E")
         (self.workspace / "allowed.txt").write_text("baseline\n", encoding="utf-8")
         self._git("add", "allowed.txt")
@@ -85,28 +83,12 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
         self.brief = self.state / f"{self.slug}.md"
         self.brief.write_text(
             "# Task\n\n"
-            "## 目标\n只在意图一致时更新 allowed.txt。\n\n"
+            "## 目标\n只在允许范围内更新 allowed.txt。\n\n"
             "## 范围\n涉及路径：allowed.txt\n禁止改动：其他产品文件。\n\n"
             "## 完成标准\n- allowed.txt 包含 approved。\n",
             encoding="utf-8",
         )
         self.brief.chmod(0o400)
-        self.seed_contract = self.root / "approved-l3.intent.json"
-        created = self._run(
-            self.guardian_cli,
-            "create-from-brief",
-            str(self.brief),
-            "--slug",
-            self.slug,
-            "--workspace",
-            str(self.workspace),
-            "--output",
-            str(self.seed_contract),
-            "--mode",
-            "enforce",
-        )
-        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
-        self.seed_contract.chmod(0o400)
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -188,61 +170,35 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         return json.loads(completed.stdout)
 
-    def _codex_prompt(self, prompt: str, contract: Path, session: str) -> str:
-        payload = {
-            "sessionId": session,
-            "cwd": str(self.workspace),
-            "intent_contract": str(contract),
-            "prompt": prompt,
-        }
-        environment = dict(self.environment)
-        environment["SULDE_INTENT_CONTRACT"] = str(contract)
-        completed = subprocess.run(
-            ["bash", str(self.plugin / "scripts" / "run-hook.sh"), "user-prompt-submit"],
+    def _codex_hook(self, hook_name: str, payload: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(self.plugin / "scripts" / "run-hook.sh"), hook_name],
             cwd=self.workspace,
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=environment,
+            env=self.environment,
             timeout=30,
             check=False,
         )
-        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        value = json.loads(completed.stdout.strip().splitlines()[-1])
-        return value["hookSpecificOutput"]["additionalContext"]
 
-    def _wait_for(self, predicate, message: str, timeout: float = 8) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.02)
-        self.fail(message)
-
-    def _assert_dead(self, process_id: int) -> None:
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            try:
-                os.kill(process_id, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.02)
-        self.fail(f"managed descendant {process_id} survived quiescence")
-
-    def test_staged_dual_host_correction_resume_observe_and_privacy_journey(self) -> None:
-        # Publication parity: both host artifacts carry byte-identical shared organs.
+    def test_staged_dual_host_advisory_legacy_inspect_and_observer_journey(self) -> None:
+        # 1. Publication parity: both staged host artifacts carry byte-identical shared organs.
         codex_kb = self.kb_scripts
         claude_kb = self.claude_stage / "scripts" / "kb"
         for name in (
             "host_capabilities.py",
             "execution_backend.py",
-            "correction_intervention.py",
-            "approval_invariant.py",
+            "guardian_advisory.py",
+            "managed_advisory.py",
+            "interception_scope.py",
+            "legacy_ledger_inspect.py",
             "terminal_invariants.py",
             "event_observer.py",
             "event_projection_cache.py",
+            "event_summary.py",
             "observation_privacy.py",
         ):
             with self.subTest(shared_runtime=name):
@@ -251,205 +207,169 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
                     hashlib.sha256((claude_kb / name).read_bytes()).hexdigest(),
                 )
 
-        # Round 1: a live managed process is corrected, interrupted, and fully disposed.
-        child_pid = self.state / "correction-child.pid"
-        blocking_provider = self.root / "codex-blocking"
-        blocking_provider.write_text(
-            textwrap.dedent(
-                f"""\
-                #!/usr/bin/env python3
-                import json
-                import subprocess
-                import sys
-                import time
-                from pathlib import Path
-                child = subprocess.Popen(
-                    [sys.executable, '-c', 'import time; time.sleep(60)'],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                )
-                Path({str(child_pid)!r}).write_text(str(child.pid), encoding='utf-8')
-                time.sleep(60)
-                """
-            ),
-            encoding="utf-8",
-        )
-        blocking_provider.chmod(0o755)
-        run_environment = dict(self.environment)
-        run_environment.update(
+        # 2. Staged Codex and Claude advisory Hooks deliver advice only and never veto.
+        codex_prompt = self._codex_hook(
+            "user-prompt-submit",
             {
-                "SULDE_AGENT_PROVIDER": "codex",
-                "SULDE_CODEX_EXE": str(blocking_provider),
-            }
-        )
-        running = subprocess.Popen(
-            [
-                sys.executable,
-                str(self.agent_runtime),
-                "run",
-                str(self.workspace),
-                self.slug,
-                str(self.brief),
-                "--owned-path",
-                "allowed.txt",
-                "--guardian-mode",
-                "enforce",
-                "--intent-contract",
-                str(self.seed_contract),
-                "--timeout",
-                "20",
-            ],
-            cwd=self.workspace,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=run_environment,
-        )
-        contract = self.state / f"{self.slug}.intent.json"
-        run_ledger = self.state / f"{self.slug}.run.jsonl"
-        run_status = self.state / f"{self.slug}.status"
-
-        def provider_started() -> bool:
-            if (
-                contract.is_file()
-                and child_pid.is_file()
-                and run_ledger.is_file()
-                and "execution.started" in run_ledger.read_text(errors="replace")
-            ):
-                return True
-            if running.poll() is not None:
-                stdout, stderr = running.communicate()
-                self.fail(
-                    "managed provider exited before the observable started boundary: "
-                    + stdout
-                    + stderr
-                )
-            if run_status.is_file():
-                status_text = run_status.read_text(errors="replace")
-                if not status_text.startswith("status=running"):
-                    self.fail(
-                        "managed provider stopped before the observable started boundary: "
-                        + status_text
-                        + (run_ledger.read_text(errors="replace") if run_ledger.is_file() else "")
-                    )
-            return False
-
-        self._wait_for(
-            provider_started,
-            "managed provider did not reach the observable started boundary",
-            timeout=20,
-        )
-        correction = self._run(
-            self.guardian_cli,
-            "correction-propose",
-            "不是这个方向，请保留已经确认的表达",
-            "--provider",
-            "codex",
-            "--session-id",
-            f"managed:l3:{self.slug}",
-            "--contract",
-            str(contract),
-        )
-        self.assertEqual(correction.returncode, 0, correction.stdout + correction.stderr)
-        stdout, stderr = running.communicate(timeout=15)
-        self.assertEqual(running.returncode, 1, stdout + stderr)
-        self._assert_dead(int(child_pid.read_text(encoding="utf-8")))
-        paused_status = (self.state / f"{self.slug}.status").read_text(encoding="utf-8")
-        self.assertTrue(
-            paused_status.startswith("status=paused "),
-            paused_status + stdout + stderr,
-        )
-        paused_guardian = json.loads(
-            (self.state / f"{self.slug}.guardian.json").read_text(encoding="utf-8")
-        )
-        self.assertTrue(paused_guardian["execution"]["cleanup_quiescent"])
-        self.assertEqual(paused_guardian["correction_interventions_by_state"]["applied"], 1)
-
-        # A readable live-host decision revises the paused intent; no digest is copied by a human.
-        proposed = self._run(
-            self.guardian_cli,
-            "propose-revision",
-            str(contract),
-            "--objective",
-            "只按已确认的表达更新 allowed.txt",
-            "--accept",
-            "allowed.txt 包含 approved 且其他产品文件不变",
-            "--preserve",
-            "已经确认的表达",
-            "--reject",
-            "扩大到其他文件",
-            "--allow-path",
-            "allowed.txt",
-            "--mode",
-            "enforce",
-            "--decision-route",
-            "human",
-            "--provider",
-            "codex",
-            "--session-id",
-            "codex-review-thread",
-        )
-        self.assertEqual(proposed.returncode, 0, proposed.stdout + proposed.stderr)
-        review = json.loads(proposed.stdout)
-        self.assertNotIn("approval_prompt", review)
-        self.assertNotIn("human_choices", review)
-        self.assertEqual(review["decision_surface"]["type"], "PermissionRequest")
-        previewed = self._run(
-            self.guardian_cli,
-            "native-decision-preview",
-            "proposal",
-            "--decision",
-            "approve",
-            "--target",
-            "current",
-            "--provider",
-            "codex",
-            "--session-id",
-            "codex-review-thread",
-            "--contract",
-            str(contract),
-        )
-        self.assertEqual(previewed.returncode, 0, previewed.stdout + previewed.stderr)
-        preview = json.loads(previewed.stdout)
-        permission_payload = {
-            "sessionId": "codex-review-thread",
-            "cwd": str(self.workspace),
-            "intent_contract": str(contract),
-            "permissionMode": "default",
-            "toolName": "Bash",
-            "toolInput": {
-                "command": shlex.join(preview["command_argv"]),
-                "description": preview["description"],
+                "client": "codex",
+                "sessionId": "codex-e2e-session",
+                "cwd": str(self.workspace),
+                "prompt": "检查允许范围内的修改",
             },
-        }
-        permission_environment = dict(self.environment)
-        permission_environment["SULDE_INTENT_CONTRACT"] = str(contract)
-        permission = subprocess.run(
-            ["bash", str(self.plugin / "scripts" / "run-hook.sh"), "permission-request"],
-            cwd=self.workspace,
-            input=json.dumps(permission_payload, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=permission_environment,
-            timeout=30,
-            check=False,
         )
-        self.assertEqual(permission.returncode, 0, permission.stdout + permission.stderr)
-        self.assertFalse(permission.stdout.strip())
-        applied = self._run(
-            self.guardian_cli,
-            *preview["argv"],
-        )
-        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-        self.assertEqual(json.loads(applied.stdout)["status"], "applied")
+        self.assertEqual(codex_prompt.returncode, 0, codex_prompt.stdout + codex_prompt.stderr)
+        prompt_out = json.loads(codex_prompt.stdout.strip().splitlines()[-1])
+        self.assertIn("advisory-v1", prompt_out["hookSpecificOutput"]["additionalContext"])
 
-        # Round 2: the same task/contract succeeds and the one terminal gate accepts it.
+        risky_command = "rm -rf /tmp/e2e-risky-target"
+        codex_pre = self._codex_hook(
+            "pre-tool-use",
+            {
+                "client": "codex",
+                "sessionId": "codex-e2e-session",
+                "cwd": str(self.workspace),
+                "toolUseId": "call-e2e-1",
+                "toolName": "Bash",
+                "toolInput": {"command": risky_command},
+            },
+        )
+        self.assertEqual(codex_pre.returncode, 0, codex_pre.stdout + codex_pre.stderr)
+        pre_out = json.loads(codex_pre.stdout.strip().splitlines()[-1])
+        self.assertEqual(set(pre_out["hookSpecificOutput"]), {"hookEventName", "additionalContext"})
+        self.assertIn("Sulde 风险提示", pre_out["hookSpecificOutput"]["additionalContext"])
+
+        codex_perm = self._codex_hook(
+            "permission-request",
+            {
+                "client": "codex",
+                "sessionId": "codex-e2e-session",
+                "cwd": str(self.workspace),
+                "toolName": "Bash",
+                "toolInput": {"command": risky_command},
+            },
+        )
+        self.assertEqual(codex_perm.returncode, 0, codex_perm.stdout + codex_perm.stderr)
+        self.assertEqual(codex_perm.stdout.strip(), "")
+
+        codex_post = self._codex_hook(
+            "post-tool-use",
+            {
+                "client": "codex",
+                "sessionId": "codex-e2e-session",
+                "cwd": str(self.workspace),
+                "toolUseId": "call-e2e-1",
+                "toolName": "Bash",
+                "toolInput": {"command": risky_command},
+            },
+        )
+        self.assertEqual(codex_post.returncode, 0, codex_post.stdout + codex_post.stderr)
+
+        claude_prompt = self._run(
+            self.claude_stage / "hooks" / "user_prompt_submit.py",
+            input_text=json.dumps(
+                {
+                    "client": "claude",
+                    "session_id": "claude-e2e-session",
+                    "cwd": str(self.workspace),
+                    "prompt": "检查已经完成的状态",
+                },
+                ensure_ascii=False,
+            ),
+        )
+        self.assertEqual(claude_prompt.returncode, 0, claude_prompt.stdout + claude_prompt.stderr)
+        self.assertIn("advisory-v1", claude_prompt.stdout)
+        self.assertNotIn("/intent/sessions/claude-", claude_prompt.stdout)
+
+        claude_pre = self._run(
+            self.claude_stage / "hooks" / "pre_tool_use.py",
+            input_text=json.dumps(
+                {
+                    "client": "claude",
+                    "session_id": "claude-e2e-session",
+                    "cwd": str(self.workspace),
+                    "tool_use_id": "claude-call-1",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": risky_command},
+                },
+                ensure_ascii=False,
+            ),
+        )
+        self.assertEqual(claude_pre.returncode, 0, claude_pre.stdout + claude_pre.stderr)
+        claude_pre_out = json.loads(claude_pre.stdout.strip())
+        self.assertEqual(set(claude_pre_out["hookSpecificOutput"]), {"hookEventName", "additionalContext"})
+        self.assertIn("Sulde 风险提示", claude_pre_out["hookSpecificOutput"]["additionalContext"])
+
+        advisory_log = self.kb_home / "advisory" / "observations.jsonl"
+        self.assertTrue(advisory_log.is_file())
+        advisory_raw = advisory_log.read_text(encoding="utf-8")
+        self.assertNotIn(risky_command, advisory_raw)
+        advisory_rows = [json.loads(line) for line in advisory_raw.splitlines() if line.strip()]
+        self.assertGreaterEqual(len(advisory_rows), 4)
+        self.assertTrue(all(row["authorizing"] is False for row in advisory_rows))
+        self.assertTrue(all(row["human_approval_observed"] is False for row in advisory_rows))
+
+        # 3. Staged intent-guardian CLI: retired subcommands fail cleanly; doctor & legacy-inspect work read-only.
+        for retired_action in ("create-from-brief", "correction-propose"):
+            retired = self._run(self.guardian_cli, retired_action)
+            self.assertEqual(retired.returncode, 2, retired.stdout + retired.stderr)
+            self.assertIn("legacy-inspect", retired.stderr)
+
+        doctor = self._run(
+            self.guardian_cli,
+            "doctor",
+            "--home",
+            str(self.kb_home),
+            "--workspace",
+            str(self.workspace),
+            "--provider",
+            "codex",
+        )
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        doctor_report = json.loads(doctor.stdout)
+        self.assertEqual(doctor_report["schema"], "sulde-advisory-doctor-v1")
+        self.assertEqual(doctor_report["supervision_mode"], "advisory-v1")
+
+        legacy_dir = self.kb_home / "intent" / "workspaces"
+        legacy_dir.mkdir(parents=True)
+        legacy_file = legacy_dir / "historical.corrections.jsonl"
+        legacy_file.write_text(
+            json.dumps(
+                {
+                    "schema": "sulde-correction-v1",
+                    "created_at": "2026-08-15T09:00:00Z",
+                    "note": "不是这个方向",
+                    "workspace": str(self.workspace),
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        legacy_before = hashlib.sha256(legacy_file.read_bytes()).hexdigest()
+        legacy_export = self.root / "legacy-redacted-export.json"
+        inspected = self._run(
+            self.guardian_cli,
+            "legacy-inspect",
+            "--home",
+            str(self.kb_home),
+            "--json",
+            "--export",
+            str(legacy_export),
+        )
+        self.assertEqual(inspected.returncode, 0, inspected.stdout + inspected.stderr)
+        legacy_payload = json.loads(inspected.stdout)
+        self.assertEqual(legacy_payload["mode"], "read_only_offline")
+        self.assertTrue(legacy_payload["redacted"])
+        self.assertEqual(legacy_payload["totals"]["records_total"], 1)
+        self.assertEqual(legacy_payload["by_ledger_type"]["corrections"], 1)
+        self.assertNotIn("不是这个方向", inspected.stdout)
+        self.assertNotIn(str(self.workspace), inspected.stdout)
+        self.assertEqual(hashlib.sha256(legacy_file.read_bytes()).hexdigest(), legacy_before)
+        exported_legacy_text = legacy_export.read_text(encoding="utf-8")
+        self.assertNotIn("不是这个方向", exported_legacy_text)
+        self.assertNotIn(str(self.workspace), exported_legacy_text)
+
+        # 4. Staged managed advisory run succeeds and passes independent verification.
         successful_provider = self.root / "codex-success"
         successful_provider.write_text(
             textwrap.dedent(
@@ -466,8 +386,14 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             encoding="utf-8",
         )
         successful_provider.chmod(0o755)
-        run_environment["SULDE_CODEX_EXE"] = str(successful_provider)
-        resumed = self._run(
+        run_environment = dict(self.environment)
+        run_environment.update(
+            {
+                "SULDE_AGENT_PROVIDER": "codex",
+                "SULDE_CODEX_EXE": str(successful_provider),
+            }
+        )
+        completed_run = self._run(
             self.agent_runtime,
             "run",
             str(self.workspace),
@@ -476,26 +402,19 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             "--owned-path",
             "allowed.txt",
             "--guardian-mode",
-            "enforce",
-            "--intent-contract",
-            str(self.seed_contract),
+            "shadow",
             "--timeout",
-            "10",
+            "15",
             environment=run_environment,
         )
+        run_status = self.state / f"{self.slug}.status"
+        run_ledger = self.state / f"{self.slug}.run.jsonl"
         self.assertEqual(
-            resumed.returncode,
+            completed_run.returncode,
             0,
-            resumed.stdout
-            + resumed.stderr
-            + (run_status.read_text(errors="replace") if run_status.is_file() else "")
-            + (
-                (self.state / f"{self.slug}.guardian.json").read_text(
-                    errors="replace"
-                )
-                if (self.state / f"{self.slug}.guardian.json").is_file()
-                else ""
-            ),
+            completed_run.stdout
+            + completed_run.stderr
+            + (run_status.read_text(errors="replace") if run_status.is_file() else ""),
         )
         verified = self._run(
             self.agent_runtime,
@@ -510,58 +429,14 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
         final_guardian = json.loads(
             (self.state / f"{self.slug}.guardian.json").read_text(encoding="utf-8")
         )
-        run_rows = [
-            json.loads(line)
-            for line in run_ledger.read_text(encoding="utf-8").splitlines()
-        ]
-        final_results = [
-            row for row in run_rows if row.get("type") == "execution.result"
-        ]
-        final_disposals = [
-            row for row in run_rows if row.get("type") == "execution.disposed"
-        ]
-        self.assertEqual(len(final_results), 1)
-        self.assertEqual(final_results[0]["returncode"], 0)
-        self.assertEqual(final_results[0]["stop_reason"], "completed")
-        self.assertEqual(len(final_disposals), 1)
-        self.assertTrue(final_disposals[0]["quiescent"])
-        self.assertEqual(final_guardian["execution"]["returncode"], 0)
-        self.assertEqual(final_guardian["execution"]["stop_reason"], "completed")
+        self.assertEqual(final_guardian["mode"], "advisory")
+        self.assertFalse(final_guardian["authorizing"])
+        self.assertFalse(final_guardian["human_approval_observed"])
         self.assertTrue(final_guardian["execution"]["cleanup_quiescent"])
-        self.assertTrue(
-            run_status.read_text(encoding="utf-8").startswith(
-                "status=success rc=0 "
-            )
-        )
         self.assertTrue(final_guardian["terminal_invariants"]["quiescent"])
-        self.assertEqual(final_guardian["approvals_open"], 0)
-        self.assertEqual(final_guardian["corrections_open"], 0)
+        self.assertTrue(run_status.read_text(encoding="utf-8").startswith("status=success rc=0 "))
 
-        # A different host/session starts from a private shadow contract.  It
-        # must not inherit even the completed Codex lane's task description.
-        claude_hook = self.claude_stage / "hooks" / "user_prompt_submit.py"
-        claude_environment = dict(self.environment)
-        claude_environment["SULDE_INTENT_CONTRACT"] = str(contract)
-        claude = self._run(
-            claude_hook,
-            environment=claude_environment,
-            input_text=json.dumps(
-                {
-                    "client": "claude",
-                    "session_id": "claude-shared-thread",
-                    "cwd": str(self.workspace),
-                    "intent_contract": str(contract),
-                    "prompt": "检查已经完成的状态",
-                },
-                ensure_ascii=False,
-            ),
-        )
-        self.assertEqual(claude.returncode, 0, claude.stdout + claude.stderr)
-        self.assertIn("[sulde intent] ACTIVE", claude.stdout)
-        self.assertIn("/intent/sessions/claude-", claude.stdout)
-        self.assertNotIn("完成标准", claude.stdout)
-
-        # Staged projection cache performs cold replay, exact reuse, then tail replay.
+        # 5. Staged event_observer cache lifecycle, redacted export, privacy disabled, and kb-mcp D08.
         notify_log = self.kb_home / "notify-log.jsonl"
         notify_log.write_text(
             json.dumps(
@@ -575,27 +450,14 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             encoding="utf-8",
         )
         observed = self._observer(
-            "events", "--workspace", str(self.workspace), "--limit", "200"
+            "events", "--workspace", str(self.workspace), "--limit", "200", "--include-sources"
         )
-        approval_sources = [
-            source
-            for source in observed["sources"]
-            if source.get("kind") == "approval-pair"
-        ]
-        self.assertEqual(len(approval_sources), 1)
-        self.assertEqual(approval_sources[0]["invalid_rows"], 0)
-        self.assertEqual(approval_sources[0]["unsupported_rows"], 0)
         self.assertTrue(
-            all(
-                source.get("status") == "healthy"
-                for source in observed["sources"]
-            ),
+            all(source.get("status") == "healthy" for source in observed["sources"]),
             json.dumps(observed["sources"], ensure_ascii=False, indent=2),
         )
-        self.assertEqual(final_guardian["approval_outcomes"]["allow"], 1)
-        self.assertEqual(final_guardian["approval_outcomes"]["approved"], 0)
         self.assertTrue(
-            {"execution", "intent"}
+            {"advisory", "execution", "lifecycle", "notification"}
             <= set(observed["summary"]["by_domain"])
         )
         cached = self._observer("summary", "--workspace", str(self.workspace))
@@ -616,16 +478,11 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
         self.assertEqual(tailed["projectionCache"]["status"], "tail_replay")
         self.assertGreater(tailed["projectionCache"]["sourcesTailReplayed"], 0)
 
-        # One readable live approval exports the exact frozen redacted cut once.
-        privacy = self._observer(
-            "set-privacy", "--mode", "approved-export"
-        )
+        privacy = self._observer("set-privacy", "--mode", "approved-export")
         self.assertTrue(privacy["portableExportEnabled"])
         export_file = self.root / "portable-observation.json"
         card = self._observer(
             "prepare-export",
-            "--contract",
-            str(contract),
             "--workspace",
             str(self.workspace),
             "--limit",
@@ -633,76 +490,10 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             "--output",
             str(export_file),
         )
-        self.assertEqual(
-            card["decisionSurface"]["codex"]["type"],
-            "PermissionRequest",
-        )
-        export_previewed = self._run(
-            self.guardian_cli,
-            "native-decision-preview",
-            "observation-export",
-            "--decision",
-            "approve",
-            "--target",
-            "current",
-            "--provider",
-            "codex",
-            "--session-id",
-            "codex-review-thread",
-            "--contract",
-            str(contract),
-        )
-        self.assertEqual(
-            export_previewed.returncode,
-            0,
-            export_previewed.stdout + export_previewed.stderr,
-        )
-        export_preview = json.loads(export_previewed.stdout)
-        export_permission_payload = {
-            "sessionId": "codex-review-thread",
-            "cwd": str(self.workspace),
-            "intent_contract": str(contract),
-            "permissionMode": "default",
-            "toolName": "Bash",
-            "toolInput": {
-                "command": shlex.join(export_preview["command_argv"]),
-                "description": export_preview["description"],
-            },
-        }
-        export_permission_environment = dict(self.environment)
-        export_permission_environment["SULDE_INTENT_CONTRACT"] = str(contract)
-        export_permission = subprocess.run(
-            ["bash", str(self.plugin / "scripts" / "run-hook.sh"), "permission-request"],
-            cwd=self.workspace,
-            input=json.dumps(export_permission_payload, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=export_permission_environment,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(
-            export_permission.returncode,
-            0,
-            export_permission.stdout + export_permission.stderr,
-        )
-        self.assertFalse(export_permission.stdout.strip())
-        export_decision = self._run(
-            self.guardian_cli,
-            *export_preview["argv"],
-        )
-        self.assertEqual(
-            export_decision.returncode,
-            0,
-            export_decision.stdout + export_decision.stderr,
-        )
-        self.assertEqual(json.loads(export_decision.stdout)["status"], "recorded")
+        self.assertEqual(card["decisionSurface"]["type"], "agent-options-card")
+        self.assertFalse(card["decisionSurface"]["humanApprovalObserved"])
         exported = self._observer(
             "export",
-            "--contract",
-            str(contract),
             "--proposal",
             card["proposalDigest"],
         )
@@ -714,18 +505,10 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
         self.assertNotIn("不是这个方向", rendered_portable)
         self.assertNotIn(str(self.workspace), rendered_portable)
 
-        # Disabled means no source scan/cache, not deleted authority or a healthy zero.
-        authority_paths = (
-            contract,
-            self.state / f"{self.slug}.run.jsonl",
-            self.state / f"{self.slug}.intent.events.jsonl",
-            self.state / f"{self.slug}.intent.corrections.jsonl",
-            self.state / f"{self.slug}.intent.approvals.jsonl",
-        )
+        authority_paths = (advisory_log, run_ledger, notify_log, legacy_file)
         authority_before = {
             str(path): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in authority_paths
-            if path.is_file()
         }
         disabled = self._observer("set-privacy", "--mode", "disabled")
         self.assertFalse(disabled["observationEnabled"])
@@ -743,11 +526,10 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
             {
                 str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in authority_paths
-                if path.is_file()
             },
         )
 
-        # The packaged MCP observes the same disabled policy through its real launcher.
+        # Packaged kb-mcp enforces D08 initialized handshake and observes disabled privacy mode.
         requests = [
             {
                 "jsonrpc": "2.0",
@@ -769,12 +551,25 @@ class SupervisionLifecycleE2ETests(unittest.TestCase):
                 },
             },
         ]
+        uninitialized = self._run(
+            self.kb_scripts / "kb-mcp",
+            input_text="".join(json.dumps(row) + "\n" for row in requests),
+        )
+        self.assertEqual(uninitialized.returncode, 0, uninitialized.stdout + uninitialized.stderr)
+        rejected = [json.loads(line) for line in uninitialized.stdout.splitlines() if line.strip()]
+        self.assertEqual(rejected[-1]["id"], 2)
+        self.assertEqual(rejected[-1]["error"]["code"], -32002)
+        requests.insert(1, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         mcp = self._run(
             self.kb_scripts / "kb-mcp",
             input_text="".join(json.dumps(row) + "\n" for row in requests),
         )
         self.assertEqual(mcp.returncode, 0, mcp.stdout + mcp.stderr)
         responses = [json.loads(line) for line in mcp.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(responses), 2, responses)
+        self.assertEqual(responses[0]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(responses[-1]["id"], 2)
+        self.assertNotIn("error", responses[-1], responses)
         mcp_payload = json.loads(responses[-1]["result"]["content"][0]["text"])
         self.assertEqual(mcp_payload["privacy"]["mode"], "disabled")
         self.assertEqual(mcp_payload["events"], [])

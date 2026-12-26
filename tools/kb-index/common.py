@@ -13,16 +13,32 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from corpus_manifest import MANIFEST_RELATIVE, document_sha256, load_manifest
-from memory import _configure_utf8_stdio as configure_utf8_stdio
+if __package__:
+    from .corpus_manifest import MANIFEST_RELATIVE, document_sha256, load_manifest
+    from .memory import _configure_utf8_stdio as configure_utf8_stdio
+    from . import storage as _storage_bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+else:
+    try:
+        from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+        from sulde.paths import kb_home
+    except ImportError:
+        import storage as _storage_bootstrap  # noqa: F401
+        from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+        from sulde.paths import kb_home
+    _HERE = Path(__file__).resolve().parent
+    _corpus_manifest = _load_module(_HERE / "corpus_manifest.py", name="corpus_manifest")
+    MANIFEST_RELATIVE = _corpus_manifest.MANIFEST_RELATIVE
+    document_sha256 = _corpus_manifest.document_sha256
+    load_manifest = _corpus_manifest.load_manifest
+    configure_utf8_stdio = _load_module(_HERE / "memory.py", name="memory")._configure_utf8_stdio
 
-_SEDIMENTATION_RUNTIME = Path(__file__).resolve().parents[2] / "scripts" / "kb"
-if str(_SEDIMENTATION_RUNTIME) not in sys.path:
-    sys.path.insert(0, str(_SEDIMENTATION_RUNTIME))
-from sedimentation_schema import (  # noqa: E402
-    role_for_heading as sedimentation_role_for_heading,
-    sections as sedimentation_sections,
+_sedimentation_schema = _load_runtime_module(
+    "scripts/kb/sedimentation_schema.py", name="sedimentation_schema"
 )
+sedimentation_role_for_heading = _sedimentation_schema.role_for_heading
+sedimentation_sections = _sedimentation_schema.sections
 
 
 MODEL_NAME = "BAAI/bge-small-zh-v1.5"
@@ -68,14 +84,6 @@ class Chunk:
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
-
-
-def kb_home() -> Path:
-    """Stable runtime state root; hooks mirror this tiny resolver independently."""
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def db_path() -> Path:
@@ -148,6 +156,11 @@ def decode_inline_list(value: str) -> tuple[str, ...]:
 
 def parse_document(root: Path, relative: Path) -> Document:
     data = (root / relative).read_bytes()
+    return parse_document_bytes(relative, data)
+
+
+def parse_document_bytes(relative: Path, data: bytes) -> Document:
+    """Parse the same document contract from a file or authoritative DB original."""
     text = data.decode("utf-8")
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":

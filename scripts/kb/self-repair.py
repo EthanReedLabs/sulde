@@ -9,7 +9,6 @@ import importlib.util
 import json
 import os
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -18,14 +17,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from file_lock import lock_exclusive_nonblocking, unlock
-from intent_guardian import IntentGuardianError, load_contract, resume_contract
-from intervention import (
-    InterventionError,
-    archive_store as archive_intervention_store,
-    readiness_blocking_attempts as readiness_blocking_effect_attempts,
-    load_projection as load_intervention_projection,
-)
+try:
+    from sulde.loader import load_module as _load_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,10 +44,10 @@ QUEUE_TERMINAL_STATES = frozenset({"verified", "superseded", "expired"})
 MAX_RETRY_ATTEMPTS = 3
 DEFAULT_QUEUE_TTL_DAYS = 30
 
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
-_llm_diagnostics = runpy.run_path(str(Path(__file__).with_name("llm_diagnostics.py")))
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
+_llm_diagnostics = vars(_load_module(Path(__file__).with_name("llm_diagnostics.py"), name="llm_diagnostics"))
 
 
 class SelfRepairError(RuntimeError):
@@ -353,11 +353,6 @@ def transition_queue_item(
     return updated
 
 
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde" / "data" / "kb"
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -443,14 +438,14 @@ def _record_agent_experience(
     evidence_material: Any,
 ) -> None:
     """Persist the mandatory redacted retrospective and verify it by read-back."""
-    module = runpy.run_path(str(Path(__file__).with_name("agent-experience.py")))
+    module = _load_module(Path(__file__).with_name("agent-experience.py"))
     scope = queue_scope(row)
     evidence = [
-        module["evidence_item"](
+        module.evidence_item(
             "managed_task", "managed task terminal evidence", evidence_material
         )
     ]
-    value = module["build_record"](
+    value = module.build_record(
         task_id=str(row.get("slug") or "unknown-task"),
         run_id=f"{row.get('slug') or 'unknown'}:{int(row.get('attempts', 0))}",
         project_id=scope["project_id"],
@@ -476,7 +471,7 @@ def _record_agent_experience(
         ),
         affected_components=("self-repair", "managed-agent"),
     )
-    module["record"](home, value)
+    module.record(home, value)
 
 def human_approvals(home: Path) -> set[str]:
     path = home / "self-repair" / "approvals.jsonl"
@@ -890,7 +885,7 @@ def record_resolution(home: Path, slug: str, evidence: str) -> int:
 
 
 def resume_guarded(home: Path, slug: str, reason: str) -> int:
-    """Human-resume a semantic pause or a fully adjudicated effect intervention."""
+    """Human-resume a paused or awaiting-human self-repair task without legacy ledgers."""
     require_human_terminal()
     pending = read_pending(home)
     matches = [row for row in pending if row.get("slug") == slug]
@@ -903,176 +898,6 @@ def resume_guarded(home: Path, slug: str, reason: str) -> int:
             f"entry is not resumable: slug={slug} status={current_status}"
         )
     worktree = Path(str(row.get("worktree") or ""))
-    contract_path = worktree / ".codex-agent" / f"{slug}.intent.json"
-    resume_context: dict[str, Any] | None = None
-    if current_status == "paused":
-        try:
-            contract = load_contract(contract_path)
-            if contract["status"] == "paused":
-                runtime = contract.get("runtime", {})
-                resume_provider = ""
-                resume_session = ""
-                if runtime.get("pause_scope") == "lane":
-                    paused_lanes = [
-                        lane
-                        for lane in runtime.get("task_lanes", [])
-                        if isinstance(lane, dict)
-                        and lane.get("task_epoch") == contract.get("task_epoch")
-                        and lane.get("state") == "paused"
-                    ]
-                    managed_session = f"managed:{contract['intent_id']}"
-                    matching = [
-                        lane
-                        for lane in paused_lanes
-                        if lane.get("session_id") == managed_session
-                    ]
-                    selected = matching if len(matching) == 1 else paused_lanes
-                    if len(selected) != 1:
-                        raise SelfRepairError(
-                            "managed repair pause does not identify exactly one task lane"
-                        )
-                    resume_provider = str(selected[0].get("provider") or "unknown")
-                    resume_session = str(selected[0].get("session_id") or "")
-                resume_contract(
-                    contract_path,
-                    reason,
-                    actor="human",
-                    provider=resume_provider,
-                    session_id=resume_session,
-                )
-            elif contract["status"] != "active":
-                raise SelfRepairError(f"intent contract is not resumable: {contract['status']}")
-        except IntentGuardianError as error:
-            raise SelfRepairError(str(error)) from error
-    else:
-        try:
-            projection = load_intervention_projection(contract_path)
-        except (InterventionError, OSError, UnicodeError) as error:
-            raise SelfRepairError(f"cannot replay intervention truth: {error}") from error
-        selected_ids = {
-            str(value) for value in row.get("intervention_ids", []) if str(value)
-        }
-        task_interventions = [
-            item
-            for item in projection["interventions"].values()
-            if projection["attempts"].get(item.get("attempt_id"), {}).get("task_id")
-            in {"", f"l3:{slug}"}
-        ]
-        if selected_ids:
-            selected = [
-                item
-                for item in task_interventions
-                if item.get("intervention_id") in selected_ids
-            ]
-        else:
-            latest_by_attempt: dict[str, dict[str, Any]] = {}
-            for item in task_interventions:
-                latest_by_attempt[str(item.get("attempt_id") or "")] = item
-            selected = list(latest_by_attempt.values())
-        if not selected:
-            raise SelfRepairError(f"no intervention truth found for slug={slug}")
-        effective_ids = {
-            str(item["intervention_id"])
-            for item in selected
-        }
-        unresolved = [
-            str(item["intervention_id"])
-            for item in selected
-            if item.get("status") != "resolved"
-        ]
-        if unresolved:
-            raise SelfRepairError(
-                "resolve every intervention first with intent-guardian.py "
-                f"intervention-resolve; unresolved={','.join(unresolved)}"
-            )
-        decisions = {str(item.get("decision") or "") for item in selected}
-        at = now_iso()
-        if "abort" in decisions:
-            row["status"] = "aborted"
-            row["aborted_at"] = at
-            row["abort_reason"] = reason[:2_000]
-            write_pending(home, pending)
-            append_jsonl(
-                home / "self-repair" / "executed.jsonl",
-                {
-                    "slug": slug,
-                    "status": "aborted",
-                    "at": at,
-                    "reason": reason[:2_000],
-                    "by": "human",
-                    "intervention_ids": sorted(effective_ids),
-                },
-            )
-            print(f"SELF-REPAIR INTERVENTION: ABORTED slug={slug} by=human")
-            return 0
-        if "confirmed_failed" in decisions:
-            row["status"] = "failed"
-            row["failed_at"] = at
-            row["failure_reason"] = "human confirmed the external effect failed: " + reason[:2_000]
-            write_pending(home, pending)
-            append_jsonl(
-                home / "self-repair" / "executed.jsonl",
-                {
-                    "slug": slug,
-                    "status": "failed",
-                    "at": at,
-                    "reason": row["failure_reason"],
-                    "by": "human",
-                    "intervention_ids": sorted(effective_ids),
-                },
-            )
-            print(f"SELF-REPAIR INTERVENTION: CONFIRMED_FAILED slug={slug} by=human")
-            return 0
-        resumable = {
-            "human_attested_success",
-            "reprobe_authorized",
-            "retry_authorized",
-            "system_verified",
-        }
-        unsupported = decisions - resumable
-        if unsupported:
-            raise SelfRepairError(
-                "intervention decision is not resumable: " + ",".join(sorted(unsupported))
-            )
-        context_rows = []
-        for item in selected:
-            attempt = projection["attempts"][item["attempt_id"]]
-            context_rows.append(
-                {
-                    "intervention_id": item["intervention_id"],
-                    "attempt_id": item["attempt_id"],
-                    "decision": item["decision"],
-                    "capability": attempt["capability"],
-                    "provider": attempt["provider"],
-                    "target_sha256": attempt["target_sha256"],
-                    "evidence_sha256": hashlib.sha256(
-                        str(item.get("evidence") or "").encode("utf-8", errors="replace")
-                    ).hexdigest(),
-                }
-            )
-        resume_context = {
-            "schema": "sulde-intervention-resume-context-v1",
-            "slug": slug,
-            "created_at": at,
-            "reason": reason[:2_000],
-            "interventions": context_rows,
-        }
-        resume_path = worktree / ".codex-agent" / f"{slug}.resume-context.json"
-        resume_payload = json.dumps(
-            resume_context,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        ) + "\n"
-        atomic_write(
-            resume_path,
-            resume_payload,
-        )
-        row["resume_context"] = str(resume_path)
-        row["resume_context_sha256"] = hashlib.sha256(
-            resume_payload.encode("utf-8")
-        ).hexdigest()
-        row["intervention_resume"] = True
     row["status"] = "approved"
     row["guardian_resume"] = True
     row["guardian_resume_reason"] = reason[:2_000]
@@ -1086,18 +911,10 @@ def resume_guarded(home: Path, slug: str, reason: str) -> int:
             "by": "human",
             "at": row["guardian_resumed_at"],
             "reason": reason[:2_000],
-            "intervention_resume": current_status == "awaiting_human",
-            "intervention_decisions": (
-                sorted(
-                    str(item.get("decision") or "")
-                    for item in (resume_context or {}).get("interventions", [])
-                )
-                if resume_context
-                else []
-            ),
+            "from_status": current_status,
         },
     )
-    print(f"SELF-REPAIR GUARDIAN: RESUMED slug={slug} by=human contract={contract_path}")
+    print(f"SELF-REPAIR GUARDIAN: RESUMED slug={slug} by=human worktree={worktree}")
     return 0
 
 
@@ -1290,21 +1107,6 @@ def execute_one(home: Path, row: dict[str, Any], args: argparse.Namespace) -> st
     write_pending(home, read_pending_with_replacement(home, row))
 
     status_path = acceptance_root / ".codex-agent" / f"{slug}.status"
-    resume_context_path = Path(str(row.get("resume_context") or ""))
-    resume_arguments: list[str] = []
-    intervention_resume_for_launch = bool(
-        guardian_resume and row.get("intervention_resume")
-    )
-    if intervention_resume_for_launch:
-        expected_resume_digest = str(row.get("resume_context_sha256") or "")
-        if not resume_context_path.is_file() or not re.fullmatch(
-            r"[0-9a-f]{64}", expected_resume_digest
-        ):
-            return mark_failed(home, row, "intervention resume context is missing or unbound")
-        actual_resume_digest = hashlib.sha256(resume_context_path.read_bytes()).hexdigest()
-        if actual_resume_digest != expected_resume_digest:
-            return mark_failed(home, row, "intervention resume context digest changed")
-        resume_arguments = ["--resume-context", str(resume_context_path)]
     if guardian_resume:
         if status_path.is_file():
             round_number = 1
@@ -1323,8 +1125,6 @@ def execute_one(home: Path, row: dict[str, Any], args: argparse.Namespace) -> st
                 args.effort,
                 "--guardian-mode",
                 getattr(args, "guardian_mode", "shadow"),
-                *resume_arguments,
-                *(["--semantic-critic"] if getattr(args, "guardian_critic", False) else []),
             ],
             acceptance_root,
             acceptance_root / ".codex-agent" / f"{slug}.launch.log",
@@ -1344,15 +1144,10 @@ def execute_one(home: Path, row: dict[str, Any], args: argparse.Namespace) -> st
                 args.effort,
                 "--guardian-mode",
                 getattr(args, "guardian_mode", "shadow"),
-                *(["--semantic-critic"] if getattr(args, "guardian_critic", False) else []),
             ],
             acceptance_root,
             acceptance_root / ".codex-agent" / f"{slug}.launch.log",
         )
-    if launched and intervention_resume_for_launch:
-        row["intervention_resume"] = False
-        row["resume_context_consumed_at"] = now_iso()
-        write_pending(home, read_pending_with_replacement(home, row))
     status, status_output = wait_for_status(
         status_path,
         args.status_timeout,
@@ -1516,18 +1311,9 @@ def mark_awaiting_human(home: Path, row: dict[str, Any], reason: str) -> str:
     row["status"] = "awaiting_human"
     row["awaiting_human_at"] = now_iso()
     row["intervention_reason"] = reason[:4_000]
-    worktree = Path(str(row.get("worktree") or ""))
-    contract_path = worktree / ".codex-agent" / f"{row.get('slug')}.intent.json"
-    intervention_ids: list[str] = []
-    try:
-        projection = load_intervention_projection(contract_path)
-        intervention_ids = sorted(
-            str(item["intervention_id"])
-            for item in projection["interventions"].values()
-            if item.get("status") in {"open", "acknowledged"}
-        )
-    except (InterventionError, OSError, UnicodeError):
-        pass
+    intervention_ids = sorted(
+        str(item) for item in row.get("intervention_ids", []) if str(item)
+    )
     row["intervention_ids"] = intervention_ids
     write_pending(home, read_pending_with_replacement(home, row))
     append_jsonl(
@@ -1644,31 +1430,6 @@ def cleanup(slug: str, force: bool, home: Path | None = None) -> int:
         if returncode != 0:
             raise SelfRepairError(f"cannot compare {branch} with main (exit {returncode}): {output[:500]}")
 
-    archived: Path | None = None
-    contract_path = worktree / ".codex-agent" / f"{slug}.intent.json"
-    intervention_log = contract_path.with_name(f"{slug}.intent.interventions.jsonl")
-    if intervention_log.is_file():
-        try:
-            projection = load_intervention_projection(contract_path)
-            blocked = readiness_blocking_effect_attempts(projection)
-            if blocked:
-                identifiers = ",".join(
-                    str(row.get("attempt_id") or "unknown") for row in blocked
-                )
-                raise SelfRepairError(
-                    "cleanup refused: external-effect truth is unresolved; "
-                    f"adjudicate/resume or abort first; attempts={identifiers}"
-                )
-            archived = archive_intervention_store(
-                contract_path,
-                state_home / "interventions" / "archive",
-                slug=slug,
-            )
-        except InterventionError as error:
-            raise SelfRepairError(
-                f"cleanup refused: cannot archive intervention truth: {error}"
-            ) from error
-
     if is_registered or worktree.exists():
         arguments = ["worktree", "remove"]
         if force:
@@ -1683,8 +1444,7 @@ def cleanup(slug: str, force: bool, home: Path | None = None) -> int:
             raise SelfRepairError(f"cannot delete branch (exit {returncode}): {output[:1000]}")
     print(
         f"SELF-REPAIR CLEANUP: PASS slug={slug} branch={branch} "
-        f"worktree={worktree} force={str(force).lower()} "
-        f"intervention_archive={archived or 'none'}"
+        f"worktree={worktree} force={str(force).lower()}"
     )
     return 0
 

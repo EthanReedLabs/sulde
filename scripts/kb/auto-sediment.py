@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn pending distill candidates into a reviewable knowledge-base branch."""
+"""Prepare pending knowledge for review: DB import payload, or legacy Git branch."""
 
 from __future__ import annotations
 
@@ -8,33 +8,45 @@ import hashlib
 import json
 import os
 import re
-import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
+from importlib import import_module
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 from typing import Any
 
 sys.dont_write_bytecode = True
 
-from file_lock import lock_exclusive_nonblocking, unlock
+try:
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+
 from sedimentation_schema import validate_document
 
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = RUNTIME_ROOT
-kb_cli = SimpleNamespace(
-    **runpy.run_path(str(RUNTIME_ROOT / "hooks" / "lib" / "kb_cli.py"))
-)
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
 SKILL_PATH = RUNTIME_ROOT / "skills" / "sediment" / "SKILL.md"
 KB_INDEX_ROOT = RUNTIME_ROOT / "tools" / "kb-index"
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
 RESULT_FIELDS = {"action", "container", "target_doc_id", "doc_id", "slug", "markdown", "reason"}
 ACTIONS = {"new", "merge", "skip", "unsure"}
 CONTAINERS = {"anti-patterns", "platform-kb", "tech-docs", "case-studies", "work-model"}
@@ -49,11 +61,11 @@ MANUAL_CANDIDATE_RE = re.compile(
 )
 RESOLVED_CANDIDATE_RE = re.compile(
     r"^(?P<prefix>\s*-\s+(?:\*\*沉淀候选\*\*\s*[：:]\s*)?)(?P<lesson>.+?)"
-    r"(?P<marker>（✅ (?:已沉淀|判重放弃:已有) .+?）)(?P<trailing>\s*)$"
+    r"(?P<marker>（✅ (?:已沉淀|候选已成文待入库|判重放弃:已有) .+?）)(?P<trailing>\s*)$"
 )
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s*(.*))?$")
 ANTI_INDEX_RE = re.compile(r"^- ap-(\d{4})\b")
-RUN_ID_RE = re.compile(r"^\d{8}-\d{6}$")
+RUN_ID_RE = re.compile(r"^\d{8}-\d{6}(?:-[0-9a-f]{32})?$")
 ISOLATED_RUN_ENV = "SULDE_AUTO_SEDIMENT_ISOLATED"
 MANUAL_ACTIONS = {"new", "merge", "skip"}
 MANUAL_RESOLUTION_FIELDS = {
@@ -75,6 +87,13 @@ class DenyInterception(SedimentError):
 
 class CandidateTimeout(SedimentError):
     """One candidate exhausted its LLM time budget."""
+
+
+class ProviderFailure(SedimentError):
+    """A provider could not run, independent of the candidate's knowledge value."""
+    def __init__(self, message, *, kind="provider_unavailable"):
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass(frozen=True)
@@ -105,6 +124,8 @@ class Candidate:
     lesson: str
     context: str = ""
     context_sha256: str = ""
+    knowledge_base: dict[str, Any] | None = None
+    evidence: dict[str, Any] | None = None
 
 
 @dataclass
@@ -114,6 +135,8 @@ class Disposition:
     doc_id: str | None
     reason: str
     changed_paths: tuple[Path, ...] = ()
+    published: bool = False
+    reservation: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -124,24 +147,17 @@ class ManualResolution:
     reason: str
 
 
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
-
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def new_run_id() -> str:
-    return datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    return datetime.now().astimezone().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
 
 
 def validate_run_id(run_id: str) -> str:
     if RUN_ID_RE.fullmatch(run_id) is None:
-        raise SedimentError("run_id must use YYYYmmdd-HHMMSS")
+        raise SedimentError("run_id must use YYYYmmdd-HHMMSS with an optional 32-hex suffix")
     return run_id
 
 
@@ -206,10 +222,17 @@ def run_llm(command_template: str, prompt: str, timeout: float | None = None) ->
             argument = argument.replace("{prompt}", prompt)
             stdin_prompt = None
         expanded.append(argument)
-    completed = run_command(expanded, input_text=stdin_prompt, timeout=timeout)
+    try:
+        completed = run_command(expanded, input_text=stdin_prompt, timeout=timeout)
+    except CandidateTimeout:
+        raise
+    except SedimentError as error:
+        raise ProviderFailure(str(error), kind="host_denied" if isinstance(error.__cause__, PermissionError)
+                              else "provider_unavailable") from error
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip()
-        raise SedimentError(f"LLM command exited {completed.returncode}: {detail[:500]}")
+        raise ProviderFailure(f"LLM command exited {completed.returncode}: {detail[:500]}",
+                              kind="host_denied" if completed.returncode in {77, 126} else "provider_unavailable")
     return completed.stdout
 
 
@@ -225,13 +248,17 @@ def strip_json_fence(raw: str) -> str:
 def parse_result(raw: str) -> dict[str, Any]:
     try:
         payload = json.loads(strip_json_fence(raw))
-    except json.JSONDecodeError as error:
+        json.dumps(payload, allow_nan=False)
+    except (json.JSONDecodeError, ValueError) as error:
         raise SedimentError(f"invalid LLM JSON: {error}") from error
-    if not isinstance(payload, dict) or not set(payload) <= RESULT_FIELDS \
+    if not isinstance(payload, dict) or not set(payload) <= RESULT_FIELDS | {"review", "processing"} \
             or not (RESULT_FIELDS - {"slug"}) <= set(payload):
         raise SedimentError("LLM JSON has invalid fields")
     payload.setdefault("slug", None)
-    if payload["action"] not in ACTIONS:
+    for optional in ("review", "processing"):
+        if optional in payload and not isinstance(payload[optional], dict):
+            raise SedimentError(f"{optional} must be an object")
+    if not isinstance(payload["action"], str) or payload["action"] not in ACTIONS:
         raise SedimentError(f"invalid action: {payload['action']}")
     for key in RESULT_FIELDS - {"target_doc_id", "doc_id", "slug"}:
         if not isinstance(payload[key], str):
@@ -254,9 +281,10 @@ def call_llm(
     prompt: str,
     *,
     deadline: float | None = None,
+    attempts: int = 2,
 ) -> dict[str, Any]:
     errors: list[str] = []
-    for attempt in range(2):
+    for attempt in range(attempts):
         actual_prompt = prompt
         if attempt:
             actual_prompt += "\n\n上次输出无法解析。只输出满足指定契约的裸 JSON。"
@@ -266,6 +294,8 @@ def call_llm(
                 raise CandidateTimeout("candidate LLM time budget exhausted")
             return parse_result(run_llm(command_template, actual_prompt, timeout))
         except CandidateTimeout:
+            raise
+        except ProviderFailure:
             raise
         except SedimentError as error:
             errors.append(str(error))
@@ -303,6 +333,99 @@ def load_candidates(path: Path, maximum: int) -> tuple[list[str], list[Candidate
     return lines, load_candidates_from_lines(lines, maximum)
 
 
+def candidate_input(candidate: Candidate) -> dict[str, Any]:
+    """Stable review identity; private locations never become public provenance."""
+    evidence = candidate.evidence or {}
+    return {"lesson": candidate.lesson, "context_sha256": candidate.context_sha256,
+            "claim_type": evidence.get("claim_type", "engineering_fix"),
+            "sources": sorted([{key: item.get(key) for key in ("source_id", "kind", "sha256", "version")}
+                               for item in evidence.get("sources", [])], key=lambda item: str(item.get("source_id", ""))),
+            "memory_provenance": evidence.get("memory_provenance", {})}
+
+
+def attach_evidence(candidate: Candidate, *, home: Path, lines: list[str],
+                    evidence_file: Path | None = None, extra_roots=()) -> Candidate:
+    """Use an adapter-owned source bundle, and retain captured memory provenance.
+
+    The default manifest is optional. A managed evidence adapter may publish it
+    automatically; the LLM cannot invent a source kind/path in its response.
+    Memory source IDs alone remain statements, never independent execution proof.
+    """
+    evidence: dict[str, Any] = {"sources": [], "claim_type": "engineering_fix"}
+    matches = []
+    path = evidence_file or home / "sediment-evidence.json"
+    if path.exists():
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
+            raise SedimentError("evidence adapter manifest must be bounded regular data")
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if manifest.get("schema") != "sulde-sediment-evidence-v1" or not isinstance(manifest.get("candidates"), list):
+                raise ValueError("invalid manifest")
+            matches = [item for item in manifest["candidates"] if isinstance(item, dict)
+                       and item.get("lesson_sha256") == hashlib.sha256(candidate.lesson.encode("utf-8")).hexdigest()
+                       and item.get("context_sha256", "") == candidate.context_sha256]
+            if len(matches) > 1:
+                raise ValueError("ambiguous candidate evidence")
+            if matches:
+                evidence.update({key: matches[0][key] for key in ("claim_type", "sources") if key in matches[0]})
+                if (not isinstance(evidence["sources"], list) or len(evidence["sources"]) > 32
+                        or any(not isinstance(item, dict) for item in evidence["sources"])):
+                    raise ValueError("invalid sources")
+        except (AttributeError, TypeError, ValueError, UnicodeError) as error:
+            raise SedimentError("invalid evidence adapter manifest") from error
+    # The distiller publishes a stable work marker after each delivered block.
+    # Resolve only that work, without scanning all historical tasks or raw logs.
+    for line in lines[candidate.line_index + 1:]:
+        if line.startswith("## "):
+            break
+        match = re.fullmatch(r"<!-- distill-work:([a-zA-Z0-9_-]+) sha256:[0-9a-f]{64} -->", line.strip())
+        if match:
+            try:
+                from distill_state import Store
+                job = Store(home, initialize=False).get(match.group(1))
+            except (ImportError, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                evidence["memory_provenance"] = {"work_key": match.group(1), "status": "unavailable",
+                                                  "error_kind": type(error).__name__}
+                break
+            if job:
+                def decoded(value):
+                    return json.loads(value) if isinstance(value, str) else value
+                evidence["memory_provenance"] = {
+                    "work_key": match.group(1),
+                    "sources": decoded(job.get("sources_json", job.get("sources", []))),
+                    "scope": decoded(job.get("scope_json", job.get("scope", {}))),
+                    "proof_scope": "captured_memory_statements_not_execution_verification",
+                }
+                try:
+                    from sediment_sources import collect
+                    automatic = collect(home, job, candidate.lesson, explicit_roots=extra_roots, context=candidate.context)
+                    evidence["sources"] = list({item["source_id"]: item for item in [
+                        *evidence["sources"], *automatic["sources"]]}.values())[:32]
+                    evidence["source_adapter"] = automatic["adapter"]
+                    if "claim_type" in automatic and not matches:
+                        evidence["claim_type"] = automatic["claim_type"]
+                except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error) as error:
+                    evidence["source_adapter_error"] = type(error).__name__
+            break
+    return replace(candidate, evidence=evidence)
+
+
+def qualification_prompt(candidate: Candidate, allowed_roots) -> str:
+    from memory_review import review_context, assessment_instructions
+    value = candidate_input(candidate)
+    dossier = review_context(value, sources=(candidate.evidence or {}).get("sources", []),
+                             allowed_roots=allowed_roots)
+    return ("\n正式通用知识发布模式：来源不足可留待证，不新增人工口令或业务否决。"
+            "只读审阅以下材料，字段和来源标签由采集适配器提供；不把记忆声明当执行结果。\n"
+            + assessment_instructions(value) + "\n来源材料（私有上下文，不复制到通用正文）：\n"
+            + json.dumps(dossier, ensure_ascii=False))
+
+
+def evidence_roots(home: Path, explicit=()):
+    from sediment_sources import source_roots
+    return [home, *explicit, *source_roots(home, explicit)]
+
+
 def append_decision(path: Path, candidate: Candidate, decision: dict[str, Any]) -> None:
     record = {
         "candidate_line_index": candidate.line_index,
@@ -311,6 +434,10 @@ def append_decision(path: Path, candidate: Candidate, decision: dict[str, Any]) 
         "decision": decision,
         "ts": utc_now(),
     }
+    if candidate.knowledge_base is not None:
+        record["knowledge_base"] = candidate.knowledge_base
+    if candidate.evidence is not None:
+        record["evidence"] = candidate.evidence
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
@@ -354,10 +481,10 @@ def load_decisions(
         allowed_fields = {
             "candidate_line_index", "lesson", "context_sha256", "decision", "ts"
         }
-        legacy_fields = allowed_fields - {"context_sha256"}
         if (
             not isinstance(record, dict)
-            or (set(record) != allowed_fields and set(record) != legacy_fields)
+            or not (allowed_fields - {"context_sha256"}) <= set(record)
+            or set(record) - allowed_fields - {"knowledge_base", "evidence"}
         ):
             raise SedimentError(f"invalid decisions record at line {number}")
         line_index = record["candidate_line_index"]
@@ -371,7 +498,13 @@ def load_decisions(
         context_sha256 = record.get("context_sha256", "")
         if not isinstance(context_sha256, str):
             raise SedimentError(f"invalid context_sha256 at decisions line {number}")
-        decisions.append((Candidate(line_index, lesson, "", context_sha256), decision))
+        knowledge_base = record.get("knowledge_base")
+        if knowledge_base is not None and not isinstance(knowledge_base, dict):
+            raise SedimentError(f"invalid knowledge_base at decisions line {number}")
+        evidence = record.get("evidence")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise SedimentError(f"invalid evidence binding at decisions line {number}")
+        decisions.append((Candidate(line_index, lesson, "", context_sha256, knowledge_base, evidence), decision))
         valid_bytes += len(chunk)
     return decisions
 
@@ -546,15 +679,6 @@ def resolve_source_binding(args: argparse.Namespace, home: Path) -> SourceBindin
 
 
 def require_source_not_relocating(home: Path, binding: SourceBinding) -> None:
-    # Ordinary standalone use does not acquire a Guardian dependency. Only an
-    # existing relocation registry invokes its authoritative inhibitory reader.
-    fences = home / "intent/repository-relocations/write-fences"
-    if fences.exists() or fences.is_symlink():
-        from intent_guardian_parts.repository_relocation import require_relocation_write_allowed
-        try:
-            require_relocation_write_allowed(home / "auto-sediment-source.json", workspace=binding.root)
-        except RuntimeError as error:
-            raise SedimentError(str(error)) from error
     if not binding.root.is_dir() or not binding.common_dir.is_dir():
         raise SedimentError("source binding changed before execution; resolve again on the next run")
 
@@ -665,6 +789,8 @@ def kb_search(kb_index: KbIndexCli, query: str) -> list[dict[str, Any]]:
     arguments = kb_index.command("search", query, "-k", "5", "--json")
     completed = run_command(arguments)
     if completed.returncode != 0:
+        if kb_cli.independent_index_state(kb_index.home / "kb.db") is not None:
+            raise SedimentError("authoritative knowledge search unavailable; no implicit rebuild")
         built = run_command(kb_index.command("build"))
         if built.returncode != 0:
             detail = built.stderr.strip() or completed.stderr.strip()
@@ -689,22 +815,119 @@ def safe_source_path(raw: Any) -> Path:
     return resolved
 
 
-def render_hits(groups: list[tuple[str, list[dict[str, Any]]]]) -> str:
+def database_fulltext(kb_index: KbIndexCli, doc_id: str) -> str | None:
+    state = kb_cli.independent_index_state(kb_index.home / "kb.db")
+    if state is None:
+        return None
+    if state.get("authority") != "knowledge_database":
+        raise SedimentError("authoritative knowledge database is unreadable")
+    result = run_command(kb_index.command("get", doc_id, "--json"))
+    if result.returncode:
+        raise SedimentError("cannot read authoritative knowledge original")
+    try:
+        payload = json.loads(result.stdout)
+        if (payload["doc_id"] != doc_id or payload["authority"] != "knowledge_database"
+                or not isinstance(payload["content"], str)):
+            raise ValueError("original identity differs")
+        return payload["content"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise SedimentError("invalid knowledge original response") from error
+
+
+@lru_cache(maxsize=1)
+def knowledge_store():
+    # Keep sibling imports inside this immutable runtime generation. A bare
+    # document_store may already belong to another runtime in this process.
+    name = "_sulde_knowledge_" + hashlib.sha256(str(KB_INDEX_ROOT).encode("utf-8")).hexdigest()
+    created = name not in sys.modules
+    if created:
+        spec = ModuleSpec(name, loader=None, is_package=True)
+        spec.submodule_search_locations = [str(KB_INDEX_ROOT), str(KB_INDEX_ROOT.parents[1] / "scripts/kb")]
+        sys.modules[name] = module_from_spec(spec)
+    try:
+        return import_module(".document_store", name)
+    except BaseException:
+        if created:
+            for key in list(sys.modules):
+                if key == name or key.startswith(name + "."):
+                    del sys.modules[key]
+        raise
+
+
+def knowledge_snapshot(home: Path):
+    try:
+        return knowledge_store().read_snapshot(home / "kb.db")
+    except (ValueError, OSError, sqlite3.Error) as error:
+        raise SedimentError(f"authoritative knowledge snapshot unavailable: {error}") from error
+
+
+def platform_directories() -> dict[str, str]:
+    return knowledge_store().metadata_contract()["PLATFORM_DIRS"]
+
+
+def document_identity(item) -> dict[str, Any] | None:
+    if item is None:
+        return None
+    return {"source_path": item.document.path.as_posix(),
+            "sha256": item.document.sha256, "revision": item.revision}
+
+
+def bind_knowledge(snapshot, doc_ids: set[str]) -> dict[str, Any]:
+    version, originals = snapshot
+    return {"authority": "knowledge_database", "revision": version,
+            "documents": {key: document_identity(originals.get(key)) for key in sorted(doc_ids)}}
+
+
+def check_knowledge(candidate: Candidate, originals, decision: dict[str, Any]) -> None:
+    bound = candidate.knowledge_base
+    if (not isinstance(bound, dict) or bound.get("authority") != "knowledge_database"
+            or set(bound) != {"authority", "revision", "documents"}
+            or type(bound.get("revision")) is not int or bound["revision"] < 0
+            or not isinstance(bound.get("documents"), dict)):
+        raise SedimentError("decision has no verified database basis; retain it for review")
+    required = set()
+    if decision["action"] in {"merge", "skip"}:
+        required.add(str(decision["target_doc_id"]))
+    if decision["action"] in {"merge", "new"}:
+        required.update(related_ids(decision["markdown"]))
+    if not required <= set(bound["documents"]):
+        raise SedimentError("decision database basis is incomplete; retain it for review")
+    for key, expected in bound["documents"].items():
+        if (not isinstance(key, str)
+                or (expected is not None and (not isinstance(expected, dict)
+                    or type(expected.get("revision")) is not int))
+                or expected != document_identity(originals.get(key))):
+            raise SedimentError(f"knowledge source changed since decide: {key}")
+
+
+def render_hits(groups: list[tuple[str, list[dict[str, Any]]]], kb_index: KbIndexCli,
+                *, originals=None, read_ids: set[str] | None = None) -> str:
     blocks: list[str] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for label, hits in groups:
         blocks.append(f"### {label}检索 JSON\n{json.dumps(hits, ensure_ascii=False, indent=2)}")
         for hit in hits:
-            source = safe_source_path(hit.get("source_path"))
-            if source in seen:
+            identity = str(hit.get("doc_id") or "")
+            if identity in seen:
                 continue
-            seen.add(source)
-            try:
-                full_text = source.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as error:
-                raise SedimentError(f"cannot read search hit {source}: {error}") from error
+            seen.add(identity)
+            if originals is not None:
+                item = originals.get(identity)
+                if item is None:
+                    raise SedimentError(f"search target missing from authoritative snapshot: {identity}")
+                full_text = item.content
+                if read_ids is not None:
+                    read_ids.add(identity)
+            else:
+                full_text = database_fulltext(kb_index, identity)
+            if full_text is None:
+                source = safe_source_path(hit.get("source_path"))
+                try:
+                    full_text = source.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as error:
+                    raise SedimentError(f"cannot read search hit {source}: {error}") from error
             blocks.append(
-                f"### 命中全文 {source.relative_to(REPO_ROOT)}\n{full_text.rstrip()}"
+                f"### 命中全文 {identity}\n{full_text.rstrip()}"
             )
     return "\n\n".join(blocks)
 
@@ -713,7 +936,9 @@ def decision_prompt(candidate: Candidate, skill_truth: str, hits: str) -> str:
     return f"""你是 /sediment 的 headless 执行器。只输出裸 JSON，契约严格为：
 {{"action":"new|merge|skip|unsure","container":"...","target_doc_id":null,"doc_id":null,"slug":"kebab-english-slug(new anti-patterns 必填)","markdown":"...","reason":"..."}}
 doc_id 规则：new anti-patterns 置 null（自动取号）；platform-kb 使用 platform-kb/<platform>/<slug>；tech-docs/work-model/case-studies 必须提供与容器匹配的 doc_id。
+platform-kb 的目录仅允许：{', '.join(sorted(platform_directories()))}。cross/none 是元数据值，不是目录；使用与内容相符的既有目录/容器，无法可靠归类时 action=unsure，不虚构目录。
 不得输出额外字段或解释。markdown 必须是完整、自包含、已脱敏的 Markdown 文档；new 时必须包含完整 frontmatter 与正文。无法可靠判断时 action=unsure。
+frontmatter 使用平面字段；related 使用字符串 ID 的行内列表，不使用嵌套对象、标签或别名。
 
 候选原文：
 {candidate.lesson}
@@ -740,6 +965,7 @@ def merge_prompt(
     return f"""你是 /sediment 的 headless 合并成文器。只输出裸 JSON，字段严格为：
 {{"action":"merge","container":"...","target_doc_id":"...","doc_id":null,"markdown":"完整合并稿","reason":"..."}}
 保留目标 doc_id、文件名和既有结构；markdown 必须包含完整 frontmatter 和全文，只加入候选带来的通用化增量。
+frontmatter 使用平面字段；related 使用字符串 ID 的行内列表，不使用嵌套对象、标签或别名。
 
 候选原文：
 {candidate.lesson}
@@ -782,26 +1008,48 @@ def decide_candidate(
     skill_truth: str,
     timeout: float,
     documents: dict[str, Path],
+    originals=None,
+    read_ids: set[str] | None = None,
+    qualification_roots=None,
 ) -> dict[str, Any]:
     symptom_hits = kb_search(kb_index, candidate.lesson)
     cause_hits = kb_search(kb_index, root_cause_query(candidate.lesson, candidate.context))
-    hits = render_hits([("症状", symptom_hits), ("根因", cause_hits)])
+    hits = render_hits([("症状", symptom_hits), ("根因", cause_hits)], kb_index,
+                       originals=originals, read_ids=read_ids)
+    prompt = decision_prompt(candidate, skill_truth, hits)
+    review_prompt = (qualification_prompt(candidate, qualification_roots)
+                     if qualification_roots is not None else "")
+    prompt += review_prompt
+    if qualification_roots is not None:
+        prompt += "\n本次只启动一次提供方。merge也须在当前JSON给出完整合并稿，已有命中全文可用；不安排第二次成文调用。"
     deadline = time.monotonic() + timeout
     try:
         decision = call_llm(
             llm_cmd,
-            decision_prompt(candidate, skill_truth, hits),
+            prompt,
             deadline=deadline,
+            attempts=1 if qualification_roots is not None else 2,
         )
+        if qualification_roots is not None and decision["action"] in {"new", "merge"} and "review" not in decision:
+            decision["processing"] = {"status": "processing_failed", "kind": "invalid_output", "retryable": True}
+            decision["reason"] = "本次提供方未返回已约定的来源审阅；保留候选供有界格式修复"
+            return decision
         if decision["action"] == "merge":
             target_id = str(decision["target_doc_id"])
             target = documents.get(target_id)
             if target is None:
                 raise SedimentError(f"merge target does not exist: {target_id}")
-            original = target.read_text(encoding="utf-8")
+            if qualification_roots is not None:
+                if not decision["markdown"].strip():
+                    raise SedimentError("single-call merge requires complete markdown")
+                return decision
+            original = (originals[target_id].content if originals is not None
+                        else database_fulltext(kb_index, target_id))
+            if original is None:
+                original = target.read_text(encoding="utf-8")
             merged = call_llm(
                 llm_cmd,
-                merge_prompt(candidate, decision, original, skill_truth),
+                merge_prompt(candidate, decision, original, skill_truth) + review_prompt,
                 deadline=deadline,
             )
             if merged["action"] != "merge" or merged["target_doc_id"] != target_id:
@@ -815,12 +1063,34 @@ def decide_candidate(
             and not str(decision.get("doc_id") or "").strip()
         ):
             return unsure_decision("new 非反模式缺 doc_id,降级存疑")
+        if decision["action"] == "new" and decision["container"] == "platform-kb":
+            try:
+                new_path_and_id(decision, None)
+            except SedimentError as error:
+                digest = hashlib.sha256(decision["markdown"].encode("utf-8")).hexdigest()
+                return unsure_decision(f"路径校验失败 draft_sha256={digest}: {error}")
         return decision
     except CandidateTimeout as error:
-        return unsure_decision(f"判定超时降级: {str(error)[:200]}")
+        result = unsure_decision(f"判定超时降级: {str(error)[:200]}")
+        if qualification_roots is not None:
+            result["processing"] = {"status": "processing_failed", "kind": "provider_timeout", "retryable": True}
+        return result
+    except ProviderFailure as error:
+        result = unsure_decision("知识提供方暂不可用；候选保留，可恢复处理" if qualification_roots is not None
+                                 else f"判定失败降级: {str(error)[:200]}")
+        if qualification_roots is not None:
+            result["processing"] = {"status": "processing_failed", "kind": error.kind,
+                                    "retryable": error.kind != "host_denied"}
+        return result
     except (SedimentError, OSError, UnicodeError) as error:
         # 单条判定失败降级存疑,不拦整批(希波克拉底:不确定就不动)
-        return unsure_decision(f"判定失败降级: {str(error)[:200]}")
+        result = unsure_decision(f"判定失败降级: {str(error)[:200]}")
+        if qualification_roots is not None:
+            # Error output may contain prompts, local paths or credentials.
+            # Keep only a typed recoverable processing fact in publish mode.
+            result["reason"] = "知识处理失败；候选保留，可在有界预算内重新处理"
+            result["processing"] = {"status": "processing_failed", "kind": "invalid_output", "retryable": True}
+        return result
 
 
 def git_clean() -> None:
@@ -892,7 +1162,12 @@ def tracked_doc_map() -> dict[str, Path]:
     return result
 
 
-def split_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
+def frontmatter_lines(markdown: str) -> tuple[list[str], int]:
+    """Adapt only literal related-ID sequences to the existing flat contract.
+
+    No general YAML evaluation: anchors, tags, nested values and ambiguous IDs
+    remain errors. The source draft is never rewritten by this adapter.
+    """
     lines = markdown.replace("\r\n", "\n").splitlines()
     if not lines or lines[0].strip() != "---":
         raise SedimentError("generated markdown has no frontmatter")
@@ -900,6 +1175,43 @@ def split_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
         end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == "---")
     except StopIteration as error:
         raise SedimentError("generated markdown frontmatter is not closed") from error
+    index = 1
+    while index < end:
+        match = FRONTMATTER_KEY_RE.match(lines[index])
+        if match and match.group(1) == "related" and not (match.group(2) or "").strip():
+            cursor = index + 1
+            items: list[str] = []
+            comments: list[str] = []
+            indentation: int | None = None
+            while cursor < end:
+                line = lines[cursor]
+                if not line.strip() or line.lstrip().startswith("#"):
+                    comments.append(line)
+                    cursor += 1
+                    continue
+                item = re.fullmatch(r"( *)- (.+)", line)
+                if item is None:
+                    break
+                width = len(item.group(1))
+                if indentation is not None and width != indentation:
+                    raise SedimentError(f"related list indentation differs at line {cursor + 1}")
+                indentation = width
+                value = scalar_value(item.group(2))
+                if (not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", value)
+                        or any(part in {".", ".."} for part in value.split("/"))):
+                    raise SedimentError(f"related list requires literal document IDs at line {cursor + 1}")
+                items.append(value)
+                cursor += 1
+            if items:
+                replacement = ["related: " + json.dumps(items, ensure_ascii=False), *comments]
+                end -= cursor - index - len(replacement)
+                lines[index:cursor] = replacement
+        index += 1
+    return lines, end
+
+
+def split_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
+    lines, end = frontmatter_lines(markdown)
     fields: dict[str, str] = {}
     for line in lines[1:end]:
         if not line.strip() or line.lstrip().startswith("#"):
@@ -1040,6 +1352,8 @@ def new_path_and_id(result: dict[str, Any], anti_number: int | None) -> tuple[Pa
     if container == "platform-kb":
         if len(parts.parts) < 3 or parts.parts[0] != "platform-kb":
             raise SedimentError("platform-kb doc_id must be platform-kb/<platform>/<slug>")
+        if parts.parts[1] not in platform_directories():
+            raise SedimentError(f"unsupported platform directory: {parts.parts[1]}")
         return REPO_ROOT / "knowledge" / Path(*parts.parts).with_suffix(".md"), proposed
     if container == "tech-docs":
         if parts.parts[0] != "tech-docs":
@@ -1063,7 +1377,7 @@ def write_new(result: dict[str, Any], anti_number: int | None) -> tuple[Path, st
     expected_platform = None
     if result["container"] == "platform-kb":
         platform_dir = path.relative_to(REPO_ROOT / "knowledge" / "platform-kb").parts[0]
-        expected_platform = "harmonyos" if platform_dir == "harmony" else platform_dir
+        expected_platform = platform_directories()[platform_dir]
     rendered = render_document(
         result["markdown"],
         doc_id=doc_id,
@@ -1090,24 +1404,47 @@ def related_ids(markdown: str) -> list[str]:
 
 
 def add_reverse_link(path: Path, new_doc_id: str) -> bool:
-    original = path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="") as handle:
+        original = handle.read()
+    rendered = reverse_link_text(original, new_doc_id)
+    if rendered == original:
+        return False
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(rendered)
+    return True
+
+
+def reverse_link_text(original: str, new_doc_id: str) -> str:
     fields, _ = split_frontmatter(original)
     existing = related_ids(original)
     if new_doc_id in existing:
-        return False
+        return original
     existing.append(new_doc_id)
     rendered_related = "[" + ", ".join(existing) + "]"
-    lines = original.replace("\r\n", "\n").splitlines()
+    lines = original.splitlines(keepends=True)
+    # The parser normalizes block lists, so its closing-line index belongs to
+    # different text. Edit the already validated original span instead.
     end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
     if "related" in fields:
         for index in range(1, end):
-            if FRONTMATTER_KEY_RE.match(lines[index]) and lines[index].split(":", 1)[0] == "related":
-                lines[index] = f"related: {rendered_related}"
+            match = FRONTMATTER_KEY_RE.match(lines[index])
+            if match and match.group(1) == "related":
+                ending = lines[index][len(lines[index].rstrip("\r\n")):]
+                cursor, comments = index + 1, []
+                if not (match.group(2) or "").strip():
+                    while cursor < end:
+                        line = lines[cursor]
+                        if not line.strip() or line.lstrip().startswith("#"):
+                            comments.append(line)
+                        elif re.fullmatch(r" *- .+", line.rstrip("\r\n")) is None:
+                            break
+                        cursor += 1
+                lines[index:cursor] = [f"related: {rendered_related}" + ending, *comments]
                 break
     else:
-        lines.insert(end, f"related: {rendered_related}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return True
+        lines.insert(end, f"related: {rendered_related}" + newline)
+    return "".join(lines)
 
 
 def apply_merge(
@@ -1196,7 +1533,8 @@ def validate_and_commit(dispositions: list[Disposition], kb_index: KbIndexCli) -
     if deny.returncode != 0:
         detail = deny.stderr.strip() or deny.stdout.strip()
         raise SedimentError(f"deny lint exited {deny.returncode}: {detail[:1000]}")
-    require_success(kb_index.command("build"), "kb-index build")
+    # A review branch is not formal DB authority. Validate without publishing it.
+    require_success(kb_index.command("build", "--dry-run"), "kb-index build")
 
     lines = ["chore(kb): auto-sediment candidates", ""]
     for item in dispositions:
@@ -1209,8 +1547,10 @@ def validate_and_commit(dispositions: list[Disposition], kb_index: KbIndexCli) -
 
 
 def marker(item: Disposition) -> str:
-    if item.action in {"new", "merge"}:
+    if item.published:
         return f"（✅ 已沉淀 {item.doc_id}）"
+    if item.action in {"new", "merge"}:
+        return f"（✅ 候选已成文待入库 {item.doc_id}）"
     if item.action == "skip":
         return f"（✅ 判重放弃:已有 {item.doc_id}）"
     return "（❓ 证据不足待裁决）"
@@ -1239,7 +1579,27 @@ def no_change_dispositions(
     return dispositions
 
 
+@contextmanager
+def candidate_update_lock(path: Path):
+    lock_path = path.with_name(".distill-candidates.lock")
+    with lock_path.open("a+", encoding="utf-8") as stream:
+        if lock_path.stat().st_size == 0:
+            stream.write("0")
+            stream.flush()
+        stream.seek(0)
+        lock_exclusive_nonblocking(stream)
+        try:
+            yield
+        finally:
+            unlock(stream)
+
+
 def update_candidates(path: Path, lines: list[str], dispositions: list[Disposition]) -> None:
+    with candidate_update_lock(path):
+        _update_candidates_locked(path, lines, dispositions)
+
+
+def _update_candidates_locked(path: Path, lines: list[str], dispositions: list[Disposition]) -> None:
     try:
         current = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
@@ -1262,7 +1622,12 @@ def update_candidates(path: Path, lines: list[str], dispositions: list[Dispositi
         raise SedimentError(f"cannot atomically update candidates: {error}") from error
 
 
-def update_manual_candidates(
+def update_manual_candidates(path: Path, resolutions: list[ManualResolution]) -> None:
+    with candidate_update_lock(path):
+        _update_manual_candidates_locked(path, resolutions)
+
+
+def _update_manual_candidates_locked(
     path: Path, resolutions: list[ManualResolution]
 ) -> None:
     try:
@@ -1456,6 +1821,7 @@ def print_apply_summary(
         + f"run_id={run_id} phase=apply applied={len(dispositions)} "
         + " ".join(f"{action}={counts[action]}" for action in counts)
         + f" branch={branch}"
+        + f" database_ingested={str(any(item.published for item in dispositions)).lower()}"
     )
 
 
@@ -1482,6 +1848,16 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--apply", metavar="RUN_ID")
     mode.add_argument("--resume", metavar="RUN_ID")
     mode.add_argument("--resolve-manual", metavar="RUN_ID")
+    mode.add_argument("--recover-publication", metavar="OP_KEY",
+                      help="read back an unknown publication without repeating any write")
+    mode.add_argument("--scheduled", action="store_true",
+                      help="use an explicitly enabled, target-bound scheduled publication policy")
+    parser.add_argument("--publish", action="store_true",
+                        help="qualify and formally publish in the same run; default remains draft review")
+    parser.add_argument("--evidence-file", type=Path,
+                        help="optional adapter-produced source bundle (default: KB home/sediment-evidence.json)")
+    parser.add_argument("--evidence-root", type=Path, action="append", default=[],
+                        help="explicit authorized source root; repeat for multiple roots (KB home is always included)")
     parser.add_argument(
         "--source-root", type=Path,
         help="absolute authoring checkout (otherwise use auto-sediment-source.json or this source checkout)",
@@ -1525,6 +1901,10 @@ def parse_args() -> argparse.Namespace:
             parser.error("--resolve-manual requires --approved-by")
     elif args.resolution_file is not None or args.approved_by is not None:
         parser.error("--resolution-file/--approved-by require --resolve-manual")
+    if args.publish and args.resolve_manual:
+        parser.error("--publish cannot use the legacy manual-resolution path")
+    if args.publish and args.scheduled:
+        parser.error("--scheduled cannot be combined with --publish")
     return args
 
 
@@ -1537,8 +1917,21 @@ def run_decide_phase(
     resume: bool,
 ) -> tuple[list[tuple[Candidate, dict[str, Any]]], int]:
     path = decisions_path(home, run_id)
+    snapshot = getattr(args, "knowledge_snapshot", None)
+    originals = snapshot[1] if snapshot is not None else None
     existing = load_decisions(path, recover_truncated_tail=True) if resume else []
-    lines, candidates = load_candidates(candidate_path, args.max_candidates)
+    if originals is not None:
+        for candidate, decision in existing:
+            if decision["action"] != "unsure":
+                check_knowledge(candidate, originals, decision)
+    publish_mode = getattr(args, "publish", False)
+    lines, candidates = load_candidates(candidate_path, sys.maxsize if publish_mode else args.max_candidates)
+    queue = None
+    roots = None
+    if publish_mode:
+        from sediment_state import State
+        queue = State(home)
+        roots = evidence_roots(home, getattr(args, "evidence_root", []))
     if not resume and candidates:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1553,19 +1946,93 @@ def run_decide_phase(
     decided_now = 0
     if pending:
         skill_truth = extract_skill_truth()
-        documents = tracked_doc_map()
+        documents = ({key: item.document.path for key, item in originals.items()}
+                     if originals is not None else tracked_doc_map())
         for candidate in pending:
-            decision = decide_candidate(
+            if decided_now >= args.max_candidates:
+                break
+            reservation = None
+            cached = None
+            if publish_mode:
+                candidate = attach_evidence(candidate, home=home, lines=lines,
+                                            evidence_file=getattr(args, "evidence_file", None),
+                                            extra_roots=getattr(args, "evidence_root", []))
+                target = queue.store.target
+                target_binding = ({key: getattr(target, key) for key in ("backend", "store_id", "routing_epoch")}
+                                  if target is not None else None)
+                bound = qualification_identity(candidate, roots, target=target_binding)
+                due = queue.due(**bound)
+                if not due["due"]:
+                    cached = due.get("result") if due.get("status") == "qualified" else None
+                    if not cached:
+                        continue
+                    if cached.get("publication"):
+                        try:
+                            recover_publication(home, candidate_path, cached["publication"]["op_key"])
+                        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
+                            print(f"auto-sediment: cached publication deferred ({type(error).__name__}); no replay")
+                        continue
+                    candidate = replace(candidate, knowledge_base=cached.get("knowledge_base"))
+                    try:
+                        check_knowledge(candidate, originals, cached["decision"])
+                    except SedimentError:
+                        from memory_review import digest
+                        consumed = (candidate.knowledge_base or {}).get("documents", {})
+                        bound["source_digest"] = digest({"source": bound["source_digest"],
+                            "knowledge": {key: document_identity(originals.get(key)) for key in consumed}})
+                        due = queue.due(**bound)
+                        cached = due.get("result") if not due["due"] and due.get("status") == "qualified" else None
+                        if not due["due"] and not cached:
+                            continue
+                if not cached:
+                    reservation = queue.reserve_call(**bound, wake_id=str(getattr(args, "qualification_wake_id", run_id)))
+                    if not reservation["reserved"]:
+                        continue
+                candidate = replace(candidate, evidence={**candidate.evidence, "qualification_queue": bound})
+            read_ids: set[str] = set()
+            decision = cached["decision"] if cached else decide_candidate(
                 candidate,
                 llm_cmd=args.llm_cmd,
                 kb_index=args.kb_index,
                 skill_truth=skill_truth,
                 timeout=args.per_candidate_timeout,
                 documents=documents,
+                originals=originals,
+                read_ids=read_ids,
+                qualification_roots=roots,
             )
+            if snapshot is not None and not cached:
+                if decision["action"] in {"merge", "skip"}:
+                    read_ids.add(str(decision["target_doc_id"]))
+                    original = originals.get(str(decision["target_doc_id"]))
+                    if original is not None:
+                        read_ids.update(original.document.related)
+                if decision["action"] in {"new", "merge"}:
+                    try:
+                        read_ids.update(related_ids(decision["markdown"]))
+                    except SedimentError:
+                        # Preserve malformed drafts too; apply will report the
+                        # validation error without paying to regenerate evidence.
+                        pass
+                candidate = replace(candidate, knowledge_base=bind_knowledge(snapshot, read_ids))
+            if reservation is not None:
+                qualified = qualify_decision(candidate, decision, roots)
+                if qualified["status"] == "qualified":
+                    try:
+                        preview_publication_draft(decision, originals)
+                    except (SedimentError, ValueError, KeyError, TypeError):
+                        decision = {**decision, "processing": {"status": "processing_failed",
+                                    "kind": "invalid_output", "retryable": True},
+                                    "reason": "正式成文预检未通过；核对目标身份、容器、目录和完整v2稿件后有界重试；未取号或写入"}
+                        qualified = qualify_decision(candidate, decision, roots)
+                queue.finish(reservation, qualified["status"], result={"decision": decision,
+                    "knowledge_base": candidate.knowledge_base, "qualification": qualified},
+                    failure_kind=qualified.get("failure_kind"))
             append_decision(path, candidate, decision)
             existing.append((candidate, decision))
             decided_now += 1
+            if publish_mode and (decision.get("processing") or {}).get("kind") in {"host_denied", "budget_exhausted"}:
+                break
     print_decide_summary(
         run_id,
         decided=decided_now,
@@ -1574,6 +2041,444 @@ def run_decide_phase(
         decision_file=path,
     )
     return existing, len(candidates)
+
+
+def qualification_identity(candidate, roots, *, target=None):
+    from memory_review import digest, review_context
+    value = candidate_input(candidate)
+    dossier = review_context(value, sources=(candidate.evidence or {}).get("sources", []), allowed_roots=roots)
+    available = [{key: item[key] for key in ("source_id", "kind", "sha256", "version", "status", "reason") if key in item}
+                 for item in dossier["sources"]]
+    version = lambda names: digest([hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in names])
+    return {"candidate_digest": digest({"lesson": candidate.lesson, "context_sha256": candidate.context_sha256}),
+            "source_digest": digest({"input": value, "availability": available,
+                                      "knowledge_target": target,
+                                      "adapter_error": (candidate.evidence or {}).get("source_adapter_error")}),
+            "rule_version": version(["memory_review.py", "sedimentation_schema.py"]),
+            "generator_version": version(["auto-sediment.py", "sediment_sources.py", "sediment_state.py"])}
+
+
+def draft_location(candidate: Candidate, decision: dict[str, Any]) -> str:
+    digest = hashlib.sha256(decision.get("markdown", "").encode("utf-8")).hexdigest()
+    return f"candidate_line_index={candidate.line_index} draft_sha256={digest}"
+
+
+@contextmanager
+def draft_context(run_id: str, candidate: Candidate, decision: dict[str, Any]):
+    """Locate a failed draft without echoing its private content or changing exit semantics."""
+    try:
+        yield
+    except SedimentError as error:
+        raise type(error)(
+            f"run_id={run_id} {draft_location(candidate, decision)}: {error}"
+        ) from error
+
+
+def _publish_review_import(destination: Path, rendered: str) -> None:
+    """No-clobber review artifact; exact replay must sync before acknowledgment."""
+    if os.name == "nt":
+        import windows_secure_store as store
+        parent = store.Directory(destination.parent)
+        raw = rendered.encode("utf-8")
+        try:
+            try:
+                parent.publish(destination.name, raw)
+            except FileExistsError:
+                def verify_existing():
+                    try:
+                        return parent.verify_bytes(destination.name, raw)
+                    except (OSError, ValueError) as error:
+                        raise SedimentError("review artifact already exists with different content or unsafe state") from error
+                before = verify_existing()
+                # A prior rename could be visible after a failed directory
+                # sync. Exact bytes alone do not acknowledge that publication.
+                parent.flush()
+                if verify_existing() != before:
+                    raise SedimentError("review artifact changed during directory sync")
+        finally:
+            parent.close()
+        return
+    descriptor, temporary = tempfile.mkstemp(prefix=".import-", dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(rendered)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            if destination.read_text(encoding="utf-8") != rendered:
+                raise SedimentError("review artifact already exists with different content")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def qualify_decision(candidate, decision, allowed_roots):
+    from memory_review import qualify_candidate
+    if decision["action"] == "skip":
+        from memory_review import digest
+        result = {"schema": "sulde-memory-review-v1", "status": "low_increment", "project_value": "unknown",
+                  "candidate_sha256": digest(candidate_input(candidate)), "evidence_status": "inconclusive",
+                  "knowledge_eligibility": "not_eligible", "knowledge_write_performed": False, "business_authority": False}
+        return {**result, "qualification_sha256": digest(result)}
+    return qualify_candidate(candidate_input(candidate), sources=(candidate.evidence or {}).get("sources", []),
+        assessment=decision.get("review"), allowed_roots=allowed_roots,
+        markdown=decision["markdown"], processing_error=decision.get("processing"),
+        public_metadata={"source_ref": "memory-review:" + hashlib.sha256(candidate.lesson.encode()).hexdigest()})
+
+
+def preview_publication_draft(decision, originals):
+    """Reuse formal render/identity/v2 invariants before caching qualification.
+
+    Previewing a new anti-pattern uses only the snapshot's prospective number;
+    it neither reserves a number nor writes a draft, database or source file.
+    Shared batch links/CAS remain the formal transaction's responsibility.
+    """
+    if decision["action"] == "merge":
+        target = str(decision["target_doc_id"])
+        old = originals.get(target)
+        if old is None:
+            raise SedimentError("merge target does not exist")
+        render_document(decision["markdown"], doc_id=target, container=old.document.container,
+                        expected_platform=old.document.platform, stamp_auto=False,
+                        base_markdown=old.content, strict_identity=True)
+    elif decision["action"] == "new":
+        number = (max((int(key[3:]) for key in originals if re.fullmatch(r"ap-\d{4}", key)), default=0) + 1
+                  if decision["container"] == "anti-patterns" else None)
+        path, identity = new_path_and_id(decision, number)
+        if identity in originals:
+            raise SedimentError("new identity already exists")
+        platform = (platform_directories()[path.relative_to(REPO_ROOT).parts[2]]
+                    if decision["container"] == "platform-kb" else None)
+        render_document(decision["markdown"], doc_id=identity,
+                        container=decision["container"], expected_platform=platform)
+
+
+def qualify_decisions(home, run_id, decisions, allowed_roots):
+    """Keep processing failures and semantic evidence gaps distinct and resumable."""
+    from memory_review import qualify_candidate
+    eligible, qualifications = [], []
+    audit = home / "sediment-runs" / f"qualifications-{run_id}.jsonl"
+    audit.parent.mkdir(parents=True, exist_ok=True)
+    for candidate, decision in decisions:
+        if decision["action"] == "skip":
+            eligible.append((candidate, decision))
+            continue
+        result = qualify_decision(candidate, decision, allowed_roots)
+        with audit.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"line_index": candidate.line_index, "qualification": result,
+                                     "ts": utc_now()}, ensure_ascii=False, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        print(f"auto-sediment: candidate={candidate.line_index} qualification={result['status']}")
+        if result["status"] == "qualified" and decision["action"] in {"new", "merge"}:
+            eligible.append((candidate, decision))
+            qualifications.append(result)
+    return eligible, qualifications
+
+
+def publication_backend(home):
+    store = knowledge_store()
+    package = store.__package__
+    target = import_module(".storage", package).resolve(home)
+    pg = import_module(".pg_store", package) if target.backend == "postgres" else None
+
+    def observe(op_key, canonical_payload):
+        state = (pg.op_status(target, op_key) if pg is not None
+                 else store.op_status(home / "kb.db", op_key))
+        if state.get("state") != "committed":
+            return {"status": "unknown", "operation_state": state.get("state", "unknown")}
+        from memory_review import digest
+        if state.get("import_digest") != digest(canonical_payload):
+            return {"status": "unknown", "operation_state": "receipt_payload_mismatch"}
+        expected = {item.document.doc_id: item for item in (
+            store.original(entry["source_path"], entry["content"], "curated", entry["source_ref"])
+            for entry in canonical_payload["documents"])}
+        receipt = state.get("result") or {}
+        rows = receipt.get("documents", receipt.get("imports", []))
+        if (not isinstance(rows, list) or len(rows) != len(expected)
+                or {row.get("doc_id") for row in rows} != set(expected)):
+            return {"status": "unknown", "operation_state": "receipt_documents_mismatch"}
+        current = True
+        for row in rows:
+            item = expected[row["doc_id"]]
+            if row.get("sha256") != item.document.sha256 or type(row.get("revision")) is not int:
+                return {"status": "unknown", "operation_state": "receipt_revision_mismatch"}
+            historical = (pg.read_document(target, row["doc_id"], revision=row["revision"]) if pg is not None
+                          else store.read_document(home / "kb.db", row["doc_id"], revision=row["revision"]))
+            if historical.get("sha256") != item.document.sha256 or historical.get("content") != item.content:
+                return {"status": "unknown", "operation_state": "history_content_mismatch"}
+            current = current and historical.get("is_current", True)
+        if not current:
+            return {"status": "complete", "operation_state": "committed",
+                    "scope": "historical_publication", "originals_and_history": "verified",
+                    "index": "atomic_commit_receipt_not_current_retrieval_probe",
+                    "current_retrieval_claimed": False}
+        verified = store.verify_import(home / "kb.db", canonical_payload)
+        return {"status": "complete" if verified.get("status") == "complete" else "unknown",
+                "operation_state": "committed", "verification": verified}
+
+    return target, pg, observe
+
+
+def formal_publish(home, run_id, payload, decisions, qualifications, dispositions):
+    """Use the existing store/index transaction and independent same-target reads."""
+    from memory_review import digest
+    from knowledge_publish import publish
+    store = knowledge_store()
+    package = store.__package__
+    target, pg, observe = publication_backend(home)
+    source_keys = sorted(digest(candidate_input(candidate)) for candidate, decision in decisions
+                         if decision["action"] in {"new", "merge"})
+    work_key = "sediment:" + digest(source_keys)
+    aggregate = {"status": "qualified", "qualification_sha256": digest(qualifications),
+                 "qualifications": qualifications}
+    owner = f"auto-sediment:{run_id}:{os.getpid()}"
+    reservations = {item.doc_id: item.reservation for item in dispositions if item.reservation is not None}
+    binding = {"work_key": work_key, "qualification_revision": 1,
+               "qualification_sha256": aggregate["qualification_sha256"], "owner": owner,
+               "reservations": reservations}
+    builder = import_module(".build", package)
+
+    def write(op_key, operation_binding):
+        job_binding = (pg.prepare_publication(target, work_key=work_key, qualification=aggregate,
+                                             revision=1, owner=owner) if pg is not None else binding)
+        job_binding = {**job_binding, "reservations": reservations}
+        return builder.build_index(REPO_ROOT, payload=payload, path=home / "kb.db",
+                                   require_existing=True, op_key=op_key, work_binding=job_binding)
+
+    return publish(home, payload=payload, work_binding={"work_key": work_key,
+                   "qualification_sha256": aggregate["qualification_sha256"], "reservations": reservations},
+                   qualifications=qualifications, target=target.describe(), writer=write, observe=observe,
+                   context={"run_id": run_id, "decisions_sha256": hashlib.sha256(decisions_path(home, run_id).read_bytes()).hexdigest(),
+                            "dispositions": [{"line_index": item.candidate.line_index, "doc_id": item.doc_id,
+                                              "action": item.action} for item in dispositions]})
+
+
+def recover_publication(home, candidate_path, op_key):
+    from knowledge_publish import recover
+    from memory_review import digest
+    target, _, observe = publication_backend(home)
+    try:
+        result = recover(home, op_key, target=target.describe(), observe=observe)
+    except (ValueError, KeyError, TypeError) as error:
+        raise SedimentError("publication recovery binding unavailable or invalid") from error
+    print(f"auto-sediment: recovery={result['status']} op_key={op_key} readback_only=true")
+    if result["status"] != "verified":
+        return 2
+    context = result["context"]
+    run_id = validate_run_id(context["run_id"])
+    path = decisions_path(home, run_id)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != context["decisions_sha256"]:
+        raise SedimentError("publication recovery decisions changed; keep verified operation without advancing markers")
+    decisions = dict((candidate.line_index, (candidate, decision)) for candidate, decision in load_decisions(path))
+    selected = [decisions[item["line_index"]] for item in context["dispositions"]]
+    keys = sorted(digest(candidate_input(candidate)) for candidate, decision in selected
+                  if decision["action"] in {"new", "merge"})
+    if "sediment:" + digest(keys) != result["binding"]["work"]["work_key"]:
+        raise SedimentError("publication recovery input identity mismatch")
+    lines = candidate_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    current_candidates = load_candidates_from_lines(lines)
+    pending = []
+    for entry in context["dispositions"]:
+        candidate, decision = decisions[entry["line_index"]]
+        located = [current for current in current_candidates if current.lesson == candidate.lesson
+                   and current.context_sha256 == candidate.context_sha256]
+        if len(located) == 1:
+            candidate = replace(candidate, line_index=located[0].line_index)
+        if decision["action"] != entry["action"]:
+            raise SedimentError("publication recovery action mismatch")
+        disposition = Disposition(candidate, entry["action"], entry["doc_id"], decision["reason"],
+                                  published=entry["action"] in {"new", "merge"})
+        resolved = RESOLVED_CANDIDATE_RE.match(lines[candidate.line_index].rstrip("\r\n"))
+        if resolved and resolved.group("lesson").strip() == candidate.lesson and resolved.group("marker") == marker(disposition):
+            continue
+        validate_decision_candidates(lines, [(candidate, decision)])
+        pending.append(disposition)
+    from sediment_state import State
+    state = State(home)
+    for candidate, decision in selected:
+        bound = (candidate.evidence or {}).get("qualification_queue")
+        if bound and decision["action"] in {"new", "merge"}:
+            cached = state.due(**bound)
+            if cached.get("status") == "qualified" and (cached.get("result") or {}).get("qualification"):
+                state.note_publication(**bound, op_key=op_key,
+                    qualification_sha256=cached["result"]["qualification"]["qualification_sha256"])
+    if pending:
+        update_candidates(candidate_path, lines, pending)
+    from knowledge_publish import acknowledge_projection
+    acknowledge_projection(home, op_key)
+    print(f"auto-sediment: publication markers recovered={len(pending)}; database_write=false")
+    return 0
+
+
+def recover_pending_publications(home, candidate_path):
+    """Bounded readback of started/unknown delivery, independent of model budget."""
+    directory = home / "sediment-runs/pending-publications"
+    if not directory.is_dir():
+        return
+    for path in sorted(directory.glob("*.json"))[:10]:
+        try:
+            pointer = json.loads(path.read_text(encoding="utf-8"))
+            recover_publication(home, candidate_path, pointer["op_key"])
+        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
+            print(f"auto-sediment: publication recovery deferred ({type(error).__name__}); audit retained")
+
+
+def database_review(home, run_id, decisions, lines, candidate_path, snapshot, *,
+                    publish=False, allowed_roots=()) -> int:
+    """Prepare the existing ingest payload, never mutate originals or Git sources."""
+    originals = snapshot[1]
+    qualifications = []
+    if publish:
+        decisions, qualifications = qualify_decisions(home, run_id, decisions, allowed_roots)
+        if not decisions:
+            print("auto-sediment: no qualified publication; candidates retained for bounded recovery")
+            return 0
+    changes: dict[str, dict[str, Any]] = {}
+    dispositions: list[Disposition] = []
+    reverse_links: list[tuple[Candidate, dict[str, Any], str, str]] = []
+    next_number = max((int(key[3:]) for key in originals
+                       if re.fullmatch(r"ap-\d{4}", key)), default=0) + 1
+    source_ref = "auto-sediment:" + run_id + ":decisions-sha256:" + hashlib.sha256(
+        decisions_path(home, run_id).read_bytes()).hexdigest()
+    if publish:
+        from memory_review import digest
+        source_ref = "memory-review:" + digest(qualifications)
+
+    for candidate, decision in decisions:
+        with draft_context(run_id, candidate, decision):
+            action = decision["action"]
+            reservation = None
+            if action != "unsure":
+                check_knowledge(candidate, originals, decision)
+            doc_id = str(decision.get("target_doc_id") or "")
+            if action in {"merge", "skip"} and doc_id not in originals:
+                raise SedimentError(f"{action} target does not exist: {doc_id}")
+            if action == "new":
+                number = next_number if decision["container"] == "anti-patterns" else None
+                if number is not None and publish:
+                    from memory_review import digest
+                    target, pg, _ = publication_backend(home)
+                    reservation = {"reservation_key": "sediment:" + digest(candidate_input(candidate)),
+                                   "draft_digest": hashlib.sha256(decision["markdown"].encode("utf-8")).hexdigest()}
+                    reserved = (pg.reserve_number(target, **reservation) if pg is not None
+                                else knowledge_store().reserve_number(home / "kb.db", **reservation))
+                    number = int(reserved.removeprefix("ap-"))
+                path, doc_id = new_path_and_id(decision, number)
+                if doc_id in originals or doc_id in changes:
+                    raise SedimentError(f"new identity already exists: {doc_id}")
+                if number is not None:
+                    next_number += 1
+                path = path.relative_to(REPO_ROOT)
+                platform = None
+                if decision["container"] == "platform-kb":
+                    platform = platform_directories()[path.parts[2]]
+                content = render_document(decision["markdown"], doc_id=doc_id,
+                                          container=decision["container"], expected_platform=platform)
+                if number is not None:
+                    content = re.sub(r"^# \d{4} ", f"# {number:04d} ", content, count=1, flags=re.M)
+                relations = related_ids(content)
+                if relations:
+                    reverse_links.append((candidate, decision, relations[0], doc_id))
+            elif action == "merge":
+                if doc_id in changes:
+                    raise SedimentError(f"multiple drafts target one identity; consolidate for review: {doc_id}")
+                old = originals[doc_id]
+                path = old.document.path
+                content = render_document(decision["markdown"], doc_id=doc_id,
+                                          container=old.document.container,
+                                          expected_platform=old.document.platform, stamp_auto=False,
+                                          base_markdown=old.content, strict_identity=True)
+            if action in {"new", "merge"}:
+                changes[doc_id] = {"source_path": path.as_posix(), "content": content, "source_ref": source_ref}
+                if doc_id in originals:
+                    changes[doc_id]["expected_sha256"] = originals[doc_id].document.sha256
+            dispositions.append(Disposition(candidate, action, doc_id or None, str(decision["reason"]), reservation=reservation))
+
+    for candidate, decision, target, new_id in reverse_links:
+        with draft_context(run_id, candidate, decision):
+            if target not in changes:
+                old = originals.get(target)
+                if old is None:
+                    raise SedimentError(f"related target does not exist: {target}")
+                changes[target] = {"source_path": old.document.path.as_posix(), "content": old.content,
+                                   "source_ref": source_ref, "expected_sha256": old.document.sha256}
+            changes[target]["content"] = reverse_link_text(changes[target]["content"], new_id)
+
+    payload = {"schema": "sulde-knowledge-import-v1", "documents": list(changes.values())}
+    try:
+        if changes:
+            knowledge_store().apply_import(originals, payload)
+            # Reuse the normal secret/deny validator on candidate-only scratch data.
+            with tempfile.TemporaryDirectory(prefix="sulde-sediment-review-") as scratch:
+                root = Path(scratch)
+                paths = []
+                for entry in payload["documents"]:
+                    path = root / entry["source_path"]
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(entry["content"], encoding="utf-8")
+                    paths.append(str(path))
+                denied = run_command([sys.executable, str(RUNTIME_ROOT / "scripts/kb/kb-deny-lint.py"),
+                                      "--repo-root", str(root), *paths])
+                if denied.returncode == 1:
+                    raise DenyInterception("deny lint rejected generated knowledge")
+                if denied.returncode:
+                    raise SedimentError("deny lint unavailable: " + denied.stderr[:1000])
+        # Draft generation is an unstable interval. Recheck only consumed identities;
+        # formal ingest independently performs CAS again (this preview reserves nothing).
+        current = knowledge_snapshot(home)
+        if current is None:
+            raise SedimentError("knowledge authority changed during review")
+        for candidate, decision in decisions:
+            with draft_context(run_id, candidate, decision):
+                if decision["action"] != "unsure":
+                    check_knowledge(candidate, current[1], decision)
+        if changes:
+            knowledge_store().apply_import(current[1], payload)
+    except (ValueError, sqlite3.Error) as error:
+        # The store validates cross-document constraints as a batch. Include its
+        # document-to-draft map without guessing which draft caused the failure.
+        locations = "; ".join(
+            f"doc_id={item.doc_id} {draft_location(candidate, decision)}"
+            for item, (candidate, decision) in zip(dispositions, decisions)
+            if item.action in {"new", "merge"}
+        )
+        raise SedimentError(f"run_id={run_id} batch_validation [{locations}]: {error}") from error
+
+    if changes:
+        destination = home / "sediment-runs" / f"import-{run_id}.json"
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        # Publish exclusively. An interrupted marker update can reuse the exact
+        # artifact, but no replay may overwrite another review with this run id.
+        _publish_review_import(destination, rendered)
+        print(f"auto-sediment: review_import={destination} knowledge_revision={snapshot[0]}")
+        if publish:
+            publication = formal_publish(home, run_id, payload, decisions, qualifications, dispositions)
+            print("auto-sediment: publication=" + json.dumps(publication, ensure_ascii=False))
+            if publication["status"] != "verified":
+                # Preserve the pending source marker. Recovery observes this op;
+                # it never invokes the writer again to guess whether it committed.
+                return 2
+            from sediment_state import State
+            state = State(home)
+            by_candidate = {item["candidate_sha256"]: item for item in qualifications}
+            from memory_review import digest
+            for candidate, decision in decisions:
+                bound = (candidate.evidence or {}).get("qualification_queue")
+                qualified = by_candidate.get(digest(candidate_input(candidate)))
+                if bound and qualified:
+                    state.note_publication(**bound, op_key=publication["op_key"],
+                                           qualification_sha256=qualified["qualification_sha256"])
+            dispositions = [replace(item, published=True) if item.action in {"new", "merge"} else item
+                            for item in dispositions]
+    append_log(home, run_id, "none", dispositions)
+    update_candidates(candidate_path, lines, dispositions)
+    if changes and publish:
+        from knowledge_publish import acknowledge_projection
+        acknowledge_projection(home, publication["op_key"])
+    print_apply_summary(run_id, "none", dispositions)
+    return 0
 
 
 def run_apply_phase(
@@ -1591,6 +2496,16 @@ def run_apply_phase(
         return 0
     lines, _ = load_candidates(candidate_path, sys.maxsize)
     validate_decision_candidates(lines, decisions)
+    snapshot = knowledge_snapshot(home)
+    if snapshot is not None:
+        return database_review(home, run_id, decisions, lines, candidate_path, snapshot,
+                               publish=getattr(args, "publish", False),
+                               allowed_roots=(evidence_roots(home, getattr(args, "evidence_root", []))
+                                              if getattr(args, "publish", False) else [home]))
+    if getattr(args, "publish", False):
+        raise SedimentError("formal publication requires an initialized knowledge database")
+    if any(candidate.knowledge_base is not None for candidate, _ in decisions):
+        raise SedimentError("database authority missing; decisions cannot fall back to source")
     if not any(decision["action"] in {"new", "merge"} for _, decision in decisions):
         dispositions = no_change_dispositions(decisions)
         append_log(home, run_id, "none", dispositions)
@@ -1649,7 +2564,8 @@ def run_manual_resolution(
             "manual resolutions must cover every unsure candidate exactly once: "
             f"missing={missing} extra={extra}"
         )
-    documents = tracked_doc_map()
+    snapshot = knowledge_snapshot(home)
+    documents = snapshot[1] if snapshot is not None else tracked_doc_map()
     for line_index, resolution in supplied.items():
         candidate = unsure[line_index]
         if resolution.candidate.lesson != candidate.lesson:
@@ -1682,13 +2598,59 @@ def run_manual_resolution(
     return 0
 
 
+def scheduled_target(home: Path, args):
+    """Worker opt-in, separate from installing code and from business authority."""
+    state = _load_module(Path(__file__).with_name("sediment_state.py"), name="sediment_state")
+    try:
+        policy = state.publication_policy(home)
+    except state.StateError as error:
+        raise SedimentError(str(error)) from error
+    if policy is None:
+        return None
+    limit = policy.get("max_candidates")
+    storage = import_module(".storage", knowledge_store().__package__)
+    target = storage.resolve(home)
+    if any(policy.get(key) != getattr(target, key) for key in ("backend", "store_id", "routing_epoch")):
+        raise SedimentError("scheduled publication policy target differs from current storage")
+    args.publish = True
+    args.max_candidates = min(args.max_candidates, limit)
+    return storage.request_identity(target)
+
+
 def main() -> int:
-    global REPO_ROOT
     args = parse_args()
     home = kb_home()
+    if not args.scheduled:
+        return run_work(args, home)
     try:
-        binding = resolve_source_binding(args, home)
-        REPO_ROOT = binding.root
+        identity = scheduled_target(home, args)
+    except (SedimentError, OSError, RuntimeError, ImportError) as error:
+        print(f"auto-sediment: scheduled publication unavailable ({type(error).__name__}); no work started",
+              file=sys.stderr)
+        return 2
+    if identity is None:
+        print(json.dumps({"status": "disabled", "worker": "auto-sediment",
+                          "reason": "scheduled_publication_not_enabled", "work_started": False}))
+        return 0
+    previous = os.environ.get("SULDE_STORAGE_EXPECTED")
+    os.environ["SULDE_STORAGE_EXPECTED"] = json.dumps(identity)
+    try:
+        return run_work(args, home)
+    finally:
+        if previous is None:
+            os.environ.pop("SULDE_STORAGE_EXPECTED", None)
+        else:
+            os.environ["SULDE_STORAGE_EXPECTED"] = previous
+
+
+def run_work(args, home: Path) -> int:
+    global REPO_ROOT
+    try:
+        args.knowledge_snapshot = knowledge_snapshot(home)
+        binding = None
+        if args.knowledge_snapshot is None:
+            binding = resolve_source_binding(args, home)
+            REPO_ROOT = binding.root
     except (SedimentError, OSError, UnicodeError) as error:
         print(f"auto-sediment: {error}", file=sys.stderr)
         return 2
@@ -1696,6 +2658,7 @@ def main() -> int:
     if (
         not args.decide_only
         and not args.resolve_manual
+        and binding is not None
         and os.environ.get(ISOLATED_RUN_ENV) != "1"
     ):
         try:
@@ -1705,7 +2668,7 @@ def main() -> int:
             return 2
     args.kb_index = KbIndexCli(home, args.kb_index_root, args.kb_index_python)
     candidate_path = home / "distill-candidates.md"
-    if not args.apply and not args.resume and not args.resolve_manual:
+    if not args.publish and not args.apply and not args.resume and not args.resolve_manual and not args.recover_publication:
         _, pending = load_candidates(candidate_path, args.max_candidates)
         if not pending:
             run_id = new_run_id()
@@ -1721,7 +2684,20 @@ def main() -> int:
     lock_handle = None
     try:
         lock_handle = acquire_lock(home / "auto-sediment.lock")
-        require_source_not_relocating(home, binding)
+        if binding is not None:
+            require_source_not_relocating(home, binding)
+        if args.publish:
+            from distill_state import Store
+            if not candidate_path.exists() or (home / "memory.db").exists() or os.environ.get("SULDE_STORAGE_CONFIG") or (home / "storage.json").exists():
+                try:
+                    runtime = _load_module(Path(__file__).with_name("auto-distill.py"))
+                    runtime.rebuild_candidate_projection(home)
+                except (OSError, ValueError, RuntimeError, ImportError, KeyError, sqlite3.Error) as error:
+                    if not candidate_path.exists():
+                        raise SedimentError("candidate source projection unavailable") from error
+            recover_pending_publications(home, candidate_path)
+        if args.recover_publication:
+            return recover_publication(home, candidate_path, args.recover_publication)
         if args.resolve_manual:
             return run_manual_resolution(
                 args,
@@ -1773,50 +2749,51 @@ def _apply_and_finish(
     anti_number = next_anti_number(documents)
     dispositions: list[Disposition] = []
     for candidate, decision in decisions:
-        action = decision["action"]
-        if action == "new":
-            number = anti_number if decision["container"] == "anti-patterns" else None
-            if number is not None:
-                anti_root = REPO_ROOT / "knowledge" / "anti-patterns"
-                while f"ap-{number:04d}" in documents or any(
-                    anti_root.glob(f"{number:04d}-*.md")
-                ):
-                    number += 1
-            path, doc_id = write_new(decision, number)
-            if number is not None:
-                anti_number = number + 1
-            documents[doc_id] = path
-            changed_paths = [path]
-            relations = related_ids(path.read_text(encoding="utf-8"))
-            if relations:
-                related_target = documents.get(relations[0])
-                if related_target is None:
-                    raise SedimentError(f"related target does not exist: {relations[0]}")
-                if add_reverse_link(related_target, doc_id):
-                    changed_paths.append(related_target)
-            dispositions.append(
-                Disposition(
-                    candidate,
-                    action,
-                    doc_id,
-                    str(decision["reason"]),
-                    tuple(changed_paths),
+        with draft_context(run_id, candidate, decision):
+            action = decision["action"]
+            if action == "new":
+                number = anti_number if decision["container"] == "anti-patterns" else None
+                if number is not None:
+                    anti_root = REPO_ROOT / "knowledge" / "anti-patterns"
+                    while f"ap-{number:04d}" in documents or any(
+                        anti_root.glob(f"{number:04d}-*.md")
+                    ):
+                        number += 1
+                path, doc_id = write_new(decision, number)
+                if number is not None:
+                    anti_number = number + 1
+                documents[doc_id] = path
+                changed_paths = [path]
+                relations = related_ids(path.read_text(encoding="utf-8"))
+                if relations:
+                    related_target = documents.get(relations[0])
+                    if related_target is None:
+                        raise SedimentError(f"related target does not exist: {relations[0]}")
+                    if add_reverse_link(related_target, doc_id):
+                        changed_paths.append(related_target)
+                dispositions.append(
+                    Disposition(
+                        candidate,
+                        action,
+                        doc_id,
+                        str(decision["reason"]),
+                        tuple(changed_paths),
+                    )
                 )
-            )
-        elif action == "merge":
-            path, doc_id, reason = apply_merge(candidate, decision, documents)
-            dispositions.append(Disposition(candidate, action, doc_id, reason, (path,)))
-        elif action == "skip":
-            target_id = str(decision["target_doc_id"])
-            if target_id not in documents:
-                raise SedimentError(f"skip target does not exist: {target_id}")
-            dispositions.append(
-                Disposition(candidate, action, target_id, str(decision["reason"]))
-            )
-        else:
-            dispositions.append(
-                Disposition(candidate, action, None, str(decision["reason"]))
-            )
+            elif action == "merge":
+                path, doc_id, reason = apply_merge(candidate, decision, documents)
+                dispositions.append(Disposition(candidate, action, doc_id, reason, (path,)))
+            elif action == "skip":
+                target_id = str(decision["target_doc_id"])
+                if target_id not in documents:
+                    raise SedimentError(f"skip target does not exist: {target_id}")
+                dispositions.append(
+                    Disposition(candidate, action, target_id, str(decision["reason"]))
+                )
+            else:
+                dispositions.append(
+                    Disposition(candidate, action, None, str(decision["reason"]))
+                )
 
     validate_and_commit(dispositions, args.kb_index)
     append_log(home, run_id, branch, dispositions)

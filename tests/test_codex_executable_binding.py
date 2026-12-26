@@ -85,43 +85,29 @@ class CodexExecutableBindingTests(unittest.TestCase):
             runtime.codex_capability_preflight(str(self.executable), [], test_mode=False)
         probe.assert_not_called()
 
-    def test_installation_rejects_changes_during_cli_or_broker_probes(self):
+    def test_installation_rejects_changes_during_cli_probes(self):
         from tests.test_codex_plugin_install import load_installer
         installer = load_installer()
         plugin = self.root / "plugin"
         runtime_kb = plugin / "runtime/scripts/kb"
         runtime_kb.mkdir(parents=True)
-        for name in ("agent-runtime.py", "codex_cli_contract.py", "native_agent_broker.py"):
+        for name in ("agent-runtime.py", "codex_cli_contract.py"):
             (runtime_kb / name).write_text("# synthetic installed module\n")
-        broker = runtime_kb / "native_agent_broker.py"
-        broker_result = json.dumps({
-            "schema": "sulde-native-broker-self-check-v1",
-            "broker_protocol_spec_version": installer.BROKER_PROTOCOL_SPEC_VERSION,
-            "broker_sha256": hashlib.sha256(broker.read_bytes()).hexdigest(),
-            "broker_path": str(broker.resolve()),
-        })
         cli_result = {"version": installer.AUDITED_CODEX_VERSION,
                       "help_observation_sha256": hashlib.sha256(b"synthetic help").hexdigest()}
         generation = {"generation": "synthetic:runtime", "runtime_tree_sha256": "a" * 64}
-        for boundary in ("cli", "broker"):
-            def smoke(*args):
-                if boundary == "cli":
-                    self.executable.write_bytes(b"changed during CLI probe")
-                return cli_result
-            def runner(command, **kwargs):
-                if boundary == "broker":
-                    self.executable.write_bytes(b"changed during broker probe")
-                return installer.CommandResult(tuple(command), 0, broker_result, "")
-            self.executable.write_bytes(b"synthetic initial identity")
-            with (
-                self.subTest(boundary=boundary),
-                mock.patch.dict(os.environ, {"SULDE_TEST_MODE": "0"}),
-                mock.patch.object(installer, "_codex_cli_installed_smoke", side_effect=smoke),
-                self.assertRaisesRegex(installer.InstallError, "changed"),
-            ):
-                installer._installed_native_runtime_authority(
-                    plugin, generation, registry_codex=str(self.executable), runner=runner,
-                )
+        def smoke(*args):
+            self.executable.write_bytes(b"changed during CLI probe")
+            return cli_result
+        self.executable.write_bytes(b"synthetic initial identity")
+        with (
+            mock.patch.dict(os.environ, {"SULDE_TEST_MODE": "0"}),
+            mock.patch.object(installer, "_codex_cli_installed_smoke", side_effect=smoke),
+            self.assertRaisesRegex(installer.InstallError, "changed"),
+        ):
+            installer._installed_native_runtime_authority(
+                plugin, generation, registry_codex=str(self.executable), runner=installer.run_command,
+            )
 
     @unittest.skipIf(os.name == "nt", "POSIX symlink fixture")
     def test_alias_retarget_cannot_redirect_a_bound_executable(self):

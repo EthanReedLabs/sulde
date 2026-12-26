@@ -42,7 +42,7 @@ class KnowledgeHistoryTests(unittest.TestCase):
                 str(self.repo),
                 "config",
                 "user.email",
-                "fixture@example.test",
+                "fixture@example.com",
             ],
             check=True,
         )

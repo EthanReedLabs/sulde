@@ -12,29 +12,92 @@ start without polling.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from sulde.platform import path_guard as _path_guard
+except ModuleNotFoundError:
+    _pg_name = "_sulde_claude_md_path_guard"
+    _path_guard = sys.modules.get(_pg_name)
+    if _path_guard is None:
+        _pg_spec = importlib.util.spec_from_file_location(
+            _pg_name, Path(__file__).resolve().parents[2] / "sulde" / "platform" / "path_guard.py"
+        )
+        if _pg_spec is None or _pg_spec.loader is None:
+            raise
+        _path_guard = importlib.util.module_from_spec(_pg_spec)
+        sys.modules[_pg_name] = _path_guard
+        _pg_spec.loader.exec_module(_path_guard)
+
+has_symlink_ancestor = _path_guard.has_symlink_ancestor
+is_reparse_or_symlink = _path_guard.is_reparse_or_symlink
+read_bounded_regular_bytes = _path_guard.read_bounded_regular_bytes
 from sulde_common import SuldeConfig
 
 DEFAULT_INJECT_LINES = 60
+MAX_CLAUDE_MD_BYTES = 128 * 1024
+
+
+def _is_within_root(target: Path, project_root: Path) -> bool:
+    try:
+        root_resolved = project_root.resolve(strict=True)
+        if is_reparse_or_symlink(target) or has_symlink_ancestor(target, stop_at=root_resolved):
+            return False
+        resolved = target.resolve(strict=True)
+        return resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+
+
+def _native_rules_already_loaded(config: SuldeConfig, payload: dict[str, Any]) -> bool:
+    """Skip redundant CLAUDE.md injection when the active host already loads native rules."""
+    client = str(payload.get("client") or "").strip().lower()
+    if not client and any(
+        os.environ.get(key) for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SESSION_ID")
+    ):
+        client = "claude"
+    cwd_raw = payload.get("cwd") or payload.get("working_directory")
+    if isinstance(cwd_raw, str) and cwd_raw.strip():
+        try:
+            cwd_resolved = Path(cwd_raw.strip()).expanduser().resolve()
+            root_resolved = config.project_root.resolve()
+            same_workspace = cwd_resolved == root_resolved or cwd_resolved.is_relative_to(root_resolved)
+        except OSError:
+            same_workspace = False
+    else:
+        same_workspace = True
+    if not same_workspace:
+        return False
+    if client == "claude":
+        return True
+    if client in {"codex", "agy"}:
+        native_names = ("AGENTS.md",) if client == "codex" else ("AGENTS.md", "GEMINI.md")
+        return any((config.project_root / name).is_file() for name in native_names)
+    return False
 
 
 def run(config: SuldeConfig, payload: dict[str, Any]) -> None:
-    _ = payload  # SessionStart payload currently unused but kept for symmetry
     sections: list[str] = []
 
     claude_md = config.project_root / "CLAUDE.md"
-    if claude_md.exists():
+    if (
+        claude_md.exists()
+        and _is_within_root(claude_md, config.project_root)
+        and not _native_rules_already_loaded(config, payload)
+    ):
         lines_n = _inject_lines_setting(config)
         head = _read_head(claude_md, lines_n)
-        sections.append(
-            f"# CLAUDE.md head ({lines_n} lines) — for full content cat CLAUDE.md\n"
-            f"{head}"
-        )
+        if head:
+            sections.append(
+                f"# CLAUDE.md head ({lines_n} lines) — for full content cat CLAUDE.md\n"
+                f"{head}"
+            )
 
     baseline_out = _run_optional_script(config, "baseline_script")
     if baseline_out:
@@ -45,7 +108,7 @@ def run(config: SuldeConfig, payload: dict[str, Any]) -> None:
         sections.append(f"# health\n{health_out}")
 
     if not sections:
-        sys.exit(0)
+        return
 
     additional_context = "\n\n---\n\n".join(sections)
     payload_out = {
@@ -55,7 +118,7 @@ def run(config: SuldeConfig, payload: dict[str, Any]) -> None:
         }
     }
     sys.stdout.write(json.dumps(payload_out, ensure_ascii=False) + "\n")
-    sys.exit(0)
+    return
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
@@ -72,11 +135,20 @@ def _inject_lines_setting(config: SuldeConfig) -> int:
 
 def _read_head(path: Path, n: int) -> str:
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            head_lines = [next(fh, None) for _ in range(n)]
+        raw = read_bounded_regular_bytes(path, limit=MAX_CLAUDE_MD_BYTES)
+        text = raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
-    return "".join(line for line in head_lines if line is not None)
+    return "".join(text.splitlines(keepends=True)[:n])
+
+
+def _script_command(script_path: Path) -> list[str]:
+    suffix = script_path.suffix.lower()
+    if suffix == ".py":
+        return [sys.executable, "-B", str(script_path)]
+    if suffix == ".ps1" and os.name == "nt":
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
+    return ["bash", str(script_path)]
 
 
 def _run_optional_script(config: SuldeConfig, key: str) -> str:
@@ -88,12 +160,13 @@ def _run_optional_script(config: SuldeConfig, key: str) -> str:
         return ""
     script_path = Path(str(script))
     if not script_path.is_absolute():
-        script_path = (config.project_root / script_path).resolve()
-    if not script_path.exists():
+        script_path = config.project_root / script_path
+    if not script_path.exists() or not _is_within_root(script_path, config.project_root):
         return ""
+    resolved_script = script_path.resolve()
     try:
         proc = subprocess.run(
-            ["bash", str(script_path)],
+            _script_command(resolved_script),
             cwd=str(config.project_root),
             capture_output=True,
             text=True,

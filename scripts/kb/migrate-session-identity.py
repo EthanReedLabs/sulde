@@ -17,11 +17,16 @@ from typing import Any, Iterable
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools" / "kb-index"))
-import memory  # noqa: E402
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+
+memory = _load_runtime_module("tools/kb-index/memory.py", name="memory")
 
 
-HOSTS = {"claude", "codex"}
+HOSTS = {"claude", "codex", "agy"}
 UUID_RE = re.compile(
     r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
 )
@@ -313,7 +318,7 @@ def migrate_recall_log(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, default=memory.memory_db_path())
+    parser.add_argument("--database", "--db", type=Path, help="explicit legacy SQLite database")
     parser.add_argument("--recall-log", type=Path)
     parser.add_argument(
         "--codex-sessions-root", type=Path, default=Path.home() / ".codex/sessions"
@@ -323,7 +328,16 @@ def main() -> int:
     )
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    database = args.database.expanduser().resolve()
+    if args.database is None:
+        try:
+            target = memory.storage.resolve(home=memory.kb_home())
+        except Exception as error:
+            print(json.dumps({"status": "storage_unavailable", "error_code": type(error).__name__, "sqlite_fallback": False}))
+            return 2
+        if target.backend == "postgres":
+            print(json.dumps({"status": "unsupported_for_backend", "backend": "postgres", "consumer": "migrate-session-identity", "sqlite_fallback": False}))
+            return 2
+    database = (args.database or memory.memory_db_path()).expanduser().resolve()
     if not database.is_file():
         parser.error(f"memory database does not exist: {database}")
 

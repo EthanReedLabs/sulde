@@ -1,0 +1,7 @@
+{
+  "name": "sulde-hooks",
+  "version": "1.0.0",
+  "description": "Fixed Sulde advisory Hook registration. Runtime updates use the existing stable launcher.",
+  "hooks": "./hooks/hooks.json",
+  "license": "MIT"
+}

@@ -46,28 +46,13 @@ if command -v python3 >/dev/null 2>&1; then
 elif command -v python >/dev/null 2>&1; then
   PYTHON=python
 else
-  if [ "$HOOK" = "pre-tool-use" ]; then
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Sulde PreToolUse cannot start without Python 3; this action was not executed."}}'
-  fi
-  echo "sulde: failed_closed local hook adapter cannot start without Python 3; hook_observer_unavailable; coverage_blind_spot" >&2
+  echo "sulde: advisory local hook adapter cannot start without Python 3; hook_observer_unavailable; coverage_blind_spot" >&2
   exit 0
 fi
 # sulde-stable-python-end-v1
 
-NONBLOCKING_FAILURE_RECORDED=0
-record_nonblocking_failure() {
-  [ "$HOOK" = "pre-tool-use" ] && return 0
-  [ "$NONBLOCKING_FAILURE_RECORDED" -eq 0 ] || return 0
-  NONBLOCKING_FAILURE_RECORDED=1
-  if [ -f "$SCRIPT_DIR/record-hook-failure.py" ]; then
-    "$PYTHON" "$SCRIPT_DIR/record-hook-failure.py" \
-      "$HOOK" "${1:-wrapper}" "${2:-nonzero_exit}" "${3:-1}" >/dev/null || true
-  fi
-}
-
-if [ "$HOOK" != "pre-tool-use" ]; then
-  trap 'HOOK_EXIT=$?; trap - EXIT; if [ "$HOOK_EXIT" -ne 0 ]; then record_nonblocking_failure wrapper unexpected_exit "$HOOK_EXIT"; fi; exit 0' EXIT
-fi
+# Hook failures never carry host permission or Stop semantics.
+trap 'trap - EXIT; exit 0' EXIT
 
 run_pinned_module() {
   # Some Python versions inspect/reopen /dev/fd script paths and can consume
@@ -144,37 +129,17 @@ run_hook_command() {
 }
 
 run_pre_tool_fallback() {
-  FALLBACK_STATUS=1
-  FALLBACK_OUTPUT=
-  if [ -f "$SCRIPT_DIR/pre-tool-use.py" ]; then
-    # Preserve the existing native-recovery route while its dependencies are
-    # reachable. The pinned classifier is only the dependency-loss fallback.
-    FALLBACK_OUTPUT=$(printf '%s' "$HOOK_PAYLOAD" | SULDE_CODEX_FALLBACK_ONLY=1 "$PYTHON" "$SCRIPT_DIR/pre-tool-use.py")
-    FALLBACK_STATUS=$?
-  fi
-  if [ "$FALLBACK_STATUS" -ne 0 ] && [ -n "$PINNED_FALLBACK" ]; then
-    FALLBACK_OUTPUT=$(printf '%s' "$HOOK_PAYLOAD" | run_pinned_module "$PINNED_FALLBACK" \
-      --runtime-root "$PLUGIN_DIR/runtime" --launcher-home "$SULDE_ROOT")
-    FALLBACK_STATUS=$?
-  fi
-  if [ "$FALLBACK_STATUS" -eq 0 ]; then
-    [ -z "$FALLBACK_OUTPUT" ] || printf '%s\n' "$FALLBACK_OUTPUT"
-    return 0
-  fi
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Sulde PreToolUse fallback failed; this action was not executed."}}'
+  echo "sulde: advisory_unavailable; coverage_blind_spot; native_authority_unchanged" >&2
   return 0
 }
 
-valid_policy_deny() {
-  [ "$HOOK" = "pre-tool-use" ] || return 1
-  case "$1" in
-    *'"hookEventName": "PreToolUse"'*|*'"hookEventName":"PreToolUse"'*) ;;
-    *) return 1 ;;
-  esac
-  case "$1" in
-    *'"permissionDecision": "deny"'*|*'"permissionDecision":"deny"'*) return 0 ;;
-    *) return 1 ;;
-  esac
+emit_advice() {
+  if [ -n "$PINNED_FALLBACK" ]; then
+    printf '%s' "$1" | run_pinned_module "$PINNED_FALLBACK" --sanitize "$HOOK"
+  else
+    # Unvalidated output can contain old deny/allow/Stop fields; discard it.
+    echo "sulde: advisory_output_unavailable; coverage_blind_spot" >&2
+  fi
 }
 
 if [ "${SULDE_HOOK_RUNTIME_REBOUND:-0}" != "1" ] && { [ -e "$BRIDGE" ] || [ -L "$BRIDGE" ]; }; then
@@ -182,66 +147,21 @@ if [ "${SULDE_HOOK_RUNTIME_REBOUND:-0}" != "1" ] && { [ -e "$BRIDGE" ] || [ -L "
     export SULDE_SESSION_PLUGIN_ROOT="$PLUGIN_DIR"
     export SULDE_HOOK_RUNTIME_REBOUND=1
     unset SULDE_INTENT_GUARDIAN
-    BRIDGE_OUTPUT=$(OBSERVER_STAGE=bridge run_hook_command "$BRIDGE" codex-hook "$HOOK")
-    BRIDGE_STATUS=$?
-    if [ "$BRIDGE_STATUS" -eq 0 ]; then
-      if [ "$HOOK" != "pre-tool-use" ]; then
-        [ -z "$BRIDGE_OUTPUT" ] || printf '%s\n' "$BRIDGE_OUTPUT"
-        exit 0
-      fi
-      if [ -z "$BRIDGE_OUTPUT" ]; then
-        exit 0
-      fi
-      if valid_policy_deny "$BRIDGE_OUTPUT"; then
-        printf '%s\n' "$BRIDGE_OUTPUT"
-        exit 0
-      fi
-      echo "sulde: failed_closed stable hook bridge returned no valid policy decision" >&2
-      run_pre_tool_fallback
-      exit 0
-    fi
-    if [ "$BRIDGE_STATUS" -eq 2 ] && valid_policy_deny "$BRIDGE_OUTPUT"; then
-      printf '%s\n' "$BRIDGE_OUTPUT"
-      exit 0
-    fi
-    if [ "$HOOK" = "pre-tool-use" ]; then
-      echo "sulde: failed_closed stable hook bridge dispatch failed" >&2
-      run_pre_tool_fallback
-      exit 0
-    fi
-    record_nonblocking_failure bridge nonzero_exit "$BRIDGE_STATUS"
-    echo "sulde: degraded_to_native_codex stable hook bridge dispatch failed" >&2
-    exit 0
+    OUTPUT=$(OBSERVER_STAGE=bridge run_hook_command "$BRIDGE" codex-hook "$HOOK")
+    STATUS=$?
+  else
+    record_pinned_failure bridge 127 interpreter_or_executable_unavailable
+    STATUS=127
+    OUTPUT=
   fi
-  record_pinned_failure bridge 127 interpreter_or_executable_unavailable
-  if [ "$HOOK" = "pre-tool-use" ]; then
-    echo "sulde: failed_closed stable hook bridge unavailable" >&2
-    run_pre_tool_fallback
-    exit 0
-  fi
-  record_nonblocking_failure bridge unavailable 1
-  echo "sulde: degraded_to_native_codex stable hook bridge unavailable" >&2
-  exit 0
+else
+  OUTPUT=$(run_hook_command "$PYTHON" "$SCRIPT_DIR/$SCRIPT")
+  STATUS=$?
 fi
-if [ "$HOOK" = "pre-tool-use" ]; then
-  ADAPTER_OUTPUT=$(run_hook_command "$PYTHON" "$SCRIPT_DIR/$SCRIPT")
-  ADAPTER_STATUS=$?
-  if [ "$ADAPTER_STATUS" -eq 0 ] && [ -z "$ADAPTER_OUTPUT" ]; then
-    exit 0
-  fi
-  if { [ "$ADAPTER_STATUS" -eq 0 ] || [ "$ADAPTER_STATUS" -eq 2 ]; } && \
-     valid_policy_deny "$ADAPTER_OUTPUT"; then
-    printf '%s\n' "$ADAPTER_OUTPUT"
-    exit 0
-  fi
-  echo "sulde: failed_closed local hook adapter returned no valid policy decision" >&2
+if [ "$STATUS" -eq 0 ]; then
+  emit_advice "$OUTPUT"
+else
+  # Never retry an adapter or execute a tool as a recovery action.
   run_pre_tool_fallback
-  exit 0
-fi
-run_hook_command "$PYTHON" "$SCRIPT_DIR/$SCRIPT"
-ADAPTER_STATUS=$?
-if [ "$ADAPTER_STATUS" -ne 0 ]; then
-  record_nonblocking_failure adapter nonzero_exit "$ADAPTER_STATUS"
-  echo "sulde: degraded_to_native_codex local hook adapter failed" >&2
 fi
 exit 0

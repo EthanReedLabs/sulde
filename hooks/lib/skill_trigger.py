@@ -10,10 +10,30 @@ or override via `.sulde-config.yaml: skill_triggers:` (merged with defaults).
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+from pathlib import Path
 import re
+import sys
 from typing import Any
 
+import session_identity
 from sulde_common import SuldeConfig
+
+
+def _load_dispatch_toggle():
+    local = Path(__file__).resolve().parents[2] / "sulde" / "advisory" / "dispatch_toggle.py"
+    if local.is_file():
+        mod = sys.modules.get("_sulde_hook_dispatch_toggle")
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("_sulde_hook_dispatch_toggle", local)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+        if mod is not None:
+            return mod
+    return importlib.import_module("sulde.advisory.dispatch_toggle")
 
 
 # Each entry: (regex_pattern, skill_id, role_filter, reminder)
@@ -111,10 +131,28 @@ def run(config: SuldeConfig, payload: dict[str, Any]) -> None:
     if not prompt:
         return
 
+    dt = _load_dispatch_toggle()
+    explicit_host = str(payload.get("host_provider") or "").strip().lower()
+    if explicit_host in dt.VALID_HOSTS:
+        host = explicit_host
+    else:
+        inferred = session_identity.infer_source_host(payload, default_host=None)
+        if inferred in dt.VALID_HOSTS:
+            host = inferred
+        else:
+            env_host = dt.infer_host()
+            host = env_host if env_host in dt.VALID_HOSTS else "claude"
+    decision = dt.resolve_task_dispatch(
+        host=host, cwd=config.project_root, project_config=config.raw
+    )
+    dispatch_enabled = bool(decision["enabled"])
+
     matches: list[tuple[str, str]] = []
     seen: set[str] = set()
     triggers = list(DEFAULT_TRIGGERS) + _user_triggers(config)
     for pattern, skill, role_filter, reminder in triggers:
+        if not dispatch_enabled and dt.is_dispatch_skill(skill):
+            continue
         if role_filter != "any" and role_filter != config.role and config.role != "both":
             continue
         try:

@@ -181,6 +181,56 @@ def consumed_grant_decision(event: dict[str, Any], fingerprint: str,
 
 
 def reverse_resources(tree):
+    # 8b2e948: exact read-only SSH and content-bound SCP additions. Keep the
+    # original architectural freeze after removing only these reviewed slices.
+    owner = unique_owner(tree, ('_command_effect',))
+    splice(owner, '''
+if ssh_readonly_command(command):
+    if risks is not None:
+        risks.append("remote_execution")
+    return "read"
+lowered = command.lower()
+''', '''
+lowered = command.lower()
+''')
+    splice(owner, '''
+executable = Path(command_tokens[0]).name.lower() if command_tokens else ""
+if (executable == "scp"
+        or (executable == "rsync" and any(":" in arg for arg in command_tokens[1:]))
+        or (executable == "gh" and len(command_tokens) > 2
+            and command_tokens[1] in {"pr", "issue", "release"}
+            and command_tokens[2] in {"create", "merge", "comment"})
+        or (executable == "npm" and command_tokens[1:2] == ["publish"])
+        or (executable == "curl" and re.search(
+            r"\\s-X\\s*(?:POST|PUT|PATCH|DELETE)\\b", command, re.IGNORECASE))):
+    return "external_write"
+''', '''
+if re.search(r"\\b(gh\\s+(?:pr|issue|release)\\s+(?:create|merge|comment)|curl\\b.*\\s-X\\s*(?:POST|PUT|PATCH|DELETE)|scp\\b|rsync\\b.*:|npm\\s+publish)\\b", lowered, re.IGNORECASE):
+    return "external_write"
+''')
+    owner = unique_owner(tree, ('normalize_hook_event',))
+    splice(owner, '''
+if invocation_violation is None and remote_request is None:
+    upload = scp_material_request(command)
+    if upload is not None:
+        remote_request = upload
+        effect = "external_write"
+        remote_execution = True
+        remote_unresolved = False
+        uncertainty_kind = ""
+destructive_risks = [risk for risk in command_risks if risk not in {"remote_execution", "remote_execution_unresolved"}]
+''', '''
+destructive_risks = [risk for risk in command_risks if risk not in {"remote_execution", "remote_execution_unresolved"}]
+''')
+    splice(owner, '''
+digest = _input_digest(tool_input)
+if remote_request is not None and remote_request.get("operation") == "upload_file":
+    digest = hashlib.sha256(json.dumps({"input_digest": digest,
+        "source_sha256": remote_request["source_sha256"],
+        "source_size": remote_request["source_size"]}, sort_keys=True).encode()).hexdigest()
+''', '''
+digest = _input_digest(tool_input)
+''')
     owner = unique_owner(tree, ('_guardian_control_command',))
     splice(owner, '''
 if invocation is None:

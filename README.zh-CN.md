@@ -40,20 +40,20 @@ Sulde 由个人独立开发和维护。这个仓库提供框架源码与 CLI 工
 **任何能调用 CLI 的 Agent 或工具，都可以直接使用 Sulde。** 在你已有的工作流程中调用即可。
 
 <p>
-  <a href="https://code.claude.com/docs/en/overview"><kbd><img src="https://www.google.com/s2/favicons?domain=claude.ai&amp;sz=64" alt="Claude Code logo" width="16" height="16" valign="middle" /> Claude Code</kbd></a> &nbsp;
-  <a href="https://github.com/openai/codex"><kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&amp;sz=64" alt="Codex logo" width="16" height="16" valign="middle" /> Codex</kbd></a> &nbsp;
-  <a href="https://cursor.com/docs/cli/overview"><kbd><img src="https://www.google.com/s2/favicons?domain=cursor.com&amp;sz=64" alt="Cursor logo" width="16" height="16" valign="middle" /> Cursor</kbd></a> &nbsp;
-  <a href="https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli"><kbd><img src="https://www.google.com/s2/favicons?domain=github.com&amp;sz=64" alt="GitHub Copilot logo" width="16" height="16" valign="middle" /> GitHub Copilot</kbd></a> &nbsp;
-  <a href="https://opencode.ai/docs/cli/"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&amp;sz=64" alt="OpenCode logo" width="16" height="16" valign="middle" /> OpenCode</kbd></a> &nbsp;
-  <a href="https://geminicli.com/docs/"><kbd><img src="https://www.google.com/s2/favicons?domain=gemini.google.com&amp;sz=64" alt="Gemini CLI logo" width="16" height="16" valign="middle" /> Gemini CLI</kbd></a> &nbsp;
-  <a href="https://docs.cline.bot/usage/cli-overview"><kbd><img src="https://www.google.com/s2/favicons?domain=cline.bot&amp;sz=64" alt="Cline logo" width="16" height="16" valign="middle" /> Cline</kbd></a> &nbsp;
-  <a href="https://github.com/continuedev/continue/tree/main/extensions/cli"><kbd><img src="https://www.google.com/s2/favicons?domain=continue.dev&amp;sz=64" alt="Continue logo" width="16" height="16" valign="middle" /> Continue</kbd></a> &nbsp;
-  <a href="https://kiro.dev/docs/cli/"><kbd><img src="https://www.google.com/s2/favicons?domain=kiro.dev&amp;sz=64" alt="Kiro logo" width="16" height="16" valign="middle" /> Kiro</kbd></a> &nbsp;
-  <a href="https://qwenlm.github.io/qwen-code-docs/"><kbd><img src="https://www.google.com/s2/favicons?domain=qwenlm.github.io&amp;sz=64" alt="Qwen Code logo" width="16" height="16" valign="middle" /> Qwen Code</kbd></a> &nbsp;
+  <a href="https://code.claude.com/docs/en/overview"><kbd>Claude Code</kbd></a> &nbsp;
+  <a href="https://github.com/openai/codex"><kbd>Codex</kbd></a> &nbsp;
+  <a href="https://cursor.com/docs/cli/overview"><kbd>Cursor</kbd></a> &nbsp;
+  <a href="https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli"><kbd>GitHub Copilot</kbd></a> &nbsp;
+  <a href="https://opencode.ai/docs/cli/"><kbd>OpenCode</kbd></a> &nbsp;
+  <a href="https://geminicli.com/docs/"><kbd>Gemini CLI</kbd></a> &nbsp;
+  <a href="https://docs.cline.bot/usage/cli-overview"><kbd>Cline</kbd></a> &nbsp;
+  <a href="https://github.com/continuedev/continue/tree/main/extensions/cli"><kbd>Continue</kbd></a> &nbsp;
+  <a href="https://kiro.dev/docs/cli/"><kbd>Kiro</kbd></a> &nbsp;
+  <a href="https://qwenlm.github.io/qwen-code-docs/"><kbd>Qwen Code</kbd></a> &nbsp;
   <kbd>+ 任何支持 CLI 的工具</kbd>
 </p>
 
-Claude Code 和 Codex 另有内置宿主适配器，提供 Skill、Hook 与受管任务执行。
+Claude Code、Codex 与 Antigravity (`agy`) 另有内置宿主适配器，提供 Skill、Hook 与受管任务执行。
 知识与记忆工具也可通过 MCP 接入。
 
 [CLI 快速开始 →](#快速开始) · [宿主适配器 →](docs/DEVELOPMENT.zh-CN.md) · [MCP 工具 →](docs/MCP.zh-CN.md)

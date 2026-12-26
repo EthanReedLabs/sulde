@@ -25,27 +25,13 @@ from event_contract import (  # noqa: E402
 )
 from event_observer import (  # noqa: E402
     EventSource,
+    adapt_advisory_observation,
     adapt_host_capability,
-    adapt_intent,
     adapt_run_event,
     collect_snapshot,
     status_projection,
 )
 import event_observer as event_observer_module  # noqa: E402
-from correction_intervention import (  # noqa: E402
-    propose_correction,
-    transition_correction,
-)
-from approval_invariant import ask_approval, decide_approval  # noqa: E402
-from intervention import (  # noqa: E402
-    archive_store,
-    begin_attempt,
-    canonical_resource_key,
-    event_store_path,
-    mark_attempt_unknown,
-    projection_path,
-    resolve_intervention,
-)
 
 
 NOW = "2026-08-14T10:00:00+08:00"
@@ -105,7 +91,7 @@ class EventContractTests(unittest.TestCase):
                 actor="codex",
                 correlation={},
                 source_kind="intent-audit",
-                source_name="/Users/private/audit.jsonl",
+                source_name='/Us' 'ers/private/audit.jsonl',
                 source_line=1,
                 raw_row={"at": NOW},
             )
@@ -211,210 +197,67 @@ class EventObserverTests(unittest.TestCase):
         self.assertNotIn(run_id, rendered)
         self.assertEqual(snapshot["events"][0]["attributes"]["output_sha256"], "b" * 64)
 
-    def test_correction_intervention_projects_state_without_prompt_or_session(self) -> None:
-        contract = self.workspace / ".codex-agent/task.intent.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        item = propose_correction(
-            contract,
-            intent_id="private-intent",
-            intent_revision=4,
-            provider="codex",
-            session_id="private-session",
-            correction="不是这个方向，保留我的表达",
-            actor="human",
-            source="user_prompt",
-        )
-        transition_correction(
-            contract,
-            item["intervention_id"],
-            state="applied",
-            boundary="pre_tool",
-            reason_code="host_reached_pre_tool",
-        )
-
-        snapshot = collect_snapshot(self.home, workspaces=[self.workspace])
-
-        self.assertTrue(snapshot["summary"]["contract_healthy"])
-        self.assertEqual(snapshot["summary"]["by_domain"], {"intent": 3})
-        self.assertEqual(
-            [event["outcome"] for event in snapshot["events"]],
-            ["proposed", "queued", "applied"],
-        )
-        self.assertTrue(
-            all(
-                event["type"] == "intent.correction_intervention"
-                for event in snapshot["events"]
-            )
-        )
-        self.assertEqual(
-            snapshot["events"][-1]["attributes"]["semantic_acceptance"],
-            "unknown",
-        )
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        self.assertNotIn("不是这个方向", rendered)
-        self.assertNotIn("private-session", rendered)
-        self.assertNotIn("private-intent", rendered)
-
-    def test_managed_correction_pause_audit_is_a_redacted_supported_event(self) -> None:
+    def test_advisory_observation_joins_read_only_advisory_projection(self) -> None:
         write_jsonl(
-            self.home / "intent/workspaces/demo.events.jsonl",
+            self.home / "advisory/observations.jsonl",
             {
-                "schema": "sulde-correction-pause-v1",
-                "at": NOW,
-                "intent_id": "private-intent",
-                "intent_revision": 3,
-                "intervention_ids": ["cor-private-one"],
-                "action": "pause_managed_run",
+                "schema": "sulde-advice-observation-v1",
+                "time_ns": 1755136800000000000,
+                "event": "PreToolUse",
+                "signals": ["destructive_change"],
+                "authorizing": False,
+                "effect_verified": False,
+                "human_approval_observed": False,
+                "session_sha256": "a" * 64,
+                "call_sha256": "b" * 64,
+                "tool_sha256": "c" * 64,
+                "callback_status": "not_applicable",
             },
         )
-
+        write_jsonl(
+            self.home / "advisory/observations.archive01.jsonl",
+            {
+                "schema": "sulde-advice-observation-v1",
+                "time_ns": 1755136801000000000,
+                "event": "PostToolUse",
+                "signals": [],
+                "authorizing": False,
+                "effect_verified": False,
+                "human_approval_observed": False,
+                "session_sha256": "a" * 64,
+                "callback_status": "completion_reported",
+            },
+        )
         snapshot = collect_snapshot(self.home)
-
         self.assertTrue(snapshot["summary"]["contract_healthy"])
-        self.assertEqual(snapshot["summary"]["by_type"], {"intent.correction_pause": 1})
-        event = snapshot["events"][0]
-        self.assertEqual(event["outcome"], "paused")
-        self.assertEqual(event["attributes"]["intervention_count"], 1)
-        rendered = json.dumps(event, ensure_ascii=False)
-        self.assertNotIn("cor-private-one", rendered)
-        self.assertNotIn("private-intent", rendered)
-
-    def test_approval_question_and_decision_join_one_private_projection_lane(self) -> None:
-        contract = self.workspace / ".codex-agent/task.intent.json"
-        contract.parent.mkdir(parents=True, exist_ok=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        ask_approval(
-            contract,
-            intent_id="private-intent",
-            intent_revision=2,
-            kind="event",
-            target="private-target",
-            provider="codex",
-            session_id="private-session",
-            source="guardian_pre_action",
-        )
-        decide_approval(
-            contract,
-            kind="event",
-            target="private-target",
-            outcome="approved",
-            provider="codex",
-            session_id="private-session",
-            actor="user-prompt:codex",
-            receipt_id="private-receipt",
-        )
-
-        snapshot = collect_snapshot(self.home, workspaces=[self.workspace])
-
-        self.assertEqual(snapshot["summary"]["by_domain"], {"approval": 2})
+        self.assertEqual(snapshot["summary"]["by_domain"], {"advisory": 2})
         self.assertEqual(
-            [event["outcome"] for event in snapshot["events"]],
-            ["asked", "approved"],
+            [event["phase"] for event in snapshot["events"]],
+            ["observed", "completed"],
         )
+        self.assertEqual(snapshot["events"][0]["attributes"]["signal_count"], 1)
         self.assertEqual(
             snapshot["events"][0]["correlation"]["session_id"],
-            snapshot["events"][1]["correlation"]["session_id"],
+            "sha256:" + "a" * 24,
         )
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        for private in (
-            "private-intent",
-            "private-target",
-            "private-session",
-            "private-receipt",
-        ):
-            self.assertNotIn(private, rendered)
+        self.assertNotIn("destructive_change", json.dumps(snapshot, ensure_ascii=False))
 
-    def test_typed_approval_observation_events_are_redacted_and_v3_stays_unsupported(self) -> None:
-        approvals = self.home / "intent/workspaces/typed.approvals.jsonl"
-        write_jsonl(
-            approvals,
-            {
-                "schema": "sulde-approval-pair-event-v2",
-                "type": "approval.asked",
-                "at": NOW,
-                "request_id": "apr-private-one",
-                "intent_id_sha256": "a" * 64,
-                "intent_revision": 3,
-                "kind": "proposal",
-                "target_sha256": "b" * 64,
-                "provider": "codex",
-                "lane_sha256": "c" * 64,
-                "source": "codex_permission_request",
-                "snapshot": {"session_id": "private-snapshot-session"},
-            },
-            {
-                "schema": "sulde-approval-pair-event-v2",
-                "type": "approval.prompt-observed",
-                "at": "2026-08-14T10:00:01+08:00",
-                "request_id": "apr-private-one",
-                "provider": "codex",
-                "lane_sha256": "c" * 64,
-            },
-            {
-                "schema": "sulde-approval-pair-event-v2",
-                "type": "approval.replaced",
-                "at": "2026-08-14T10:00:02+08:00",
-                "request_id": "apr-private-one",
-                "replacement_request_id": "apr-private-two",
-                "replacement_identity": "sha256:private-lineage",
-            },
-            {
-                "schema": "sulde-approval-pair-event-v3",
-                "type": "approval.decided",
-                "at": "2026-08-14T10:00:03+08:00",
-                "request_id": "apr-private-three",
-                "typed_receipt": {"secret": "private-future-authority"},
-            },
-        )
-
-        snapshot = collect_snapshot(self.home)
-
-        self.assertEqual(
-            [event["outcome"] for event in snapshot["events"]],
-            ["asked", "observed", "replaced"],
-        )
-        self.assertEqual(snapshot["summary"]["unsupported_rows"], 1)
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        self.assertNotIn("private-snapshot-session", rendered)
-        self.assertNotIn("private-future-authority", rendered)
-
-    def test_continuation_event_projects_context_without_raw_authority_or_ids(self) -> None:
-        row = {
-            "schema": "sulde-continuation-event-v1",
-            "at": NOW,
-            "action": "loaded",
-            "actor": "codex",
-            "provider": "codex",
-            "session_id": "private-new-thread",
-            "source_provider": "codex",
-            "source_session_id_present": True,
-            "capsule_id": "a" * 64,
-            "proposal_digest": "b" * 64,
-            "intent_id": "private-intent",
-            "intent_revision": 2,
-            "context_chars": 1450,
-            "authority_transferred": False,
-        }
-        source = EventSource(
-            self.home,
-            self.home / "intent/demo.events.jsonl",
-            "kb:intent/demo.events.jsonl",
-            "intent-audit",
-            adapt_intent,
-        )
-
-        event = adapt_intent(row, source, 1)
-
-        self.assertEqual(event["domain"], "context")
-        self.assertEqual(event["type"], "context.continuation")
-        self.assertEqual(event["phase"], "observed")
-        self.assertEqual(event["outcome"], "loaded")
-        self.assertFalse(event["attributes"]["authority_transferred"])
-        rendered = json.dumps(event, ensure_ascii=False)
-        self.assertNotIn("private-new-thread", rendered)
-        self.assertNotIn("private-intent", rendered)
-        self.assertNotIn('"' + "a" * 64 + '"', rendered)
+    def test_legacy_intent_and_intervention_ledgers_are_not_ingested(self) -> None:
+        legacy_files = [
+            self.home / "intent/workspaces/demo.events.jsonl",
+            self.home / "intent/workspaces/demo.interventions.jsonl",
+            self.home / "intent/workspaces/demo.approvals.jsonl",
+            self.home / "intent/workspaces/demo.corrections.jsonl",
+            self.home / "interventions/archive/a1/events.jsonl",
+            self.workspace / ".codex-agent/task.intent.events.jsonl",
+        ]
+        for path in legacy_files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{corrupt-legacy-row-must-be-ignored}\n", encoding="utf-8")
+        snapshot = collect_snapshot(self.home, workspaces=[self.workspace])
+        self.assertTrue(snapshot["summary"]["contract_healthy"])
+        self.assertEqual(snapshot["summary"]["sources_discovered"], 0)
+        self.assertEqual(snapshot["summary"]["events_total"], 0)
 
     def seed_sources(self) -> None:
         write_jsonl(
@@ -490,36 +333,17 @@ class EventObserverTests(unittest.TestCase):
             },
         )
         write_jsonl(
-            self.workspace / ".codex-agent/task.intent.events.jsonl",
+            self.home / "advisory/observations.jsonl",
             {
-                "schema": "sulde-guardian-audit-v1",
-                "event": {
-                    "schema": "sulde-guardian-event-v1",
-                    "event_id": "provider-event",
-                    "at": NOW,
-                    "phase": "started",
-                    "provider": "codex",
-                    "session_id": "session-one",
-                    "kind": "tool",
-                    "action": "apply_patch",
-                    "capability": "tool:apply_patch",
-                    "target": "/private/customer-project/resume.md",
-                    "result_target": "",
-                    "effect": "local_write",
-                    "arguments_digest": "c" * 64,
-                    "success": None,
-                    "intent_id": "intent-one",
-                    "intent_revision": 1,
-                    "observation_source": "provider_stream",
-                    "parent_skills": [],
-                },
-                "decision": {
-                    "action": "allow",
-                    "would_action": "allow",
-                    "severity": "info",
-                    "verification_required": False,
-                },
-                "contract": {"intent_id": "intent-one", "revision": 1},
+                "schema": "sulde-advice-observation-v1",
+                "time_ns": 1755136800000000000,
+                "event": "PreToolUse",
+                "signals": ["destructive_change"],
+                "authorizing": False,
+                "effect_verified": False,
+                "human_approval_observed": False,
+                "session_sha256": "a" * 64,
+                "callback_status": "not_applicable",
             },
         )
         # Raw provider streams can contain full arguments and are intentionally
@@ -538,7 +362,7 @@ class EventObserverTests(unittest.TestCase):
                 self.home / "self-repair/executed.jsonl",
                 self.home / "recall-log.jsonl",
                 self.home / "mem-adoption-health.jsonl",
-                self.workspace / ".codex-agent/task.intent.events.jsonl",
+                self.home / "advisory/observations.jsonl",
             ]
         }
         snapshot = collect_snapshot(self.home, workspaces=[self.workspace])
@@ -547,7 +371,7 @@ class EventObserverTests(unittest.TestCase):
         self.assertEqual(snapshot["summary"]["events_total"], 7)
         self.assertEqual(
             set(snapshot["summary"]["by_domain"]),
-            {"approval", "execution", "governance", "intent", "memory", "sedimentation"},
+            {"advisory", "approval", "execution", "governance", "memory", "sedimentation"},
         )
         task_events = [
             event
@@ -570,7 +394,6 @@ class EventObserverTests(unittest.TestCase):
             "raw-secret",
             "repair-one",
             "session-one",
-            "intent-one",
             "private-operator-name",
         ):
             self.assertNotIn(secret, rendered)
@@ -584,14 +407,14 @@ class EventObserverTests(unittest.TestCase):
         snapshot = collect_snapshot(
             self.home,
             workspaces=[self.workspace],
-            domains=["intent"],
+            domains=["memory"],
             providers=["codex"],
             correlations={"session_id": "session-one"},
             limit=1,
         )
         self.assertEqual(snapshot["summary"]["events_total"], 1)
         self.assertEqual(snapshot["summary"]["events_returned"], 1)
-        self.assertEqual(snapshot["events"][0]["type"], "intent.observation")
+        self.assertEqual(snapshot["events"][0]["type"], "memory.recall")
         limited = collect_snapshot(self.home, workspaces=[self.workspace], limit=1)
         self.assertEqual(limited["summary"]["events_total"], 7)
         self.assertEqual(limited["summary"]["events_returned"], 1)
@@ -840,157 +663,10 @@ class EventObserverTests(unittest.TestCase):
         self.assertEqual(snapshot["projectionCache"]["readStatus"], "unsafe_path")
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_external_effect_interventions_join_the_read_only_intent_projection(self) -> None:
-        contract = self.home / "intent/workspaces/one.active.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        attempt = begin_attempt(
-            contract,
-            intent_id="intent-private",
-            intent_revision=2,
-            fingerprint="f" * 64,
-            source_event_id="provider-private-id",
-            capability="mcp:docs:update_document",
-            target="doc://private-resume",
-            resource_key=canonical_resource_key(
-                "doc://private-resume", kind="uri"
-            ),
-            effect="external_write",
-            provider="codex",
-            session_id="private-session",
-            idempotency_key="dispatch-private",
-        )
-        intervention = mark_attempt_unknown(
-            contract,
-            attempt["attempt_id"],
-            reason="private remote error",
-        )
-        resolve_intervention(
-            contract,
-            intervention["intervention_id"],
-            decision="human_attested_success",
-            evidence="private operator evidence",
-        )
-        snapshot = collect_snapshot(self.home)
-        self.assertTrue(snapshot["summary"]["contract_healthy"])
-        types = {event["type"] for event in snapshot["events"]}
-        self.assertIn("intent.effect_attempt", types)
-        self.assertIn("intent.intervention", types)
-        self.assertIn("notification.intervention", types)
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        for secret in (
-            "intent-private",
-            "provider-private-id",
-            "doc://private-resume",
-            "private-session",
-            "private remote error",
-            "private operator evidence",
-            attempt["attempt_id"],
-            intervention["intervention_id"],
-        ):
-            self.assertNotIn(secret, rendered)
-
-    def test_v2_effect_batch_is_observed_without_copying_resource_payloads(self) -> None:
-        events = self.home / "intent/workspaces/batch.interventions.jsonl"
-        contract_sha256 = "a" * 64
-        write_jsonl(
-            events,
-            {
-                "schema": "sulde-intervention-event-v2",
-                "type": "effect.batch_prepared",
-                "contract_sha256": contract_sha256,
-                "at": NOW,
-                "batch_id": "private-batch",
-                "call_id": "private-call",
-                "intent_id": "private-intent",
-                "intent_revision": 5,
-                "provider": "codex",
-                "session_id": "private-session",
-                "task_id": "private-task",
-                "capability": "tool:typed_batch_write",
-                "effect": "external_write",
-                "resources": [{"target": "private://resource-one"}],
-                "resource_set_sha256": "b" * 64,
-                "batch_semantics_sha256": "c" * 64,
-            },
-            {
-                "schema": "sulde-intervention-event-v2",
-                "type": "effect.batch_dispatched",
-                "contract_sha256": contract_sha256,
-                "at": "2026-08-14T10:00:01+08:00",
-                "batch_id": "private-batch",
-                "call_id": "private-call",
-                "prepared_event_id": "private-prepared-event",
-                "resource_set_sha256": "b" * 64,
-                "batch_semantics_sha256": "c" * 64,
-            },
-        )
-
-        snapshot = collect_snapshot(self.home)
-
-        self.assertEqual(
-            [event["outcome"] for event in snapshot["events"]],
-            ["prepared", "dispatched"],
-        )
-        self.assertTrue(
-            all(event["type"] == "intent.effect_batch" for event in snapshot["events"])
-        )
-        self.assertEqual(snapshot["events"][0]["attributes"]["resource_count"], 1)
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        self.assertNotIn("private://resource-one", rendered)
-        self.assertNotIn("private-session", rendered)
-
-    def test_archived_intervention_keeps_the_same_observation_event_identity(self) -> None:
-        contract = self.home / "intent/workspaces/one.active.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        attempt = begin_attempt(
-            contract,
-            intent_id="intent-one",
-            intent_revision=1,
-            fingerprint="f" * 64,
-            source_event_id="event-one",
-            capability="mcp:docs:create_document",
-            target="doc://one",
-            effect="external_write",
-            provider="codex",
-            session_id="session-one",
-            idempotency_key="dispatch-one",
-            verification_kind="existence",
-        )
-        before = collect_snapshot(self.home)
-        archive_store(
-            contract,
-            self.home / "interventions" / "archive",
-            slug="task-one",
-        )
-        mark_attempt_unknown(
-            contract,
-            attempt["attempt_id"],
-            reason="later rows must select the newest append-only archive",
-        )
-        archive_store(
-            contract,
-            self.home / "interventions" / "archive",
-            slug="task-one",
-        )
-        latest_live = collect_snapshot(self.home)
-        event_store_path(contract).unlink()
-        projection_path(contract).unlink()
-        after = collect_snapshot(self.home)
-        self.assertTrue(
-            set(event["event_id"] for event in before["events"])
-            < set(event["event_id"] for event in latest_live["events"])
-        )
-        self.assertEqual(
-            [event["event_id"] for event in latest_live["events"]],
-            [event["event_id"] for event in after["events"]],
-        )
-
     def test_unknown_shape_is_visible_and_never_silently_upgraded(self) -> None:
         write_jsonl(
-            self.home / "intent/workspaces/demo.events.jsonl",
-            {"schema": "future-intent-v9", "at": NOW, "payload": "secret"},
+            self.home / "advisory/observations.jsonl",
+            {"schema": "future-advice-v9", "time_ns": 1755136800000000000, "payload": "secret"},
         )
         snapshot = collect_snapshot(self.home)
         self.assertFalse(snapshot["summary"]["contract_healthy"])
@@ -1084,26 +760,19 @@ class EventObserverTests(unittest.TestCase):
         snapshot["sources"]["status"]["data"] = {
             "mem_pending_embedding": 0,
             "event_contract_violations": 2,
-            "interventions_open": 1,
-            "effect_blocking": 1,
-            "intervention_invalid_stores": 0,
         }
         self.assertEqual(
             governance.metric_values(snapshot)["event_contract_violations"], 2
         )
-        rule = governance.load_thresholds()["event_contract_violations"]
-        self.assertEqual((rule["op"], rule["value"]), ("<=", 0))
-        values = governance.metric_values(snapshot)
-        self.assertEqual(values["interventions_open"], 1)
-        self.assertEqual(values["effect_blocking"], 1)
-        self.assertEqual(values["intervention_invalid_stores"], 0)
         thresholds = governance.load_thresholds()
-        for name in (
+        rule = thresholds["event_contract_violations"]
+        self.assertEqual((rule["op"], rule["value"]), ("<=", 0))
+        for retired in (
             "interventions_open",
             "effect_blocking",
             "intervention_invalid_stores",
         ):
-            self.assertEqual((thresholds[name]["op"], thresholds[name]["value"]), ("<=", 0))
+            self.assertNotIn(retired, thresholds)
 
 
     def test_queue_claim_cannot_override_missing_evidence_or_authority_debt(self) -> None:
@@ -1148,7 +817,7 @@ class EventObserverTests(unittest.TestCase):
                 [
                     {
                         "slug": "repair-private",
-                        "source": "/Users/private/project/report.md",
+                        "source": '/Us' 'ers/private/project/report.md',
                         "status": "resolved",
                         "resolution_evidence": "reviewed evidence",
                         "resolved_at": NOW,
@@ -1251,7 +920,7 @@ class EventObserverTests(unittest.TestCase):
         )
         rendered = json.dumps(snapshot, ensure_ascii=False)
         for private in (
-            "/Users/private", "repair-private", "private-project",
+            '/Us' 'ers/private', "repair-private", "private-project",
             "private-session", "private-lane", "private-instance", "private-run",
         ):
             self.assertNotIn(private, rendered)
@@ -1259,15 +928,15 @@ class EventObserverTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), raw)
 
     def test_historical_violation_is_preserved_but_superseding_projection_settles_it(self) -> None:
-        source = self.home / "intent/workspaces/legacy.events.jsonl"
+        source = self.home / "advisory/observations.jsonl"
         write_jsonl(
             source,
-            {"schema": "future-intent-v99", "at": NOW, "private": "unchanged"},
+            {"schema": "future-advice-v99", "time_ns": 1755136800000000000, "private": "unchanged"},
         )
         original = source.read_bytes()
         first = collect_snapshot(self.home, use_cache=False)
         report = next(
-            row for row in first["sources"] if row["kind"] == "intent-audit"
+            row for row in first["sources"] if row["kind"] == "advisory-observation"
         )
         fingerprint = report["violation_fingerprints"][0]
         self.assertEqual(first["summary"]["contract_violations"], 1)

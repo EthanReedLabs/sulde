@@ -20,6 +20,10 @@ KB_CLI = ROOT / "hooks" / "lib" / "kb_cli.py"
 
 EXPECTED_COMMANDS = {
     "build": ("tools/kb-index/build.py", ()),
+    "ingest": ("tools/kb-index/build.py", ("--ingest",)),
+    "get": ("tools/kb-index/document_store.py", ()),
+    "ingest-status": ("tools/kb-index/document_store.py", ("--op-key",)),
+    "storage": ("tools/kb-index/storage.py", ()),
     "search": ("tools/kb-index/search.py", ()),
     "related": ("tools/kb-index/search.py", ("related",)),
     "fleet": ("scripts/kb/fleet.py", ()),
@@ -27,9 +31,14 @@ EXPECTED_COMMANDS = {
     "mem-embed": ("tools/kb-index/memory.py", ("embed-pending",)),
     "mem-search": ("tools/kb-index/memory.py", ("search",)),
     "mem-annotate": ("tools/kb-index/memory.py", ("annotate",)),
+    "mem-correct": ("tools/kb-index/memory.py", ("correct",)),
     "mem-graph": ("tools/kb-index/memory.py", ("graph",)),
     "mem-recent": ("tools/kb-index/memory.py", ("recent",)),
+    "mem-distill-status": ("scripts/kb/auto-distill.py", ("--status",)),
     "mem-prune": ("tools/kb-index/memory.py", ("prune",)),
+    "mem-audit-stale": ("tools/kb-index/mem_stale_audit.py", ()),
+    "mem-freshness": ("tools/kb-index/memory_freshness.py", ("inspect",)),
+    "mem-embed-batch": ("tools/kb-index/memory_freshness.py", ("embed-batch",)),
 }
 
 
@@ -85,7 +94,7 @@ def create_fixture(base: Path) -> tuple[Path, Path, Path]:
 
 
 class KbIndexEntryTests(unittest.TestCase):
-    def test_all_eleven_commands_match_the_pre_rewrite_mapping(self) -> None:
+    def test_legacy_commands_and_explicit_ingest_match_mapping(self) -> None:
         namespace = runpy.run_path(str(KB_CLI))
         root = Path("fixture-root")
         home = Path("fixture-home")
@@ -104,6 +113,11 @@ class KbIndexEntryTests(unittest.TestCase):
                 self.assertEqual(command[0], str(python))
                 self.assertEqual(Path(command[1]), root / relative)
                 self.assertEqual(command[2:], [*prefix, "argument"])
+
+    def test_ingest_status_accepts_explicit_op_key_without_double_prefix(self):
+        cli=runpy.run_path(str(KB_CLI))
+        argv=cli['build_command'](Path('root'),Path('home'),'ingest-status',['--op-key','stable-op','--json'],python=Path('python'))
+        self.assertEqual(argv[2:],['--op-key','stable-op','--json'])
 
     @unittest.skipIf(os.name != "nt", "本用例断言 Windows 的 subprocess 分支;POSIX 由 test_posix_branch 覆盖")
     def test_entry_uses_shared_mapping_without_a_second_target_table(self) -> None:

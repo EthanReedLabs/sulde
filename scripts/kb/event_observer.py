@@ -2,31 +2,28 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import hashlib
 import re
-import runpy
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+import sys
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
+try:
+    from sulde.loader import load_module as _load_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
 
-_contract = SimpleNamespace(
-    **runpy.run_path(str(Path(__file__).resolve().with_name("event_contract.py")))
-)
-_projection_cache = SimpleNamespace(
-    **runpy.run_path(
-        str(Path(__file__).resolve().with_name("event_projection_cache.py"))
-    )
-)
-_privacy = SimpleNamespace(
-    **runpy.run_path(
-        str(Path(__file__).resolve().with_name("observation_privacy.py"))
-    )
-)
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_contract = _load_module(_SCRIPT_DIR / "event_contract.py", name="event_contract")
+_projection_cache = _load_module(_SCRIPT_DIR / "event_projection_cache.py", name="event_projection_cache")
+_privacy = _load_module(_SCRIPT_DIR / "observation_privacy.py", name="observation_privacy")
+_observer_fmt = _load_module(_SCRIPT_DIR / "event_observer_fmt.py", name="event_observer_fmt")
 CORRELATION_KEYS = _contract.CORRELATION_KEYS
 DOMAINS = _contract.DOMAINS
 EVENT_SCHEMA = _contract.EVENT_SCHEMA
@@ -98,6 +95,7 @@ def _actor(value: Any, default: str = "system") -> str:
     aliases = {
         "claude": "claude",
         "codex": "codex",
+        "agy": "agy",
         "human": "human",
         "operator": "human",
         "user": "human",
@@ -148,466 +146,69 @@ def _emit(
     )
 
 
-def adapt_intent(
+def _valid_hex64(value: Any) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+        return value
+    return None
+
+
+def adapt_advisory_observation(
     row: Mapping[str, Any], source: EventSource, line: int
 ) -> dict[str, Any]:
-    event = _as_mapping(row.get("event"))
-    if event:
-        decision = _as_mapping(row.get("decision"))
-        contract = _as_mapping(row.get("contract"))
-        target_present, target_sha256 = _present_digest(event.get("target"))
-        result_present, result_sha256 = _present_digest(event.get("result_target"))
-        parent_skills = _as_list(event.get("parent_skills"))
-        provider = event.get("provider") or "unknown"
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.observation",
-            occurred_at=_timestamp(event, "at"),
-            phase=_phase(event.get("phase")),
-            outcome=decision.get("action") or decision.get("would_action") or "observed",
-            provider=provider,
-            actor=provider if provider in {"claude", "codex"} else "agent",
-            correlation={
-                "intent_id": event.get("intent_id") or contract.get("intent_id"),
-                "intent_revision": event.get("intent_revision") or contract.get("revision"),
-                "session_id": event.get("session_id"),
-            },
-            attributes={
-                "action_name": str(event.get("action") or "unknown")[:256],
-                "arguments_sha256": event.get("arguments_digest"),
-                "awaiting_human": decision.get("awaiting_human"),
-                "capability_name": str(event.get("capability") or "unknown")[:256],
-                "decision_action": decision.get("action"),
-                "effect": event.get("effect"),
-                "event_kind": event.get("kind"),
-                "observation_source": event.get("observation_source"),
-                "parent_skill_count": len(parent_skills),
-                "result_target_present": result_present,
-                "result_target_sha256": result_sha256,
-                "severity": decision.get("severity"),
-                "source_event_id_sha256": text_digest(event.get("event_id")),
-                "success": event.get("success"),
-                "target_present": target_present,
-                "target_sha256": target_sha256,
-                "verification_required": decision.get("verification_required"),
-                "would_action": decision.get("would_action"),
-            },
+    if row.get("schema") != "sulde-advice-observation-v1":
+        raise UnsupportedRow("advisory observation schema is unsupported")
+    event_name = str(row.get("event") or "").strip()
+    if not event_name:
+        raise UnsupportedRow("advisory observation is missing event")
+    time_ns = row.get("time_ns")
+    if isinstance(time_ns, int) and not isinstance(time_ns, bool) and time_ns > 0:
+        occurred_at = (
+            datetime.fromtimestamp(time_ns / 1_000_000_000, tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
         )
-
-    schema = str(row.get("schema") or "")
-    correlation = {
-        "intent_id": row.get("intent_id"),
-        "intent_revision": row.get("intent_revision") or row.get("revision"),
-        "session_id": row.get("session_id"),
-    }
-    if schema == "sulde-continuation-event-v1":
-        action = str(row.get("action") or "observed")
-        phase = {
-            "created": "started",
-            "loaded": "observed",
-            "acknowledged": "completed",
-        }.get(action, "observed")
-        return _emit(
-            source,
-            line,
-            row,
-            domain="context",
-            event_type="context.continuation",
-            occurred_at=_timestamp(row, "at"),
-            phase=phase,
-            outcome=action,
-            provider=row.get("provider"),
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                "action_name": action,
-                "authority_transferred": row.get("authority_transferred"),
-                "capsule_id_sha256": text_digest(row.get("capsule_id")),
-                "context_chars": row.get("context_chars"),
-                "proposal_digest_sha256": text_digest(row.get("proposal_digest")),
-                "source_provider": row.get("source_provider"),
-                "source_session_id_present": row.get("source_session_id_present"),
-            },
-        )
-    if schema == "sulde-intent-control-event-v1":
-        detail_present, detail_sha256 = _present_digest(row.get("detail"))
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.control",
-            occurred_at=_timestamp(row, "at"),
-            phase="decision",
-            outcome=row.get("action") or "control",
-            actor=_actor(row.get("actor")),
-            correlation=correlation,
-            attributes={
-                "action_name": row.get("action"),
-                "detail_present": detail_present,
-                "detail_sha256": detail_sha256,
-                "receipt_id_sha256": text_digest(row.get("receipt_id")),
-            },
-        )
-    if schema == "sulde-correction-pause-v1":
-        intervention_ids = [
-            str(value)
-            for value in _as_list(row.get("intervention_ids"))
-            if str(value).strip()
-        ]
-        if not intervention_ids:
-            raise EventContractError(
-                "managed correction pause has no intervention identity"
-            )
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.correction_pause",
-            occurred_at=_timestamp(row, "at"),
-            phase="decision",
-            outcome="paused",
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                "action_name": row.get("action"),
-                "intervention_count": len(intervention_ids),
-                "interventions_sha256": value_digest(intervention_ids),
-            },
-        )
-    if schema == "sulde-intent-critic-event-v1":
-        result = _as_mapping(row.get("result"))
-        evidence = _as_list(result.get("evidence"))
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.critic",
-            occurred_at=_timestamp(row, "at"),
-            phase="decision",
-            outcome=row.get("action") or result.get("verdict") or "observed",
-            actor="intent-critic",
-            correlation=correlation,
-            attributes={
-                "action_name": row.get("action"),
-                "confidence": result.get("confidence"),
-                "evidence_count": len(evidence),
-                "result_sha256": value_digest(result),
-                "source_event_id_sha256": text_digest(row.get("event_id")),
-                "verdict": result.get("verdict"),
-            },
-        )
-    if schema == "sulde-guardian-integrity-breach-v1":
-        reason_present, reason_sha256 = _present_digest(row.get("reason"))
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.integrity",
-            occurred_at=_timestamp(row, "at"),
-            phase="decision",
-            outcome="paused",
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                "action_name": row.get("action"),
-                "reason_present": reason_present,
-                "reason_sha256": reason_sha256,
-            },
-        )
-    if schema == "sulde-guardian-turn-finalize-v1":
-        interrupted = _as_list(row.get("interrupted_events"))
-        closed_skills = _as_list(row.get("closed_skills"))
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.turn_finalize",
-            occurred_at=_timestamp(row, "at"),
-            phase="finalized",
-            outcome=row.get("outcome") or "inconclusive",
-            provider=row.get("provider"),
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                "closed_skill_count": len(closed_skills),
-                "interrupted_event_count": len(interrupted),
-                "intervention_count": len(_as_list(row.get("intervention_ids"))),
-            },
-        )
-    raise UnsupportedRow("intent audit schema is missing or unsupported")
-
-
-def adapt_intervention(
-    row: Mapping[str, Any], source: EventSource, line: int
-) -> dict[str, Any]:
-    schema = row.get("schema")
-    if schema not in {
-        "sulde-intervention-event-v1",
-        "sulde-intervention-event-v2",
-    }:
-        raise UnsupportedRow("external-effect intervention schema is unsupported")
-    source_type = str(row.get("type") or "")
-    correlation = {
-        "intent_id": row.get("intent_id"),
-        "intent_revision": row.get("intent_revision"),
-        "session_id": row.get("session_id"),
-        "task_id": row.get("task_id"),
-    }
-    common = {
-        "attempt_id_sha256": text_digest(row.get("attempt_id")),
-        "intervention_id_sha256": text_digest(row.get("intervention_id")),
-        "capability_name": row.get("capability"),
-        "effect": row.get("effect"),
-        "target_sha256": row.get("target_sha256"),
-        "verification_kind": row.get("verification_kind"),
-        "verification_sha256": row.get("verification_sha256"),
-    }
-    if source_type in {"effect.batch_prepared", "effect.batch_dispatched"}:
-        if schema != "sulde-intervention-event-v2":
-            raise UnsupportedRow("effect batch observation requires intervention v2")
-        prepared = source_type == "effect.batch_prepared"
-        resources = _as_list(row.get("resources")) if prepared else []
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.effect_batch",
-            occurred_at=_timestamp(row, "at"),
-            phase="started" if prepared else "completed",
-            outcome="prepared" if prepared else "dispatched",
-            provider=row.get("provider"),
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                "batch_sha256": text_digest(row.get("batch_id")),
-                "batch_semantics_sha256": row.get("batch_semantics_sha256"),
-                "call_sha256": text_digest(row.get("call_id")),
-                "capability_name": row.get("capability"),
-                "effect": row.get("effect"),
-                "prepared_event_sha256": text_digest(row.get("prepared_event_id")),
-                "resource_count": len(resources) if prepared else None,
-                "resource_set_sha256": row.get("resource_set_sha256"),
-            },
-        )
-    if source_type == "effect.attempt_created":
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.effect_attempt",
-            occurred_at=_timestamp(row, "at"),
-            phase="started",
-            outcome=row.get("state") or "authorized",
-            provider=row.get("provider"),
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes={
-                **common,
-                "predecessor_attempt_sha256": text_digest(row.get("predecessor_attempt_id")),
-                "state_source": row.get("state_source"),
-            },
-        )
-    if source_type == "effect.attempt_transitioned":
-        terminal = row.get("state") in {
-            "system_verified",
-            "human_attested_success",
-            "confirmed_failed",
-        }
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.effect_attempt",
-            occurred_at=_timestamp(row, "at"),
-            phase="completed" if terminal else "observed",
-            outcome=row.get("state") or "unknown",
-            provider=row.get("provider"),
-            actor=str(row.get("state_source") or "effect-intervention"),
-            correlation=correlation,
-            attributes={
-                **common,
-                "evidence_sha256": row.get("evidence_sha256"),
-                "verification_event_sha256": text_digest(row.get("verification_event_id")),
-                "verification_capability": row.get("verification_capability"),
-            },
-        )
-    if source_type == "effect.attempt_target_resolved":
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.effect_target",
-            occurred_at=_timestamp(row, "at"),
-            outcome="resolved",
-            provider=row.get("provider"),
-            actor="intent-guardian",
-            correlation=correlation,
-            attributes=common,
-        )
-    if source_type.startswith("intent.intervention_"):
-        decision = row.get("decision")
-        phase = "decision" if source_type.endswith(("resolved", "acknowledged")) else "started"
-        return _emit(
-            source,
-            line,
-            row,
-            domain="intent",
-            event_type="intent.intervention",
-            occurred_at=_timestamp(row, "at"),
-            phase=phase,
-            outcome=decision or source_type.removeprefix("intent.intervention_"),
-            provider=row.get("provider"),
-            actor=str(row.get("actor") or "effect-intervention"),
-            correlation=correlation,
-            attributes={
-                **common,
-                "decision_name": decision,
-                "evidence_sha256": text_digest(row.get("evidence")),
-                "retry_attempt_sha256": text_digest(row.get("retry_attempt_id")),
-            },
-        )
-    if source_type == "notification.intervention_requested":
-        return _emit(
-            source,
-            line,
-            row,
-            domain="notification",
-            event_type="notification.intervention",
-            occurred_at=_timestamp(row, "at"),
-            outcome="requested",
-            provider=row.get("provider"),
-            actor="effect-intervention",
-            correlation=correlation,
-            attributes=common,
-        )
-    raise UnsupportedRow(f"unsupported external-effect event type: {source_type}")
-
-
-def adapt_correction_intervention(
-    row: Mapping[str, Any], source: EventSource, line: int
-) -> dict[str, Any]:
-    if row.get("schema") not in {
-        "sulde-correction-intervention-event-v1",
-        "sulde-correction-intervention-event-v2",
-    }:
-        raise UnsupportedRow("correction intervention schema is unsupported")
-    source_type = str(row.get("type") or "")
-    if source_type == "correction.intervention_proposed":
-        phase = "started"
-        outcome = "proposed"
-    elif source_type == "correction.intervention_transitioned":
-        outcome = str(row.get("state") or "unknown")
-        phase = "completed" if outcome in {
-            "applied",
-            "acknowledged",
-            "verified",
-            "closed",
-            "rejected",
-            "unsupported",
-            "cancelled",
-        } else "decision"
     else:
-        raise UnsupportedRow(
-            f"unsupported correction intervention type: {source_type}"
-        )
-    intent_digest = str(row.get("intent_id_sha256") or "")
-    lane_digest = str(row.get("lane_sha256") or "")
+        occurred_at = _timestamp(row, "at", "ts")
+    phase = {
+        "SessionStart": "started",
+        "skill-start": "started",
+        "Stop": "finalized",
+        "skill-end": "finalized",
+        "PostToolUse": "completed",
+        "PostToolUseFailure": "completed",
+    }.get(event_name, "observed")
+    signals = [
+        str(item) for item in _as_list(row.get("signals")) if isinstance(item, str)
+    ]
+    session_digest = _valid_hex64(row.get("session_sha256"))
+    source_host, session_type = _observer_fmt.parse_advisory_attribution(row, EventContractError)
+    provider = source_host if source_host in {"agy", "codex", "claude"} else "system"
     return _emit(
         source,
         line,
         row,
-        domain="intent",
-        event_type="intent.correction_intervention",
-        occurred_at=_timestamp(row, "at"),
+        domain="advisory",
+        event_type="advisory.observation",
+        occurred_at=occurred_at,
         phase=phase,
-        outcome=outcome,
-        provider=row.get("provider"),
-        actor=str(row.get("actor") or "correction-intervention"),
-        correlation={
-            "intent_id": f"sha256:{intent_digest[:24]}" if intent_digest else None,
-            "intent_revision": row.get("intent_revision"),
-            "session_id": f"sha256:{lane_digest[:24]}" if lane_digest else None,
-        },
+        outcome=row.get("callback_status") or "observed",
+        provider=provider,
+        actor="guardian-advisory",
+        correlation=(
+            {"session_id": f"sha256:{session_digest[:24]}"} if session_digest else {}
+        ),
         attributes={
-            "boundary": row.get("boundary"),
-            "correction_sha256": row.get("correction_sha256"),
-            "event_name": source_type,
-            "intervention_sha256": text_digest(row.get("intervention_id")),
-            "reason_code": row.get("reason_code"),
-            "semantic_acceptance": (
-                "verified" if outcome in {"verified", "closed"} else "unknown"
-            ),
-            "source_name": row.get("source"),
-        },
-    )
-
-
-def adapt_approval_pair(
-    row: Mapping[str, Any], source: EventSource, line: int
-) -> dict[str, Any]:
-    schema = row.get("schema")
-    if schema not in {
-        "sulde-approval-pair-event-v1",
-        "sulde-approval-pair-event-v2",
-    }:
-        raise UnsupportedRow("approval pair schema is unsupported")
-    event_type = str(row.get("type") or "")
-    if event_type == "approval.asked":
-        phase = "started"
-        outcome = "asked"
-    elif event_type == "approval.prompt-observed" and schema == "sulde-approval-pair-event-v2":
-        phase = "observed"
-        outcome = "observed"
-    elif event_type == "approval.replaced" and schema == "sulde-approval-pair-event-v2":
-        phase = "completed"
-        outcome = "replaced"
-    elif event_type == "approval.decided":
-        phase = "decision"
-        outcome = str(row.get("outcome") or "unknown")
-    else:
-        raise UnsupportedRow(f"unsupported approval pair type: {event_type}")
-    intent_digest = str(row.get("intent_id_sha256") or "")
-    lane_digest = str(row.get("lane_sha256") or "")
-    return _emit(
-        source,
-        line,
-        row,
-        domain="approval",
-        event_type="approval.intent",
-        occurred_at=_timestamp(row, "at"),
-        phase=phase,
-        outcome=outcome,
-        provider=row.get("provider"),
-        actor=_actor(row.get("actor"), "intent-guardian"),
-        correlation={
-            "intent_id": f"sha256:{intent_digest[:24]}" if intent_digest else None,
-            "intent_revision": row.get("intent_revision"),
-            "session_id": f"sha256:{lane_digest[:24]}" if lane_digest else None,
-        },
-        attributes={
-            "approval_kind": row.get("kind"),
-            "event_name": event_type,
-            "receipt_sha256": row.get("receipt_sha256"),
-            "request_sha256": text_digest(row.get("request_id")),
-            "source_name": row.get("source"),
-            "target_sha256": row.get("target_sha256"),
-            "card_sha256": row.get("card_sha256"),
-            "workspace_sha256": row.get("workspace_sha256"),
-            "proposal_sha256": row.get("proposal_sha256"),
-            "decision_route": row.get("route"),
-            "expires_at": row.get("expires_at"),
+            "authorizing": bool(row.get("authorizing")),
+            "call_sha256": _valid_hex64(row.get("call_sha256")),
+            "effect_verified": bool(row.get("effect_verified")),
+            "hook_event": event_name[:64],
+            "human_approval_observed": bool(row.get("human_approval_observed")),
+            "instruction_sha256": _valid_hex64(row.get("instruction_sha256")),
+            "session_type": session_type,
+            "signal_count": len(signals),
+            "signals_sha256": value_digest(signals) if signals else None,
+            "source_host": source_host,
+            "tool_sha256": _valid_hex64(row.get("tool_sha256")),
         },
     )
 
@@ -621,7 +222,6 @@ def _self_repair_authority_debt(row: Mapping[str, Any]) -> bool:
     for key in (
         "open_events", "open_event_ids", "pending_attempts", "attempt_ids",
         "grants", "grant_ids", "pending_verifications", "verification_ids",
-        "intervention_ids",
     ):
         value = row.get(key)
         if isinstance(value, (list, dict)) and bool(value):
@@ -777,16 +377,8 @@ def adapt_life_snapshot(
         attributes={
             "act_ready": bool(dimensions.get("act", closed.get("act_within_boundary"))),
             "decide_ready": bool(dimensions.get("decide", closed.get("decide"))),
-            "human_gates_ready": bool(
-                _as_mapping(closed.get("human_gates")).get(
-                    "preserved", closed.get("human_gates_preserved")
-                )
-            ),
-            "identity_resume_ready": bool(
-                _as_mapping(closed.get("identity_resume")).get(
-                    "guarded", closed.get("identity_guarded_resume")
-                )
-            ),
+            "evolution_ready": bool(closed.get("evolution_ready", closed.get("evolve_organs"))),
+            "interactive_session_observed": bool(closed.get("interactive_session_observed", False)),
             "overall_ready": bool(closed.get("overall_ready", row.get("status") == "ready")),
             "persist_ready": bool(dimensions.get("persist", closed.get("persist"))),
             "sense_ready": bool(dimensions.get("sense", closed.get("sense"))),
@@ -824,8 +416,11 @@ def adapt_agent_experience(
 def adapt_test_evidence(
     row: Mapping[str, Any], source: EventSource, line: int
 ) -> dict[str, Any]:
-    if row.get("schema") not in {"sulde-test-evidence-v1", "sulde-test-evidence-v2"}:
+    if row.get("schema") not in {"sulde-test-evidence-v1", "sulde-test-evidence-v2", "sulde-test-evidence-v3"}:
         raise UnsupportedRow("test evidence schema is unsupported")
+    case_count = row.get("case_count")
+    if type(case_count) is not int or not 0 <= case_count <= 20000:
+        case_count = len(_as_list(row.get("cases")))
     return _emit(
         source,
         line,
@@ -833,7 +428,7 @@ def adapt_test_evidence(
         domain="execution",
         event_type="execution.test_evidence",
         occurred_at=_timestamp(row, "ended_at", "started_at"),
-        phase="finalized",
+        phase="observed" if row.get("status") == "pending" else "finalized",
         outcome=row.get("status") or "unknown",
         actor="test-evidence",
         correlation={"run_id": row.get("run_id")},
@@ -843,7 +438,7 @@ def adapt_test_evidence(
             "exit_code": row.get("exit_code"),
             "risk": row.get("risk"),
             "suite_name": row.get("suite"),
-            "test_count": len(_as_list(row.get("tests"))),
+            "test_count": case_count if row.get("schema") == "sulde-test-evidence-v3" else len(_as_list(row.get("tests"))),
         },
     )
 
@@ -979,6 +574,7 @@ def adapt_recall(
         attributes={
             "cli_detail_sha256": text_digest(row.get("cli_detail")),
             "cli_status": row.get("cli_status"),
+            "drop_reason": str(row.get("drop_reason") or "").strip() or None,
             "injected_count": len(injected),
             "platform": row.get("platform"),
             "query_head_sha256": text_digest(row.get("query_head")),
@@ -1017,25 +613,27 @@ def adapt_memory_adoption_health(
     row: Mapping[str, Any], source: EventSource, line: int
 ) -> dict[str, Any]:
     status = str(row.get("status") or "").strip().lower()
-    if status not in {"classified", "skipped", "write_failed"}:
+    if status not in {
+        "classified", "skipped", "write_failed",
+        "source_unavailable", "source_parse_error", "capture_failed",
+    }:
         raise UnsupportedRow("memory adoption health row has an unsupported status")
     skip_reason = str(row.get("skip_reason") or "").strip().lower()
     if skip_reason not in {
-        "",
-        "empty_or_invalid_injected",
-        "invalid_injected_ids",
+        "", "empty_or_invalid_injected", "invalid_injected_ids",
+        "no_latest_recall", "no_transcript", "suppressed_empty",
     }:
         raise UnsupportedRow("memory adoption health row has an unsupported skip reason")
     error_kind = str(row.get("error") or "").strip()
     if error_kind and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_kind) is None:
         raise EventContractError("memory adoption health error must be an exception type")
-    event_count = row.get("event_count")
-    if event_count is not None and (
-        isinstance(event_count, bool)
-        or not isinstance(event_count, int)
-        or event_count < 0
-    ):
-        raise EventContractError("memory adoption health event_count must be non-negative")
+    counts = {k: row.get(k) for k in ("event_count", "complete_line_errors", "adopted_count", "not_adopted_count")}
+    for field, val in counts.items():
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+            raise EventContractError(f"memory adoption health {field} must be non-negative")
+    source_host = str(row.get("source_host") or "").strip().lower()
+    if source_host and source_host not in {"claude", "codex", "agy", "unknown"}:
+        raise EventContractError("memory adoption health source_host is invalid")
     return _emit(
         source,
         line,
@@ -1051,9 +649,13 @@ def adapt_memory_adoption_health(
             "session_id": row.get("session_id"),
         },
         attributes={
+            "adopted_count": counts["adopted_count"],
+            "complete_line_errors": counts["complete_line_errors"],
             "error_kind": error_kind or None,
-            "event_count": event_count,
+            "event_count": counts["event_count"],
+            "not_adopted_count": counts["not_adopted_count"],
             "skip_reason": skip_reason or None,
+            "source_host": source_host or None,
         },
     )
 
@@ -1367,66 +969,19 @@ def _document_source(
     return EventSource(root, path, f"{prefix}:{relative}", kind, adapter, "json")
 
 
-def _intervention_source(root: Path, path: Path) -> EventSource:
-    """Give live and archived copies one stable logical observation identity."""
-    contract_identity = ""
-    try:
-        relative = path.relative_to(root)
-        current = root
-        safe_to_peek = True
-        for part in relative.parts:
-            current = current / part
-            if current.is_symlink():
-                safe_to_peek = False
-                break
-        if safe_to_peek:
-            with path.open("r", encoding="utf-8") as handle:
-                for raw in handle:
-                    if not raw.strip():
-                        continue
-                    row = json.loads(raw)
-                    candidate = row.get("contract_sha256") if isinstance(row, dict) else None
-                    if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{64}", candidate):
-                        contract_identity = candidate
-                    break
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        pass
-    if not contract_identity:
-        contract_identity = text_digest(path.name) or "unknown"
-    return EventSource(
-        root,
-        path,
-        f"effect-intervention:{contract_identity[:32]}",
-        "effect-intervention",
-        adapt_intervention,
-    )
-
-
 def discover_sources(
-    home: Path, workspaces: Sequence[Path] = ()
+    home: Path, workspaces: Sequence[Path] = (), *, discovery_budget=None
 ) -> list[EventSource]:
-    """Discover only declared sources; backups and replicated memory are excluded."""
+    """Discover only declared active sources; legacy intent/intervention ledgers are offline."""
+    del discovery_budget
     sources: list[EventSource] = []
-    seen: dict[str, int] = {}
+    seen: set[str] = set()
 
     def add(source: EventSource) -> None:
-        identity = (
-            f"{source.kind}:{source.logical_name}"
-            if source.kind == "effect-intervention"
-            else str(source.path.absolute())
-        )
-        existing_index = seen.get(identity)
-        if existing_index is None:
-            seen[identity] = len(sources)
+        identity = str(source.path.absolute())
+        if identity not in seen:
+            seen.add(identity)
             sources.append(source)
-            return
-        if source.kind == "effect-intervention":
-            existing = sources[existing_index]
-            try:
-                if source.path.stat().st_size > existing.path.stat().st_size:
-                    sources[existing_index] = source
-            except OSError:
-                pass
 
     for relative, kind, adapter in _HOME_EXACT_SOURCES:
         path = home / relative
@@ -1436,9 +991,19 @@ def discover_sources(
         path = home / relative
         if path.exists() or path.is_symlink():
             add(_document_source(home, path, "kb", kind, adapter))
+    advisory_root = home / "advisory"
+    if advisory_root.is_dir() and not advisory_root.is_symlink():
+        advisory_paths = sorted(
+            {
+                *advisory_root.glob("observations.jsonl"),
+                *advisory_root.glob("observations.*.jsonl"),
+            }
+        )
+        for path in advisory_paths:
+            add(_source(home, path, "kb", "advisory-observation", adapt_advisory_observation))
     evidence_root = home.parent / "test-evidence"
     if evidence_root.is_dir() and not evidence_root.is_symlink():
-        for path in sorted(evidence_root.glob("*.json")):
+        for path in sorted([*evidence_root.glob("*.json"), *evidence_root.glob("*/evidence.json"), *evidence_root.glob("*/pending.json")]):
             if path.name != "gc-state.json":
                 add(
                     _document_source(
@@ -1449,36 +1014,6 @@ def discover_sources(
                         adapt_test_evidence,
                     )
                 )
-    intent_root = home / "intent"
-    if intent_root.is_dir():
-        for path in sorted(intent_root.glob("**/*.events.jsonl")):
-            add(_source(home, path, "kb", "intent-audit", adapt_intent))
-        for path in sorted(intent_root.glob("**/*.interventions.jsonl")):
-            add(_intervention_source(home, path))
-        for path in sorted(intent_root.glob("**/*.corrections.jsonl")):
-            add(
-                _source(
-                    home,
-                    path,
-                    "kb",
-                    "correction-intervention",
-                    adapt_correction_intervention,
-                )
-            )
-        for path in sorted(intent_root.glob("**/*.approvals.jsonl")):
-            add(
-                _source(
-                    home,
-                    path,
-                    "kb",
-                    "approval-pair",
-                    adapt_approval_pair,
-                )
-            )
-    archive_root = home / "interventions" / "archive"
-    if archive_root.is_dir():
-        for path in sorted(archive_root.glob("*/events.jsonl")):
-            add(_intervention_source(home, path))
     sediment_root = home / "sediment-runs"
     if sediment_root.is_dir():
         for path in sorted(sediment_root.glob("decisions-*.jsonl")):
@@ -1499,45 +1034,6 @@ def discover_sources(
             continue
         workspace_id = workspace_identifier(root)
         prefix = f"workspace-{workspace_id or 'unknown'}"
-        for path in sorted(state.glob("*.intent.events.jsonl")):
-            filename_digest = text_digest(path.name)
-            logical_name = (
-                f"{prefix}:.codex-agent/intent-"
-                f"{(filename_digest or 'unknown')[:24]}.events.jsonl"
-            )
-            add(EventSource(root, path, logical_name, "intent-audit", adapt_intent))
-        for path in sorted(state.glob("*.intent.interventions.jsonl")):
-            add(_intervention_source(root, path))
-        for path in sorted(state.glob("*.intent.corrections.jsonl")):
-            filename_digest = text_digest(path.name)
-            logical_name = (
-                f"{prefix}:.codex-agent/correction-"
-                f"{(filename_digest or 'unknown')[:24]}.jsonl"
-            )
-            add(
-                EventSource(
-                    root,
-                    path,
-                    logical_name,
-                    "correction-intervention",
-                    adapt_correction_intervention,
-                )
-            )
-        for path in sorted(state.glob("*.intent.approvals.jsonl")):
-            filename_digest = text_digest(path.name)
-            logical_name = (
-                f"{prefix}:.codex-agent/approval-"
-                f"{(filename_digest or 'unknown')[:24]}.jsonl"
-            )
-            add(
-                EventSource(
-                    root,
-                    path,
-                    logical_name,
-                    "approval-pair",
-                    adapt_approval_pair,
-                )
-            )
         for path in sorted(state.glob("*.run.jsonl")):
             filename_digest = text_digest(path.name)
             logical_name = (
@@ -1564,6 +1060,7 @@ def _source_report(source: EventSource) -> dict[str, Any]:
 
 def _read_source_payload(
     source: EventSource,
+    *, max_bytes: int | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:
     report = _source_report(source)
     try:
@@ -1590,7 +1087,16 @@ def _read_source_payload(
         )
         return None, report
     try:
-        return source.path.read_bytes(), report
+        if max_bytes is None:
+            return source.path.read_bytes(), report
+        with source.path.open("rb") as stream:
+            payload = stream.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            report["status"] = "deferred"
+            report["issues"].append({"line": None, "category": "read_budget",
+                                     "detail": "source exceeds remaining query byte budget"})
+            return None, report
+        return payload, report
     except OSError as error:
         report["status"] = "unreadable"
         report["invalid_rows"] += 1
@@ -1969,6 +1475,7 @@ def _summary(events: Iterable[dict[str, Any]], sources: list[dict[str, Any]]) ->
         "by_type": dict(sorted(by_type.items())),
         "by_outcome": dict(sorted(by_outcome.items())),
         "by_provider": dict(sorted(by_provider.items())),
+        "host_delivery_sli": _observer_fmt.host_delivery_sli(selected),
     }
 
 
@@ -2014,6 +1521,7 @@ def _disabled_snapshot(
             "by_type": {},
             "by_outcome": {},
             "by_provider": {},
+            "host_delivery_sli": _observer_fmt.empty_host_delivery_sli(),
         },
         "sources": [],
     }
@@ -2033,9 +1541,10 @@ def collect_snapshot(
     limit: int | None = None,
     include_events: bool = True,
     use_cache: bool = True,
+    persist_cache: bool = True,
     cache_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Project declared logs; an optional derived cache never mutates source truth."""
+    """Read source truth; cache reuse and optional persistence are independent."""
     policy = _privacy.load_policy(home)
     privacy = _privacy.privacy_envelope(policy)
     if privacy["observationEnabled"] is not True:
@@ -2183,13 +1692,15 @@ def collect_snapshot(
     as_of_seq = sum(int(report["rows"]) for report in source_reports) - 1
     source_revision = value_digest(source_cuts)
     cache_write_status = "disabled"
-    if use_cache and cache_target is not None:
+    if use_cache and cache_target is not None and persist_cache:
         cache_write_status = _projection_cache.write_cache(
             cache_target,
             sources=cache_entries,
             as_of_seq=as_of_seq,
             source_revision=source_revision,
         )
+    elif use_cache and cache_target is not None:
+        cache_write_status = "read_only"
     if not use_cache:
         cache_status = "disabled"
     elif cache_target is None:
@@ -2232,31 +1743,17 @@ def collect_snapshot(
     return snapshot
 
 
-def status_projection(home: Path) -> dict[str, Any]:
+def _load_sibling(name: str):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        return _load_module(_SCRIPT_DIR / f"{name}.py", name=name)
+
+
+def status_projection(home: Path, *, persist_cache: bool = True, read_only_tail_bytes: int | None = None) -> dict[str, Any]:
     """Small field set consumed by sulde-status and weekly governance."""
-    snapshot = collect_snapshot(home, include_events=False)
-    summary = snapshot["summary"]
-    return {
-        "event_observation_privacy_mode": snapshot["privacy"]["mode"],
-        "event_observation_privacy_healthy": snapshot["privacy"]["policyHealthy"],
-        "event_observation_enabled": snapshot["privacy"]["observationEnabled"],
-        "event_observation_export_enabled": snapshot["privacy"]["portableExportEnabled"],
-        "event_projection_state_version": snapshot["stateVersion"],
-        "event_projection_as_of_seq": snapshot["asOfSeq"],
-        "event_projection_source_revision": snapshot["sourceRevision"],
-        "event_contract_schema": summary["event_schema"],
-        "event_contract_healthy": summary["contract_healthy"],
-        "event_contract_violations": summary["contract_violations"],
-        "event_contract_historical_violations": summary["historical_contract_violations"],
-        "event_contract_settled_violations": summary["settled_contract_violations"],
-        "event_invalid_rows": summary["invalid_rows"],
-        "event_unsupported_rows": summary["unsupported_rows"],
-        "event_sources_discovered": summary["sources_discovered"],
-        "event_sources_healthy": summary["sources_healthy"],
-        "event_sources_unreadable": summary["sources_unreadable"],
-        "event_rows_total": summary["rows_total"],
-        "event_observations_total": summary["events_total"],
-        "event_correlated_total": summary["correlated_events"],
-        "event_observation_latest_at": summary["latest_at"],
-        "event_observations_by_domain": summary["by_domain"],
-    }
+    collect_summary = _load_sibling("event_summary").collect_summary
+    kwargs = {"persist_cache": persist_cache} if read_only_tail_bytes is None else {"persist_cache": persist_cache, "read_only_tail_bytes": read_only_tail_bytes}
+    return _observer_fmt.format_status_projection(collect_summary(home, **kwargs))

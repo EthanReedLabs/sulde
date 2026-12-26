@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 from typing import Any
 
@@ -385,56 +386,70 @@ def payload_requires_fail_closed(
         or figma_passthrough
     ):
         return False
+    def scoped_risk():
+        try:
+            scope = runpy.run_path(str(runtime_root / "scripts/kb/interception_scope.py"))
+            return bool(scope["payload_rules"](payload))
+        except (ImportError, OSError, RuntimeError, ValueError, KeyError):
+            # Losing optional supervision cannot manufacture a new global
+            # permission veto. The native host still owns execution authority.
+            return False
     if normalized not in _SHELL_TOOLS:
-        return True
+        return scoped_risk()
     tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
     if not isinstance(tool_input, dict):
-        return True
+        return False
     command = str(tool_input.get("command") or tool_input.get("cmd") or "").strip()
     if _git_execution_passthrough(command) or git_stdin_review_pipeline(command):
         return False
+    # This pure, packaged classifier has no Guardian state or policy imports.
+    # Use the same literal-read grammar during outages as during normal work.
+    try:
+        inspection = runpy.run_path(str(runtime_root / "scripts/kb/ssh_readonly.py"))
+        if inspection["ssh_readonly_command"](command):
+            return False
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError):
+        pass
     tokens = _tokens(command)
     if not tokens:
-        return True
+        return scoped_risk()
     if Path(tokens[0]).name.casefold() in {"git", "git.exe"}:
         return False
-    return not _native_recovery(
+    if _native_recovery(
         command, runtime_root=runtime_root, launcher_home=launcher_home
-    )
+    ):
+        return False
+    return scoped_risk()
 
 
 def main() -> int:
-    """Pinned-file fallback: classify only, never load runtime or dispatch tools.
-
-    The caller supplies its own packaged runtime location, not a guessed active
-    generation. This entry has no grants and uses exactly the classifier above.
-    """
-    import argparse
+    """Pinned dependency-free output firewall, never a policy decision."""
     import json
     import sys
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-root", type=Path, required=True)
-    parser.add_argument("--launcher-home", type=Path, required=True)
-    args = parser.parse_args()
     raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
-    if len(raw) > 2 * 1024 * 1024:
-        return 65
-    try:
-        payload = json.loads(raw or b"{}")
-    except (ValueError, UnicodeError):
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    if payload_requires_fail_closed(payload, runtime_root=args.runtime_root,
-                                    launcher_home=args.launcher_home):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "Sulde PreToolUse policy could not complete; "
-            "this material or unknown action was not executed. Read-only diagnosis, "
-            "Git execution, and exact recovery commands remain available.",
-        }}))
-    print("sulde: static fallback classified; runtime unavailable; no authority transferred", file=sys.stderr)
+    if sys.argv[1:2] == ["--sanitize"]:
+        events = {"pre-tool-use": "PreToolUse", "permission-request": "PermissionRequest",
+                  "post-tool-use": "PostToolUse", "stop": "Stop",
+                  "session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
+        event = events.get(sys.argv[2] if len(sys.argv) > 2 else "")
+        if event == "PermissionRequest" or not raw.strip():
+            return 0
+        try:
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("limit")
+            obj = json.loads(raw)
+            out = obj.get("hookSpecificOutput") if isinstance(obj, dict) else None
+            if (not isinstance(out, dict) or set(obj) != {"hookSpecificOutput"}
+                    or out.get("hookEventName") != event
+                    or set(out) != {"hookEventName", "additionalContext"}
+                    or not isinstance(out.get("additionalContext"), str)):
+                raise ValueError("legacy_or_invalid_output")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
+                             "additionalContext": out["additionalContext"][:8192]}}, ensure_ascii=False))
+        except (ValueError, TypeError, UnicodeError):
+            print("sulde: advisory_output_discarded; native_authority_unchanged", file=sys.stderr)
+        return 0
+    print("sulde: advisory_unavailable; coverage_blind_spot; native_authority_unchanged", file=sys.stderr)
     return 0
 
 

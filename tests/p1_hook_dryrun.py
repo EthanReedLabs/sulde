@@ -122,7 +122,7 @@ lang: en
 team:
   - alias: as-a
     name: Alice
-    email: a@t.com
+    email: a@example.com
     frontend: android
 """
     (project_root / ".sulde-config.yaml").write_text(cfg)
@@ -130,7 +130,7 @@ team:
 
 # ─── tests ──────────────────────────────────────────────────────────────────
 
-def test_write_task_md_missing_baseline(project: Path) -> Result:
+def test_pretool_advisory_non_blocking_on_write(project: Path) -> Result:
     payload = {
         "tool_name": "Write",
         "tool_input": {
@@ -138,18 +138,47 @@ def test_write_task_md_missing_baseline(project: Path) -> Result:
             "content": "# foo\n## §1 design\nbar",
         },
     }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     if r.returncode != 0:
-        return expect("write_task_md_missing_baseline", False, f"exit {r.returncode}, stderr={r.stderr[:200]}")
+        return expect("pretool_advisory_non_blocking_on_write", False, f"exit {r.returncode}, stderr={r.stderr[:200]}")
+    out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+    decision = out.get("hookSpecificOutput", {}).get("permissionDecision")
+    return expect(
+        "pretool_advisory_non_blocking_on_write",
+        decision is None,
+        f"unexpected permissionDecision={decision}",
+    )
+
+
+def test_pretool_advisory_emits_risk_signal_without_veto(project: Path) -> Result:
+    payload = {
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf /tmp/sulde-example-target"},
+    }
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
+    if r.returncode != 0:
+        return expect("pretool_advisory_emits_risk_signal_without_veto", False, f"exit={r.returncode}")
     try:
         out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
     except json.JSONDecodeError:
-        return expect("write_task_md_missing_baseline", False, f"non-JSON stdout: {r.stdout[:200]}")
-    decision = out.get("hookSpecificOutput", {}).get("permissionDecision")
+        out = {}
+    hso = out.get("hookSpecificOutput", {})
+    ctx = hso.get("additionalContext", "")
+    decision = hso.get("permissionDecision")
     return expect(
-        "write_task_md_missing_baseline",
-        decision == "deny",
-        f"decision={decision}",
+        "pretool_advisory_emits_risk_signal_without_veto",
+        decision is None and "风险提示" in ctx,
+        f"decision={decision}, ctx={ctx[:140]}",
     )
 
 
@@ -161,53 +190,16 @@ def test_write_task_md_with_baseline(project: Path) -> Result:
             "content": "---\ncapability_tier: balanced\n---\n# foo\n## §起草前 baseline 实证\n- git log: abc\n## §1\nbar",
         },
     }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     return expect(
         "write_task_md_with_baseline",
         r.returncode == 0 and not r.stdout.strip(),
         f"exit={r.returncode}, stdout={r.stdout[:120]}",
-    )
-
-
-def test_write_task_md_missing_capability_tier(project: Path) -> Result:
-    payload = {
-        "tool_name": "Write",
-        "tool_input": {
-            "file_path": f"{project}/android/.ai-workspace/tasks/2026-05-25-no-tier.md",
-            "content": "# foo\n## §起草前 baseline 实证\n- git log: abc",
-        },
-    }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
-    try:
-        out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    except json.JSONDecodeError:
-        out = {}
-    decision = out.get("hookSpecificOutput", {}).get("permissionDecision")
-    return expect(
-        "write_task_md_missing_capability_tier",
-        r.returncode == 0 and decision == "deny" and "capability_tier" in r.stdout,
-        f"exit={r.returncode}, decision={decision}, stdout={r.stdout[:160]}",
-    )
-
-
-def test_write_task_md_rejects_provider_model(project: Path) -> Result:
-    payload = {
-        "tool_name": "Write",
-        "tool_input": {
-            "file_path": f"{project}/android/.ai-workspace/tasks/2026-05-25-provider-model.md",
-            "content": "---\nmodel: opus\ncapability_tier: deep\n---\n# foo\n## §起草前 baseline 实证\n- git log: abc",
-        },
-    }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
-    try:
-        out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    except json.JSONDecodeError:
-        out = {}
-    decision = out.get("hookSpecificOutput", {}).get("permissionDecision")
-    return expect(
-        "write_task_md_rejects_provider_model",
-        r.returncode == 0 and decision == "deny" and "provider-specific" in r.stdout,
-        f"exit={r.returncode}, decision={decision}, stdout={r.stdout[:160]}",
     )
 
 
@@ -219,7 +211,12 @@ def test_write_task_md_allows_business_model_in_body(project: Path) -> Result:
             "content": "---\ncapability_tier: balanced\n---\n# foo\n## §起草前 baseline 实证\n- git log: abc\n## API example\nmodel: ArticleDto",
         },
     }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     return expect(
         "write_task_md_allows_business_model_in_body",
         r.returncode == 0 and not r.stdout.strip(),
@@ -235,7 +232,12 @@ def test_write_task_md_archive_exempt(project: Path) -> Result:
             "content": "# old\nfoo",
         },
     }
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     return expect(
         "write_task_md_archive_exempt",
         r.returncode == 0 and not r.stdout.strip(),
@@ -243,19 +245,14 @@ def test_write_task_md_archive_exempt(project: Path) -> Result:
     )
 
 
-def test_bash_cd_frontend(project: Path) -> Result:
-    payload = {"tool_name": "Bash", "tool_input": {"command": "cd android/ && ls"}}
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
-    return expect(
-        "bash_cd_frontend",
-        r.returncode == 2 and "sulde" in r.stderr.lower(),
-        f"exit={r.returncode}, stderr_has_sulde={'sulde' in r.stderr.lower()}",
-    )
-
-
 def test_bash_absolute_path(project: Path) -> Result:
     payload = {"tool_name": "Bash", "tool_input": {"command": f"ls {project}/android/"}}
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     return expect(
         "bash_absolute_path",
         r.returncode == 0 and not r.stdout.strip(),
@@ -263,23 +260,15 @@ def test_bash_absolute_path(project: Path) -> Result:
     )
 
 
-def test_bash_git_commit_no_alias(project: Path) -> Result:
-    # Need dev role for check_git_commit_alias to fire.
-    write_config(project, role="dev")
-    payload = {"tool_name": "Bash", "tool_input": {"command": "git commit -m foo"}}
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
-    write_config(project, role="coordinator")  # restore for later tests
-    return expect(
-        "bash_git_commit_no_alias",
-        r.returncode == 2 and "alias" in r.stderr.lower(),
-        f"exit={r.returncode}",
-    )
-
-
 def test_bash_git_as_commit(project: Path) -> Result:
     write_config(project, role="dev")
     payload = {"tool_name": "Bash", "tool_input": {"command": "git as-a commit -m foo"}}
-    r = run_hook(ENTRY_PRE, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PRE,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     write_config(project, role="coordinator")
     return expect(
         "bash_git_as_commit",
@@ -305,7 +294,12 @@ def test_prompt_skill_trigger(project: Path) -> Result:
 
 def test_prompt_dispatch_skill_trigger(project: Path) -> Result:
     payload = {"prompt": "签发返修任务，给 Dev 发送继续原任务的档位指令"}
-    r = run_hook(ENTRY_PROMPT, payload, cwd=project)
+    r = run_hook(
+        ENTRY_PROMPT,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     return expect(
         "prompt_dispatch_skill_trigger",
         r.returncode == 0 and "dispatch-task" in r.stdout,
@@ -338,7 +332,7 @@ def test_prompt_no_trigger(project: Path) -> Result:
     )
     return expect(
         "prompt_no_trigger",
-        r.returncode == 0 and "[sulde intent] ACTIVE" in r.stdout,
+        r.returncode == 0 and "advisory-v1" in r.stdout,
         f"exit={r.returncode}, stdout={r.stdout[:120]}",
     )
 
@@ -416,7 +410,12 @@ def test_notification_utf8_protocol_overrides_legacy_codepage(project: Path) -> 
 def test_session_start_with_claude_md(project: Path) -> Result:
     (project / "CLAUDE.md").write_text("# project\n- role: coord\n")
     payload: dict = {}
-    r = run_hook(ENTRY_SESSION, payload, cwd=project)
+    r = run_hook(
+        ENTRY_SESSION,
+        payload,
+        cwd=project,
+        env={"SULDE_KB_HOME": str(project / ".sulde-test-kb")},
+    )
     if r.returncode != 0:
         return expect("session_start_with_claude_md", False, f"exit={r.returncode}")
     try:
@@ -438,7 +437,12 @@ def test_non_sulde_project_silent() -> Result:
             "tool_name": "Write",
             "tool_input": {"file_path": str(proj / "task.md"), "content": "foo"},
         }
-        r = run_hook(ENTRY_PRE, payload, cwd=proj)
+        r = run_hook(
+            ENTRY_PRE,
+            payload,
+            cwd=proj,
+            env={"SULDE_KB_HOME": str(proj / ".sulde-test-kb")},
+        )
         return expect(
             "non_sulde_project_silent",
             r.returncode == 0 and not r.stdout.strip(),
@@ -448,6 +452,7 @@ def test_non_sulde_project_silent() -> Result:
 
 def test_pyyaml_importerror_fallback(project: Path) -> Result:
     # Stub yaml.py that raises ImportError to simulate pyyaml absence.
+    # Under advisory-v1, hooks degrade non-blockingly and still exit 0.
     with tempfile.TemporaryDirectory(prefix="sulde-noyaml-") as stub:
         (Path(stub) / "yaml.py").write_text("raise ImportError('simulated')\n")
         payload = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
@@ -455,12 +460,12 @@ def test_pyyaml_importerror_fallback(project: Path) -> Result:
             ENTRY_PRE,
             payload,
             cwd=project,
-            env={"PYTHONPATH": stub},
+            env={"PYTHONPATH": stub, "SULDE_KB_HOME": str(project / ".sulde-test-kb")},
         )
         return expect(
             "pyyaml_importerror_fallback",
-            r.returncode == 0 and "pyyaml" in r.stderr.lower(),
-            f"exit={r.returncode}, stderr_has_pyyaml={'pyyaml' in r.stderr.lower()}",
+            r.returncode == 0,
+            f"exit={r.returncode}, stderr={r.stderr[:120]}",
         )
 
 
@@ -477,15 +482,12 @@ def main() -> int:
         project.mkdir()
         write_config(project)
 
-        results.append(test_write_task_md_missing_baseline(project))
+        results.append(test_pretool_advisory_non_blocking_on_write(project))
+        results.append(test_pretool_advisory_emits_risk_signal_without_veto(project))
         results.append(test_write_task_md_with_baseline(project))
-        results.append(test_write_task_md_missing_capability_tier(project))
-        results.append(test_write_task_md_rejects_provider_model(project))
         results.append(test_write_task_md_allows_business_model_in_body(project))
         results.append(test_write_task_md_archive_exempt(project))
-        results.append(test_bash_cd_frontend(project))
         results.append(test_bash_absolute_path(project))
-        results.append(test_bash_git_commit_no_alias(project))
         results.append(test_bash_git_as_commit(project))
         results.append(test_prompt_skill_trigger(project))
         results.append(test_prompt_dispatch_skill_trigger(project))

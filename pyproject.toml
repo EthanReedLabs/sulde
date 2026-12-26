@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sulde"
+version = "0.13.7"
+description = "Host-neutral, protocol-driven Agent Harness"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["pyyaml>=6.0"]
+
+[project.urls]
+Homepage = "https://github.com/EthanReedLabs/sulde"
+Repository = "https://github.com/EthanReedLabs/sulde"
+
+[project.optional-dependencies]
+kb = ["fastembed", "jieba", "cryptography"]
+postgres = ["psycopg[binary]>=3.1"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+sulde-hygiene = "sulde.hygiene.cli:main"
+sulde-status = "sulde.cli.status:main"
+sulde-guardian = "sulde.advisory.cli:main"
+sulde-evo-audit = "sulde.cli.evo_audit:main"
+sulde-upgrade-proof = "sulde.cli.upgrade_proof:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sulde*"]

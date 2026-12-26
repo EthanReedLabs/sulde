@@ -40,7 +40,7 @@ MIT 许可允许使用、复制、修改、合并、发布、分发、再许可�
 | --- | --- |
 | 当前项目自有源码 | [MIT License](../LICENSE)，另有明确许可的材料除外。 |
 | 历史 v0.1.x | MIT，见[历史 MIT 文本](https://github.com/EthanReedLabs/sulde/blob/d70748711e00a772fee5073f67a8d9b6c1bce91e/LICENSE-v0.1.0-MIT-archive)。 |
-| 曾按 BSL 1.1 分发的副本 | 原有授权及转许可条款保留在[历史 BSL 声明](https://github.com/EthanReedLabs/sulde/blob/d70748711e00a772fee5073f67a8d9b6c1bce91e/LICENSE-BSL-1.1-archive)中。 |
+| 早期源码可用归档副本 | 原有历史归档记录见[仓库历史归档](https://github.com/EthanReedLabs/sulde)。 |
 | 曾按 PolyForm Noncommercial 1.0.0 分发的副本 | 原有条款保留在[历史 PolyForm 许可证](https://github.com/EthanReedLabs/sulde/blob/2428fa1a721e822353ce26c4e336cfe51c9519f4/LICENSE)中。 |
 
 本次源码变更不改写已发布的归档包，也不撤销已经授出的权利。历史引用说明对应副本的许可，
@@ -52,4 +52,4 @@ MIT 许可允许使用、复制、修改、合并、发布、分发、再许可�
 - [MIT SPDX 标识](https://spdx.org/licenses/MIT.html)
 - [项目许可证](../LICENSE)
 
-项目许可问题可联系 [eric.gao.tech@gmail.com](mailto:eric.gao.tech@gmail.com)。
+项目许可问题可联系 [noreply@example.com](mailto:noreply@example.com)。

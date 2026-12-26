@@ -9,14 +9,30 @@ and restores the sealed snapshot after a verified restart.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from typing import Any, Callable, Iterable
+
+try:
+    import windows_bridge_migration as _bridge_migration
+except ModuleNotFoundError:
+    _wbm_name = "windows_bridge_migration"
+    _wbm_mod = sys.modules.get(_wbm_name)
+    if _wbm_mod is None:
+        _wbm_spec = importlib.util.spec_from_file_location(_wbm_name, Path(__file__).resolve().with_name("windows_bridge_migration.py"))
+        if _wbm_spec is None or _wbm_spec.loader is None:
+            raise
+        _wbm_mod = importlib.util.module_from_spec(_wbm_spec)
+        sys.modules[_wbm_name] = _wbm_mod
+        _wbm_spec.loader.exec_module(_wbm_mod)
+    _bridge_migration = _wbm_mod
 
 
 SCHEMA = "sulde-install-transaction-v1"
@@ -29,24 +45,12 @@ JOURNAL_SCHEMA = "sulde-install-transaction-stage-v1"
 SCHEMA_VERSION = 1
 
 STAGES = (
-    "prepared",
-    "registry_remove_started",
-    "registry_removed",
-    "registry_add_started",
-    "registry_added",
-    "launcher_publish_started",
-    "launcher_published",
-    "hook_trust_write_started",
-    "hook_trust_written",
-    "deployment_publish_started",
-    "deployment_published",
-    "scheduler_reconcile_started",
-    "scheduler_reconciled",
-    "postconditions_verified",
-    "committed",
-    "rollback_started",
-    "rolled_back",
-    "cleanup_complete",
+    "prepared", "scheduler_quiesce_started", "scheduler_quiesced",
+    "registry_remove_started", "registry_removed", "registry_add_started", "registry_added",
+    "launcher_publish_started", "launcher_published", "hook_trust_write_started", "hook_trust_written",
+    "deployment_publish_started", "deployment_published",
+    "scheduler_reconcile_started", "scheduler_reconciled", "scheduler_activate_started", "scheduler_activated",
+    "postconditions_verified", "committed", "rollback_started", "rolled_back", "cleanup_complete",
 )
 _STAGE_RANK = {name: index for index, name in enumerate(STAGES)}
 _TERMINAL_STAGES = frozenset({"committed", "rolled_back", "cleanup_complete"})
@@ -100,6 +104,32 @@ def _sha256(content: bytes) -> str:
 
 
 def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        # The CRT os.open cannot open directories on Windows. Use a directory
+        # HANDLE with write access; propagate failures rather than treating an
+        # unflushed recovery boundary as durable.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                      wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                      wintypes.HANDLE)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
+        kernel.FlushFileBuffers.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.CreateFileW(str(path.resolve(strict=True)), 0xC0000000, 7,
+                                    None, 3, 0x02000000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not kernel.FlushFileBuffers(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     descriptor = os.open(path, flags)
     try:
@@ -109,6 +139,17 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _ensure_directory(path: Path) -> None:
+    if os.name == "nt":
+        # POSIX mode bits do not establish the Windows recovery ACL. Create
+        # new private directories natively; an existing broad ACL is an error,
+        # never permission to rewrite the user's installed recovery evidence.
+        from windows_secure_store import ensure_private_directory
+        try:
+            directory = ensure_private_directory(path)
+            directory.close()
+        except OSError as error:
+            raise JournalError(f"recovery directory privacy did not verify: {path}") from error
+        return
     existed = path.exists() or path.is_symlink()
     if not existed:
         path.mkdir(parents=True, mode=0o700)
@@ -123,14 +164,32 @@ def _validate_metadata(path: Path, *, directory: bool) -> os.stat_result:
     except OSError as error:
         raise JournalError(f"recovery path is missing or unreadable: {path}") from error
     expected_kind = stat.S_ISDIR if directory else stat.S_ISREG
-    if stat.S_ISLNK(metadata.st_mode) or not expected_kind(metadata.st_mode):
+    if (stat.S_ISLNK(metadata.st_mode) or not expected_kind(metadata.st_mode)
+            or getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
         raise JournalError(f"recovery path is linked or has the wrong kind: {path}")
     uid = _current_uid()
     if uid is not None and metadata.st_uid != uid:
         raise JournalError(f"recovery path owner drifted: {path}")
     if not directory and metadata.st_nlink != 1:
         raise JournalError(f"recovery file link count drifted: {path}")
-    if os.name != "nt":
+    if os.name == "nt":
+        from windows_secure_store import Directory
+        try:
+            parent = Directory(path if directory else path.parent)
+            try:
+                if not directory:
+                    descriptor = parent.open(path.name, os.O_RDONLY)
+                    try:
+                        current = os.fstat(descriptor)
+                        if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+                            raise JournalError(f"recovery file identity drifted: {path}")
+                    finally:
+                        os.close(descriptor)
+            finally:
+                parent.close()
+        except OSError as error:
+            raise JournalError(f"recovery path privacy did not verify: {path}") from error
+    else:
         expected_mode = 0o700 if directory else 0o600
         actual_mode = stat.S_IMODE(metadata.st_mode)
         if actual_mode != expected_mode:
@@ -142,7 +201,7 @@ def _validate_metadata(path: Path, *, directory: bool) -> os.stat_result:
 
 def _read_secure(path: Path) -> bytes:
     before = _validate_metadata(path, directory=False)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     descriptor = os.open(path, flags)
     try:
         current = os.fstat(descriptor)
@@ -247,7 +306,7 @@ def _source_file(path: Path) -> tuple[bytes, int]:
         raise JournalError(f"snapshot source is not a regular file: {path}")
     if metadata.st_nlink != 1:
         raise JournalError(f"snapshot source has ambiguous hard links: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     descriptor = os.open(path, flags)
     try:
         current = os.fstat(descriptor)
@@ -274,8 +333,8 @@ def _capture_snapshot(staging: Path, paths: Iterable[Path]) -> tuple[bytes, dict
         if key in seen:
             raise JournalError(f"duplicate snapshot target: {path}")
         seen.add(key)
-        if path.is_symlink():
-            raise JournalError(f"snapshot target is a symbolic link: {path}")
+        if _bridge_migration.is_reparse_or_symlink(path):
+            raise JournalError(f"snapshot target is a symbolic link or reparse point: {path}")
         if not path.exists():
             targets.append({"path": key, "state": "missing"})
             continue
@@ -283,9 +342,7 @@ def _capture_snapshot(staging: Path, paths: Iterable[Path]) -> tuple[bytes, dict
             content, mode = _source_file(path)
             digest = _sha256(content)
             blobs.setdefault(digest, content)
-            targets.append(
-                {"path": key, "state": "file", "mode": mode, "sha256": digest}
-            )
+            targets.append({"path": key, "state": "file", "mode": mode, "sha256": digest})
             continue
         if not path.is_dir():
             raise JournalError(f"snapshot target has unsupported kind: {path}")
@@ -293,29 +350,16 @@ def _capture_snapshot(staging: Path, paths: Iterable[Path]) -> tuple[bytes, dict
             {"relative": ".", "kind": "directory", "mode": stat.S_IMODE(path.stat().st_mode)}
         ]
         for child in sorted(path.rglob("*")):
-            if child.is_symlink():
-                raise JournalError(f"snapshot tree contains a symbolic link: {child}")
+            if _bridge_migration.is_reparse_or_symlink(child):
+                raise JournalError(f"snapshot tree contains a symbolic link or reparse point: {child}")
             relative = child.relative_to(path).as_posix()
             if child.is_dir():
-                entries.append(
-                    {
-                        "relative": relative,
-                        "kind": "directory",
-                        "mode": stat.S_IMODE(child.stat().st_mode),
-                    }
-                )
+                entries.append({"relative": relative, "kind": "directory", "mode": stat.S_IMODE(child.stat().st_mode)})
             elif child.is_file():
                 content, mode = _source_file(child)
                 digest = _sha256(content)
                 blobs.setdefault(digest, content)
-                entries.append(
-                    {
-                        "relative": relative,
-                        "kind": "file",
-                        "mode": mode,
-                        "sha256": digest,
-                    }
-                )
+                entries.append({"relative": relative, "kind": "file", "mode": mode, "sha256": digest})
             else:
                 raise JournalError(f"snapshot tree contains an unsupported entry: {child}")
         targets.append({"path": key, "state": "directory", "entries": entries})
@@ -333,7 +377,7 @@ def _persist_snapshot(recovery_root: Path, transaction_id: str, paths: Iterable[
     staging = staging_parent / transaction_id
     if staging.exists() or staging.is_symlink():
         raise TransactionCollision(f"snapshot staging collides with transaction {transaction_id}")
-    staging.mkdir(mode=0o700)
+    _ensure_directory(staging)
     _fsync_directory(staging_parent)
     try:
         manifest_raw, blobs = _capture_snapshot(staging, paths)
@@ -462,7 +506,7 @@ def _remove_current(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _write_restored_file(path: Path, content: bytes, mode: int) -> None:
+def _write_restored_file(path: Path, content: bytes, mode: int, *, no_replace=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.restore.", dir=path.parent)
     temporary = Path(temporary_name)
@@ -473,13 +517,82 @@ def _write_restored_file(path: Path, content: bytes, mode: int) -> None:
             os.fsync(handle.fileno())
         if os.name != "nt":
             temporary.chmod(mode)
-        os.replace(temporary, path)
+        if no_replace:
+            # Windows rename is atomic but, unlike replace, refuses an existing
+            # destination. A concurrent writer must not lose its new file.
+            if os.name != "nt":
+                raise JournalError("no-replace cache restoration requires Windows")
+            os.rename(temporary, path)
+        else:
+            os.replace(temporary, path)
         _fsync_directory(path.parent)
     finally:
         try:
             temporary.unlink()
         except OSError:
             pass
+
+
+def _cache_metadata(path: Path, kind: str) -> os.stat_result:
+    metadata = path.lstat()
+    predicate = stat.S_ISDIR if kind == "directory" else stat.S_ISREG
+    if (not predicate(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or kind == "file" and metadata.st_nlink != 1):
+        raise JournalError(f"in-place cache conflict: linked or wrong-kind entry: {path}")
+    return metadata
+
+
+def _restore_matching_cache(path: Path, entries: list[dict], blobs: Path) -> None:
+    """Fill missing sealed bytes without removing a live Windows directory.
+
+    This is not an overlay repair: unknown or changed existing bytes are never
+    overwritten. A matching partial restore can be resumed after interruption.
+    """
+    if path.parent.resolve() != path.parent:
+        raise JournalError(f"in-place cache conflict: linked parent: {path}")
+    expected = {row["relative"]: row for row in entries}
+    identities: dict[Path, tuple[int, int]] = {}
+    present: set[Path] = set()
+    pending = [path] if path.exists() or path.is_symlink() else []
+    while pending:
+        current = pending.pop()
+        relative = "." if current == path else current.relative_to(path).as_posix()
+        row = expected.get(relative)
+        if row is None:
+            raise JournalError(f"in-place cache conflict: unknown entry: {current}")
+        metadata = _cache_metadata(current, row["kind"])
+        present.add(current)
+        if row["kind"] == "directory":
+            identities[current] = (metadata.st_dev, metadata.st_ino)
+            pending.extend(current.iterdir())
+        elif _source_file(current)[0] != _read_secure(blobs / row["sha256"]):
+            raise JournalError(f"in-place cache conflict: changed bytes: {current}")
+
+    def check_parents(destination):
+        for parent in reversed(destination.parents):
+            if parent not in identities:
+                continue
+            metadata = _cache_metadata(parent, "directory")
+            if (metadata.st_dev, metadata.st_ino) != identities[parent]:
+                raise JournalError(f"in-place cache conflict: directory identity changed: {parent}")
+
+    directories = sorted((row for row in entries if row["kind"] == "directory"),
+                         key=lambda row: (len(Path(row["relative"]).parts), row["relative"]))
+    for row in directories:
+        destination = path if row["relative"] == "." else path / row["relative"]
+        check_parents(destination)
+        if destination not in present:
+            destination.mkdir()
+            metadata = _cache_metadata(destination, "directory")
+            identities[destination] = (metadata.st_dev, metadata.st_ino)
+    for row in entries:
+        destination = path / row["relative"]
+        if row["kind"] != "file" or destination in present:
+            continue
+        check_parents(destination)
+        _write_restored_file(destination, _read_secure(blobs / row["sha256"]),
+                             int(row["mode"]), no_replace=True)
 
 
 class Transaction:
@@ -576,7 +689,7 @@ class Transaction:
         _validate_metadata(self.journal_path, directory=False)
         descriptor = os.open(
             self.journal_path,
-            os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
         )
         try:
             metadata = os.fstat(descriptor)
@@ -603,6 +716,76 @@ class Transaction:
     def verify_snapshot(self) -> bool:
         _validate_snapshot(self.snapshot_root, expected_digest=self.snapshot_sha256)
         return True
+
+    def _snapshot_target(self, raw_path: str) -> dict[str, Any] | None:
+        return next((row for row in self.snapshot["targets"] if row["path"] == raw_path and row["state"] == "directory"), None)
+
+    def _migration_row(self, path: Path) -> dict[str, Any] | None:
+        rows = self.descriptor.get("expected_postconditions", {}).get("retirements", [])
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if isinstance(row, dict) and row.get("alias") == str(path) and row.get("alias_mode") == _bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION:
+                return row
+        return None
+
+    def _validate_retained_row(self, row: dict[str, Any]) -> Path:
+        raw, mode = row.get("alias"), row.get("alias_mode")
+        snap = self._snapshot_target(raw) if isinstance(raw, str) and Path(raw).is_absolute() else None
+        if snap is None:
+            raise JournalError("in-place historical cache scope differs from sealed snapshot")
+        if mode == _bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION:
+            target_raw = row.get("target")
+            if not isinstance(target_raw, str) or not Path(target_raw).is_absolute():
+                raise JournalError("bridge migration target authority is invalid")
+            _bridge_migration.validate_migration_row(row, snapshot_target=snap, error_cls=JournalError)
+            return Path(raw)
+        digest = row.get("retired_tree_sha256")
+        if (row.get("alias_preexisting") is not False or not isinstance(digest, str)
+                or not _SHA256.fullmatch(digest) or row.get("prestate_tree_sha256") != digest):
+            raise JournalError("in-place historical cache scope differs from sealed snapshot")
+        _bridge_migration.assert_no_smuggled_migration_fields(row, error_cls=JournalError)
+        return Path(raw)
+
+    def in_place_cache(self) -> Path | None:
+        """Only sealed Windows old caches (static or pinned bridge migration) retain occupied roots."""
+        registry = self.descriptor["registry"]
+        if (os.name != "nt" or self.descriptor["expected_postconditions"].get("platform") != "windows"
+                or not isinstance(registry.get("old_version"), str)
+                or not isinstance(registry.get("old_installed_path"), str)):
+            return None
+        path = Path(registry["old_installed_path"])
+        if registry.get("old_version") != registry.get("new_version"):
+            digest = registry.get("old_plugin_tree_sha256")
+            rows = self.descriptor["expected_postconditions"].get("retirements", [])
+            matched = next((r for r in rows if isinstance(r, dict) and r.get("alias") == str(path)), None)
+            if not isinstance(digest, str) or matched is None or matched.get("alias_preexisting") is not False:
+                return None
+            if matched.get("alias_mode") == _bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION:
+                snap = self._snapshot_target(str(path))
+                if matched.get("prestate_tree_sha256") != digest or snap is None:
+                    return None
+                _bridge_migration.validate_migration_row(matched, snapshot_target=snap, error_cls=JournalError)
+            elif matched.get("prestate_tree_sha256") != digest or matched.get("retired_tree_sha256") != digest:
+                return None
+        if not path.is_absolute() or self._snapshot_target(str(path)) is None:
+            raise JournalError("in-place cache scope differs from sealed snapshot")
+        return path
+
+    def in_place_caches(self) -> tuple[Path, ...]:
+        """Include sealed static and pinned bridge-migrated history on Windows."""
+        expected = self.descriptor.get("expected_postconditions", {})
+        if os.name != "nt" or expected.get("platform") != "windows":
+            return ()
+        rows = expected.get("retirements", [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise JournalError("in-place cache retirement authority is malformed")
+        retained_modes = {_bridge_migration.ALIAS_MODE_RETAINED_DIRECTORY, _bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION}
+        paths = {self._validate_retained_row(row) for row in rows if row.get("alias_mode") in retained_modes}
+        old = self.in_place_cache()
+        if old is not None:
+            paths.add(old)
+        return tuple(sorted(paths))
 
     def _retained_output_matches(self, path: Path) -> bool:
         """Only sealed atomic-profile retirement outputs may remain after rollback.
@@ -631,16 +814,39 @@ class Transaction:
             raise JournalError("retained output content differs from sealed identity")
         return True
 
+    def _restore_preserved_cache(self, path: Path, entries: list[dict[str, Any]], blobs: Path) -> None:
+        row = self._migration_row(path)
+        if row is not None:
+            _bridge_migration.restore_migrated_bridge_cache(
+                path, entries, lambda digest: _read_secure(blobs / digest),
+                migrated_bridge_files=row["migrated_bridge_files"],
+                staging_dir=Path(str(row["target"])).parent, error_cls=JournalError,
+            )
+        else:
+            _restore_matching_cache(path, entries, blobs)
+
+    def restore_in_place_cache(self, path: Path | None = None) -> Path:
+        """Restore only the sealed static or bridge-migrated cache."""
+        path = self.in_place_cache() if path is None else path
+        if path is None or path not in self.in_place_caches():
+            raise JournalError("in-place cache lacks sealed static retirement authority")
+        snapshot = _validate_snapshot(self.snapshot_root, expected_digest=self.snapshot_sha256)
+        target = next(row for row in snapshot["targets"] if row["path"] == str(path))
+        self._restore_preserved_cache(path, target["entries"], self.snapshot_root / "blobs")
+        return path
+
     def restore_snapshot(self, *, atomic_directories=(), staging_parent=None) -> None:
-        snapshot = _validate_snapshot(
-            self.snapshot_root, expected_digest=self.snapshot_sha256
-        )
+        snapshot = _validate_snapshot(self.snapshot_root, expected_digest=self.snapshot_sha256)
         self._verify_published_retained_targets()
         blobs = self.snapshot_root / "blobs"
         atomic_paths = {str(path) for path in atomic_directories}
+        preserved = self.in_place_caches()
         for target in snapshot["targets"]:
             path = Path(target["path"])
             state = target["state"]
+            if path in preserved and str(path) not in atomic_paths:
+                self._restore_preserved_cache(path, target["entries"], blobs)
+                continue
             if state == "missing" and (path.exists() or path.is_symlink()):
                 if self._retained_output_matches(path):
                     continue
@@ -661,11 +867,7 @@ class Transaction:
             if state == "missing":
                 continue
             if state == "file":
-                _write_restored_file(
-                    path,
-                    _read_secure(blobs / target["sha256"]),
-                    int(target["mode"]),
-                )
+                _write_restored_file(path, _read_secure(blobs / target["sha256"]), int(target["mode"]))
                 continue
             entries = target["entries"]
             directory_entries = sorted(
@@ -673,24 +875,13 @@ class Transaction:
                 key=lambda row: (len(Path(row["relative"]).parts), row["relative"]),
             )
             for entry in directory_entries:
-                destination = path if entry["relative"] == "." else path / entry["relative"]
-                destination.mkdir(parents=True, exist_ok=True)
+                (path if entry["relative"] == "." else path / entry["relative"]).mkdir(parents=True, exist_ok=True)
             for entry in entries:
-                if entry["kind"] != "file":
-                    continue
-                _write_restored_file(
-                    path / entry["relative"],
-                    _read_secure(blobs / entry["sha256"]),
-                    int(entry["mode"]),
-                )
+                if entry["kind"] == "file":
+                    _write_restored_file(path / entry["relative"], _read_secure(blobs / entry["sha256"]), int(entry["mode"]))
             if os.name != "nt":
                 for entry in reversed(directory_entries):
-                    destination = (
-                        path
-                        if entry["relative"] == "."
-                        else path / entry["relative"]
-                    )
-                    destination.chmod(int(entry["mode"]))
+                    (path if entry["relative"] == "." else path / entry["relative"]).chmod(int(entry["mode"]))
             if published_path is not None:
                 from atomic_cache_handoff import exchange
                 exchange(path, published_path)
@@ -733,7 +924,7 @@ class Transaction:
                 if os.name != "nt" and stat.S_IMODE(path.stat().st_mode) != target["mode"]:
                     return False
                 continue
-            if path.is_symlink() or not path.is_dir():
+            if _bridge_migration.is_reparse_or_symlink(path) or not path.is_dir():
                 return False
             expected = {row["relative"]: row for row in target["entries"]}
             actual = {"."}
@@ -742,7 +933,7 @@ class Transaction:
                 return False
             for relative, entry in expected.items():
                 child = path if relative == "." else path / relative
-                if child.is_symlink():
+                if _bridge_migration.is_reparse_or_symlink(child):
                     return False
                 if entry["kind"] == "directory" and not child.is_dir():
                     return False
@@ -893,7 +1084,7 @@ def begin_transaction(
     transaction_root = transactions / transaction_id
     if transaction_root.exists() or transaction_root.is_symlink():
         raise TransactionCollision(f"transaction evidence already exists: {transaction_id}")
-    transaction_root.mkdir(mode=0o700)
+    _ensure_directory(transaction_root)
     _fsync_directory(transactions)
     descriptor_raw = _canonical(sealed)
     _atomic_write(transaction_root / "descriptor.json", descriptor_raw)
@@ -963,6 +1154,25 @@ class ReverseTransaction(Transaction):
     stage_rank = {stage: index for index, stage in enumerate(_REVERSE_STAGES)}
     terminal_stages = frozenset({"committed"})
 
+    def in_place_cache(self) -> Path | None:
+        # An inverse restores the original snapshot, not a forward cache profile.
+        return None
+
+    def in_place_caches(self) -> tuple[Path, ...]:
+        return ()
+
+    def _verify_published_retained_targets(self) -> None:
+        # Reversal has its own sealed descriptor, not forward postconditions.
+        # A first-migration inverse restores exact old bytes; it cannot borrow
+        # the live-cache rollback exception for retained published outputs.
+        origin = self.origin_transaction()
+        if origin.descriptor["expected_postconditions"].get("cache_handoff") == "atomic-v1":
+            raise JournalError("atomic cache handoff is not a first-migration inverse")
+
+    def _retained_output_matches(self, path: Path) -> bool:
+        self._verify_published_retained_targets()
+        return False
+
     def origin_transaction(self) -> Transaction:
         binding = self.descriptor["origin"]
         origin = load_transaction(self.recovery_root, binding["transaction_id"],
@@ -1006,7 +1216,7 @@ def begin_reversal(recovery_root: Path, *, operation_id: str, origin: Transactio
     directory = root / "transactions" / operation_id
     if directory.exists() or directory.is_symlink():
         raise TransactionCollision("reversal identity already used; exact recovery required")
-    directory.mkdir(mode=0o700)
+    _ensure_directory(directory)
     _fsync_directory(directory.parent)
     raw = _canonical(sealed)
     _atomic_write(directory / "descriptor.json", raw)

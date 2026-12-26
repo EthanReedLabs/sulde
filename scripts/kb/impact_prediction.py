@@ -56,23 +56,23 @@ def _digest_identities(payload: dict[str, Any]) -> dict[str, str]:
     return identities
 
 
+from guardian_advisory import read_regular_text, write_regular_text
+
+
 class PredictionError(ValueError):
     """Raised for malformed or contradictory prediction store operations."""
 
 
 def _fsync_write(path: Path, row: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    write_regular_text(path, json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n", append=True)
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_regular_text(path, limit=8 * 1024 * 1024).splitlines():
         if not line.strip():
             continue
         try:

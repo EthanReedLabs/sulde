@@ -5,7 +5,7 @@ param(
     [switch]$AcceptDailyLlmInvocation,
     # Backward-compatible alias retained for existing automation.
     [switch]$AcceptDailyClaudeInvocation,
-    [ValidateSet('Auto', 'Claude', 'Codex')]
+    [ValidateSet('Auto', 'Claude', 'Codex', 'Agy')]
     [string]$Provider = 'Auto',
     [string]$RuntimeRoot,
     [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')]
@@ -137,7 +137,11 @@ function ConvertTo-SpawnableProviderPath([string]$RuntimeProvider, [string]$Sour
 }
 
 function Resolve-ProviderExecutable([string]$RuntimeProvider) {
-    $override = if ($RuntimeProvider -eq 'Claude') { $env:SULDE_CLAUDE_EXE } else { $env:SULDE_CODEX_EXE }
+    $override = switch ($RuntimeProvider) {
+        'Claude' { $env:SULDE_CLAUDE_EXE }
+        'Agy' { $env:SULDE_AGY_EXE }
+        default { $env:SULDE_CODEX_EXE }
+    }
     if ($override) {
         if (Test-Path -LiteralPath $override -PathType Leaf) {
             $resolvedOverride = ConvertTo-SpawnableProviderPath $RuntimeProvider $override
@@ -178,8 +182,13 @@ function Resolve-RuntimeProvider([string]$Requested) {
 
     $codexEvidence = [bool]($env:CODEX_THREAD_ID -or $env:CODEX_CI)
     $claudeEvidence = [bool]($env:CLAUDECODE -or $env:CLAUDE_CODE_ENTRYPOINT -or $env:CLAUDE_SESSION_ID)
-    if ($codexEvidence -xor $claudeEvidence) {
-        $detected = if ($codexEvidence) { 'Codex' } else { 'Claude' }
+    $agyEvidence = [bool]($env:ANTIGRAVITY_AGENT -or $env:ANTIGRAVITY_CONVERSATION_ID -or $env:ANTIGRAVITY_TRAJECTORY_ID -or $env:ANTIGRAVITY_LS_ADDRESS -or $env:AGY)
+    $activeMarkers = @()
+    if ($claudeEvidence) { $activeMarkers += 'Claude' }
+    if ($codexEvidence) { $activeMarkers += 'Codex' }
+    if ($agyEvidence) { $activeMarkers += 'Agy' }
+    if ($activeMarkers.Count -eq 1) {
+        $detected = $activeMarkers[0]
         $executable = Resolve-ProviderExecutable $detected
         if (-not $executable) {
             throw "Detected $detected host but its executable is unavailable; cross-provider fallback is disabled."
@@ -189,17 +198,20 @@ function Resolve-RuntimeProvider([string]$Requested) {
 
     $claude = Resolve-ProviderExecutable 'Claude'
     $codex = Resolve-ProviderExecutable 'Codex'
-    if ($claude -and -not $codex) {
-        return [PSCustomObject]@{ Name = 'claude'; Executable = $claude }
+    $agy = Resolve-ProviderExecutable 'Agy'
+    $found = @()
+    if ($claude) { $found += [PSCustomObject]@{ Name = 'claude'; Executable = $claude } }
+    if ($codex) { $found += [PSCustomObject]@{ Name = 'codex'; Executable = $codex } }
+    if ($agy) { $found += [PSCustomObject]@{ Name = 'agy'; Executable = $agy } }
+    if ($found.Count -eq 1) {
+        return $found[0]
     }
-    if ($codex -and -not $claude) {
-        return [PSCustomObject]@{ Name = 'codex'; Executable = $codex }
-    }
-    throw 'Auto provider is ambiguous; pass -Provider Claude or -Provider Codex.'
+    throw 'Auto provider is ambiguous; pass -Provider Claude, -Provider Codex, or -Provider Agy.'
 }
 
 function Get-SuldeTasks {
-    return @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -like 'Sulde-*' })
+    # Preserve an empty inventory as an array, not $null from pipeline unrolling.
+    return ,@(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -like 'Sulde-*' })
 }
 
 function Assert-SuldeTaskInventory($Tasks) {
@@ -512,10 +524,12 @@ if (-not (Test-Path -LiteralPath $taskSource -PathType Leaf)) {
     throw "Windows task runner not found: $taskSource"
 }
 $runnerSha256 = (Get-FileHash -LiteralPath $taskSource -Algorithm SHA256).Hash.ToLowerInvariant()
+# Windows PowerShell does not wait for a GUI-subsystem executable in a bare
+# invocation. An explicit pipeline captures pythonw output and its exit code.
 $verificationText = & $taskPython $taskSource `
     --kb-home $kbHome `
     --runtime-root $pluginRoot `
-    verify-staged
+    verify-staged | Out-String
 if ($LASTEXITCODE -ne 0) {
     throw 'Immutable Windows runtime verification failed.'
 }

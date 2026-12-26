@@ -2,32 +2,48 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
-import runpy
 import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 
+def _load_local(name: str, path: Path):
+    cached = sys.modules.get(name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 try:
-    kb_cli = SimpleNamespace(
-        **runpy.run_path(str(Path(__file__).resolve().with_name("kb_cli.py")))
-    )
+    kb_cli = _load_local("_sulde_hook_kb_cli", Path(__file__).resolve().with_name("kb_cli.py"))
 except (ImportError, OSError) as error:  # pragma: no cover - installation damage
     kb_cli = None  # type: ignore[assignment]
     _KB_CLI_IMPORT_ERROR = f"{type(error).__name__}: {error}"
 else:
     _KB_CLI_IMPORT_ERROR = ""
 
-_manifest = runpy.run_path(
-    str(Path(__file__).resolve().parents[2] / "tools" / "kb-index" / "corpus_manifest.py")
+_manifest = _load_local(
+    "_sulde_corpus_manifest",
+    Path(__file__).resolve().parents[2] / "tools" / "kb-index" / "corpus_manifest.py",
 )
-ManifestError = _manifest["ManifestError"]
-load_manifest = _manifest["load_manifest"]
+ManifestError = _manifest.ManifestError
+load_manifest = _manifest.load_manifest
 
 
 LOCK_MAX_AGE_SECONDS = 10 * 60
@@ -79,7 +95,8 @@ def _emit_triggered() -> None:
 
 
 def _trace(log_path: Path, status: str, detail: str = "") -> None:
-    message = f"[sulde-kb-cli] status={status}"
+    ts = datetime.now(timezone.utc).isoformat()
+    message = f"{ts} [sulde-kb-cli] status={status}"
     if detail:
         message += f" detail={detail[-500:]}"
     try:
@@ -94,14 +111,12 @@ def _trace(log_path: Path, status: str, detail: str = "") -> None:
 
 
 def _acquire_build_lock(lock: Path) -> bool:
+    """Check OS exclusive lock held by kb_cli._supervise without deleting live locks."""
+    if kb_cli is not None and hasattr(kb_cli, "build_lock_busy"):
+        return not kb_cli.build_lock_busy(lock)
     try:
-        if lock.exists():
-            if time.time() - lock.stat().st_mtime < LOCK_MAX_AGE_SECONDS:
-                return False
-            lock.unlink()
-        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        os.write(descriptor, f"{os.getpid()}\n".encode("ascii"))
-        os.close(descriptor)
+        if lock.exists() and time.time() - lock.stat().st_mtime < LOCK_MAX_AGE_SECONDS:
+            return False
         return True
     except OSError:
         return False
@@ -115,8 +130,14 @@ def run(_payload: dict[str, Any]) -> None:
     if kb_cli is None:
         _trace(log_path, "module_unavailable", _KB_CLI_IMPORT_ERROR)
         return
-    current_fingerprint = _corpus_fingerprint(root)
-    stale = current_fingerprint is not None and _indexed_fingerprint(database) != current_fingerprint
+    independent = kb_cli.independent_index_state(database)
+    if independent is None:
+        current_fingerprint = _corpus_fingerprint(root)
+        stale = current_fingerprint is not None and _indexed_fingerprint(database) != current_fingerprint
+    else:
+        stale = independent["stale"] is True
+        if independent.get("error"):
+            _trace(log_path, "knowledge_state_unavailable", independent["error"])
     lock = state / "build.lock"
     triggered = False
     if stale and _acquire_build_lock(lock):
@@ -127,11 +148,6 @@ def run(_payload: dict[str, Any]) -> None:
             timeout=BUILD_TIMEOUT_SECONDS,
             log_path=log_path,
         ).started
-        if not triggered:
-            try:
-                lock.unlink()
-            except OSError:
-                pass
     kb_cli.spawn_cli(
         root,
         state,

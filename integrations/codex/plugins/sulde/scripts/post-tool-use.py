@@ -117,18 +117,6 @@ def main() -> int:
     context = ""
     payload = _payload()
     sys.path.insert(0, str(runtime_root() / "scripts" / "kb"))
-    try:
-        from production_recovery_control import route_native_recovery
-        recovery = route_native_recovery(payload, runtime=runtime_root(), event="PostToolUse")
-    except (ImportError, OSError, RuntimeError, ValueError):
-        recovery = None
-    if recovery is not None:
-        # The recovery journal owns these effects. An ordinary PostTool-only
-        # observation must not invent a second task debt for the same repair.
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": recovery["reason"],
-        }}, ensure_ascii=False))
-        return 0
     execution_identity = ("unknown", "unknown")
     try:
         from _hook_observer import identity
@@ -139,10 +127,13 @@ def main() -> int:
         completed = run_runtime(
             SULDE_HOOK,
             input_text=json.dumps(payload, ensure_ascii=False),
-            timeout=115,
+            timeout=2,
         )
         if completed.returncode == 0:
-            context = completed.stdout.strip()
+            from guardian_advisory import sanitize_output
+            output = sanitize_output(completed.stdout, "PostToolUse")
+            if output:
+                context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
         else:
             _record_failure(
                 payload,

@@ -74,7 +74,7 @@ def _valid_frontmatter(content: str) -> bool:
 
 
 def run(config: Any, payload: dict[str, Any]) -> None:
-    """Block dev writes or advise malformed Write content; fail open on errors."""
+    """Remind about the single-writer rule without imposing tool permission."""
     try:
         tool_name = str(payload.get("tool_name") or "")
         if tool_name not in TOOLS:
@@ -88,8 +88,7 @@ def run(config: Any, payload: dict[str, Any]) -> None:
             output = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": DEV_BLOCK_REASON,
+                    "additionalContext": DEV_BLOCK_REASON,
                 }
             }
             sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")

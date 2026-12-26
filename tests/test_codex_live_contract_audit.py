@@ -23,15 +23,17 @@ class CodexLiveContractAuditTests(unittest.TestCase):
         )
         from tests.test_codex_plugin_install import (
             exercise_audited_codex_native_authority_roundtrip,
+            load_installer,
         )
-        executable = shutil.which("codex")
+        executable = os.environ.get("CODEX_CONTRACT_AUDIT_EXECUTABLE") or shutil.which("codex")
         self.assertIsNotNone(executable, "requested live audit requires Codex")
         path = Path(executable).resolve(strict=True)
         before = hashlib.sha256(path.read_bytes()).hexdigest()
         version = subprocess.run([str(path), "--version"], capture_output=True,
                                  text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.rstrip("\n"), "codex-cli 0.160.0")
+        expected_version = load_installer().AUDITED_CODEX_VERSION
+        self.assertEqual(version.stdout.rstrip("\n"), expected_version)
         with mock.patch.dict(os.environ, {"SULDE_TEST_CODEX_EXECUTABLE": str(path)}):
             # Failure to allocate PTY is a failure, never a passing skip.
             pipe = observe_audited_codex_help_from_parent(pseudo_terminal=False)
@@ -40,7 +42,7 @@ class CodexLiveContractAuditTests(unittest.TestCase):
             evidence = exercise_audited_codex_native_authority_roundtrip()
         self.assertTrue(evidence["preflight"]["supported"])
         self.assertTrue(evidence["field_drift_rejected"])
-        self.assertEqual(evidence["authority"]["codex_version"], "codex-cli 0.160.0")
+        self.assertEqual(evidence["authority"]["codex_version"], expected_version)
         self.assertEqual(before, hashlib.sha256(path.read_bytes()).hexdigest())
         print("LIVE_CLI_CONTRACT_EVIDENCE=" + json.dumps({
             "cli_sha256": before, "version": version.stdout.strip(),

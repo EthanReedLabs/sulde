@@ -71,21 +71,40 @@ class TestEvidenceTests(unittest.TestCase):
             "medium",
         )
         self.assertEqual(
-            module.classify(["scripts/kb/intent_guardian_parts/policy.py"]),
+            module.classify(["scripts/kb/guardian_advisory.py"]),
             "refactor",
         )
         self.assertEqual(
-            module.impacted_tests(["scripts/kb/intervention.py"], "medium"),
-            ["tests.test_intervention"],
+            module.impacted_tests(["scripts/kb/legacy_ledger_inspect.py"], "medium"),
+            ["tests.test_legacy_ledger_inspect"],
         )
         self.assertEqual(
-            module.impacted_tests(["scripts/kb/intervention.py"], "refactor"),
+            module.impacted_tests(["scripts/kb/legacy_ledger_inspect.py"], "refactor"),
             [],
         )
         self.assertEqual(
             module.impacted_tests(["scripts/kb/agent-runtime.py"], "small"),
             ["tests.test_agent_runtime"],
         )
+
+    def test_event_dependencies_include_summary_and_status_consumers(self) -> None:
+        module = load_module()
+        for source in ("event_contract.py", "event_projection_cache.py", "event_observer.py"):
+            with self.subTest(source=source):
+                selected = module.impacted_tests([f"scripts/kb/{source}"], "medium")
+                for test in ("tests.test_event_observer", "tests.test_event_summary", "tests.test_status_read_only"):
+                    self.assertIn(test, selected)
+                    self.assertTrue((ROOT / f"{test.replace('.', '/')}.py").is_file())
+
+    def test_query_dependencies_include_actual_entry_and_recovery(self) -> None:
+        module = load_module()
+        for source in ("scripts/kb/event_query.py", "scripts/kb/event_summary.py",
+                       "scripts/kb/observation_privacy.py", "tools/kb-mcp/server.py"):
+            selected = module.impacted_tests([source], "medium")
+            for test in ("tests.test_event_query_bounds", "tests.test_event_query_recovery",
+                         "tests.test_event_query_entry"):
+                self.assertIn(test, selected, source)
+                self.assertTrue((ROOT / f"{test.replace('.', '/')}.py").is_file())
 
     def test_codex_hook_impact_map_names_only_existing_test_modules(self) -> None:
         module = load_module()
@@ -142,6 +161,10 @@ class TestEvidenceTests(unittest.TestCase):
             )
             self.assertIsNone(module.reusable_record(root, keys["failed"], current=now))
             self.assertIsNone(module.reusable_record(root, keys["stale"], current=now))
+            (root / "v3.json").write_text(json.dumps({
+                "schema": "sulde-test-evidence-v3", "plan_sha256": "e" * 64, "status": "pending"
+            }), encoding="utf-8")
+            self.assertIsNone(module.reusable_record(root, keys["exact"], current=now))
 
     def test_gc_preserves_first_failure_and_latest_full_baseline(self) -> None:
         module = load_module()
@@ -172,7 +195,9 @@ class TestEvidenceTests(unittest.TestCase):
             self.assertEqual(result["status"], "planned")
             self.assertFalse(result["deletion_performed"])
             self.assertEqual(result["removed"], 0)
-            self.assertEqual(result["candidate_count"], 2)
+            self.assertEqual(result["candidate_count"], 1)
+            self.assertEqual(result["protected_count"], 3)
+            self.assertGreater(result["estimated_reclaimable_bytes"], 0)
             for label in (
                 "first-failure", "latest-full", "later-failure", "expired-pass"
             ):

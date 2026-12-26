@@ -13,11 +13,21 @@ Do not add provider-specific model or thinking fields.
 
 Describe the user's requested observable outcome.
 
+- **业务受益面**：说明本次改动直接改善的终端用户/业务流程结果（而非纯内部治理叠加）。
+- **替换与退役清单**：若新增模块、入口或协议取代旧实现，列出待删除/退役的旧路径及清理时机；无替换则写“无”。
+
 ## Baseline and scope
 
 Record the inspected revision, relevant existing behavior, exact allowed paths
 and effects, and what must remain unchanged. Include applicable design or API
 evidence for the actual task; do not require unrelated project artifacts.
+When useful, reference an applicable project rule and a production-used example,
+the entry/producer/consumer chain and unresolved edges. No graph or extra table is
+required. Old examples do not override the current task or justify copying defects.
+For the changed behavior, identify the owner/boundary, state and data flow,
+failure/recovery path and applicable D01 invariants in `spec/task-authoring.md`.
+Use only the architectural constraints/tradeoffs needed to explain this task;
+reuse current source evidence. These are prompts for existing prose, not new fields.
 
 ## Execution agreement
 
@@ -34,20 +44,51 @@ consumers; refactors require full regression. Documentation-only changes use
 structural checks. Two attempts without new evidence require a different diagnosis,
 not blind reruns. Missing authority, exhausted budget or unavailable prerequisites
 produce a precise blocker/checkpoint, never a false completion.
+Prefer the smallest sufficient design; justify abstractions by actual boundaries
+or consumers. Preserve licenses, provenance, API docs, error handling and useful logs.
+At logical boundaries explain unexpected additions or omissions, not code volume.
+Use concise project names and file conventions. Keep expected failures explicit
+and handled by callers without erasing exceptions, cancellation or cleanup.
+Reuse same-operation checks only within a proven stable interval; callbacks and
+state changes can end it even without an await. Complete the affected consumer
+and recovery paths as part of the minimal scope.
 
 ## Acceptance and verification
 
 State success and negative cases, test scope, needed host/platform evidence and
 how results will bind to the tested candidate. Record unavailable checks as
 unverified rather than passed.
+Relate relevant D01 invariants to the intended outcome, source review and actual
+behavior checks, including needed failure/cleanup and validation-invalidation cases.
+Use the existing D01–D08 mapping when helpful; do not require all dimensions,
+new receipts or a test that pretends to grade design quality.
 
 Identify old defects, candidate fixes, new regressions and invalid tests separately.
 Bind code, tests, fixtures/configuration, commands and results to durable evidence.
 Submit one consolidated independent-review handoff when scoped checks pass; do not
 self-accept. Keep unrelated discoveries in follow-ups, not new acceptance gates.
+Separate clear rule issues, design concerns, preferences and unknowns with sources.
+Guidance delivered to an Agent does not prove it was followed or improved the result.
+
+Optional structured acceptance matrix (backward-compatible, never required): when a task
+has discrete verifiable checks, list `AC-01`..`AC-N` items with executable `command`,
+observable `assertion`, and reported `status` (`PASS` / `FAIL` / `UNVERIFIED`).
 
 ## Recovery and open decisions
 
 Define reversible recovery where possible. Route changes of scope and high-risk
 effects through the current host's human decision surface. This template itself
 does not transfer authority, settle effects or authorize publication.
+Assign an owner/next action to an unresolved effect; read back before retrying.
+Keep the observation gap visible without locking unrelated authorized work.
+
+For Git tasks, name the original worktree/branch, integration target and resource
+owner in the existing prose. Reuse that worktree on continuation. Commit verified
+changes or preserve unique late reports/probes and ignored evidence outside the
+disposable directory; merging does not include uncommitted files. After authorized
+integration recheck source files, remove the task worktree/branch with ordinary
+Git and read back both. Record partial cleanup and its next action for recovery.
+Optional release/finalize resource observations need no session mapping and
+cannot authorize deletion or block work. Missing helpers use Git/report fallback;
+do not ask for an unlock, restart or extra user-copy step. No resource cleanup
+is implied when the task's scope ends at a candidate or forbids integration.

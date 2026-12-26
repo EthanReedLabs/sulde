@@ -30,10 +30,6 @@ from sulde_paths import (
     contract_identity_digest,
     layout,
 )
-from approval_invariant import _contract_digest as approval_contract_digest
-from correction_intervention import contract_digest as correction_contract_digest
-from intervention import contract_digest as intervention_contract_digest
-from native_decision_journal import _contract_digest as native_contract_digest
 
 
 class SuldeHomeMigrationTests(unittest.TestCase):
@@ -130,16 +126,6 @@ class SuldeHomeMigrationTests(unittest.TestCase):
                 contract_identity_digest(migrated),
                 hashlib.sha256(str(legacy).encode("utf-8")).hexdigest(),
             )
-            for digest in (
-                approval_contract_digest,
-                correction_contract_digest,
-                intervention_contract_digest,
-                native_contract_digest,
-            ):
-                self.assertEqual(
-                    digest(migrated),
-                    hashlib.sha256(str(legacy).encode("utf-8")).hexdigest(),
-                )
             self.assertEqual(
                 contract_identity_digest(new_contract),
                 hashlib.sha256(str(new_contract.resolve()).encode("utf-8")).hexdigest(),

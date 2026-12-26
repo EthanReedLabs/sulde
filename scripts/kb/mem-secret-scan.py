@@ -8,19 +8,25 @@ import importlib.util
 import json
 import os
 import re
-import runpy
 import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Iterable
 from urllib.parse import quote
 
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_HOOK_LIB = REPO_ROOT / "hooks" / "lib"
-kb_cli = SimpleNamespace(**runpy.run_path(str(_HOOK_LIB / "kb_cli.py")))
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
 REDACTION_MARKER = "****[已脱敏]"
 EXAMPLE_LIMIT = 8
 PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -60,13 +66,6 @@ class ScanError(RuntimeError):
     """An expected CLI/runtime error that should produce exit code 2."""
 
 
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
-
-
 def default_db_path() -> Path:
     return kb_home() / "memory.db"
 
@@ -87,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--redact", action="store_true", help="redact selected entries")
     parser.add_argument("--ids", type=parse_ids, help="comma-separated entry IDs")
-    parser.add_argument("--db", type=Path, default=default_db_path())
+    parser.add_argument("--db", type=Path, help="explicit legacy SQLite file; overrides the selected backend")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     args = parser.parse_args()
     if args.redact and not args.ids:
@@ -231,8 +230,7 @@ def redact_text(content: str) -> str:
 
 
 def redact_entries(path: Path, identifiers: list[int]) -> dict[str, Any]:
-    sys.path.insert(0, str(REPO_ROOT / "tools" / "kb-index"))
-    import memory  # type: ignore  # pylint: disable=import-error,import-outside-toplevel
+    memory = _load_runtime_module("tools/kb-index/memory.py", name="memory")
 
     connection = connect_writable(path)
     try:
@@ -310,6 +308,16 @@ def emit_error(message: str, json_output: bool) -> None:
 def main() -> int:
     args = parse_args()
     try:
+        if args.db is None:
+            try:
+                target = _storage_routing.resolve(home=kb_home())
+            except Exception as error:
+                raise ScanError(f"selected storage unavailable ({type(error).__name__}); no SQLite fallback") from None
+            if target.backend == "postgres":
+                print(json.dumps({"status": "unsupported_for_backend", "backend": "postgres", "consumer": "mem-secret-scan",
+                                  "operation": "redact" if args.redact else "scan", "sqlite_fallback": False}))
+                return 2
+            args.db = default_db_path()
         path = require_database(args.db)
         if args.redact:
             ensure_redact_interpreter()

@@ -11,6 +11,7 @@
     <array>
         <string>/usr/bin/python3</string>
         <string>__SULDE_SOURCE_ROOT__/scripts/kb/auto-sediment.py</string>
+        <string>--scheduled</string>
         <string>--max-candidates</string>
         <string>5</string>
     </array>

@@ -56,7 +56,7 @@ dart format --set-exit-if-changed lib/
 
 ## Git identity
 
-This frontend's Dev commits as `{{git_alias}}`. Run `git as-{{alias}} commit ...`. Plain `git commit` is blocked.
+This frontend's Dev commits as `{{git_alias}}`. Run `git as-{{alias}} commit ...`. Sulde reports alias advice and does not reject plain `git commit`.
 
 ## Branch convention
 

@@ -23,154 +23,7 @@ from scripts.kb.file_lock import lock_exclusive_nonblocking, unlock
 from tests.synthetic_sedimentation import write_examples
 
 
-MOCK_LLM = r'''#!/usr/bin/env python3
-import json
-import os
-import sys
-import time
-
-prompt = sys.stdin.read()
-counter = os.environ.get("MOCK_LLM_COUNT")
-if counter:
-    try:
-        count = int(open(counter, encoding="utf-8").read())
-    except (FileNotFoundError, ValueError):
-        count = 0
-    with open(counter, "w", encoding="utf-8") as handle:
-        handle.write(str(count + 1))
-
-def emit(action, container="", target=None, doc_id=None, markdown="", reason="mock"):
-    print(json.dumps({
-        "action": action,
-        "container": container,
-        "target_doc_id": target,
-        "doc_id": doc_id,
-        "markdown": markdown,
-        "reason": reason,
-    }, ensure_ascii=False))
-
-def v2_document(title, summary, error_text, cause_text, correct_text, *, doc_id="ap-9999", related="", extra=""):
-    related_line = f"related: [{related}]\n" if related else ""
-    return f"""---
-doc_id: {doc_id}
-container: anti-patterns
-platform: cross
-summary: {summary}
-sedimentation_schema: 2
-problem_type: bug-fix
-evidence_status: verified
-{related_line}---
-
-# {title}
-
-## 问题原型
-在受控知识写入任务中出现可观察偏差，期望形成可审计闭环，实际结果未满足约束。{extra}
-
-## ❌ 错误
-{error_text}
-
-## 为什么错
-{cause_text}；测试证据已经复现该行为并排除了无关的排版差异。
-
-## 适用边界
-适用于知识生成和合并；只读检索且不产生知识写入时不适用，证据不足时保留存疑。
-
-## 判定样本
-
-### 路由正例
-- **输入**：自动生成知识条目但没有审稿与验证闭环
-- **预期**：apply
-- **原因**：命中受控知识写入条件
-- **来源**：observed
-
-### 路由反例
-- **输入**：只读查询现有知识且不修改任何条目
-- **预期**：skip
-- **原因**：没有发生知识写入动作
-- **来源**：constructed
-
-### 执行合格例
-- **做法或输出**：生成审稿分支并通过结构和证据门禁
-- **预期**：pass
-- **原因**：形成可回读的验证闭环
-- **来源**：observed
-
-### 执行失败例
-- **做法或输出**：只写一段结论就直接宣称沉淀完成
-- **预期**：fail
-- **原因**：缺少边界样本和实际验收证据
-- **来源**：observed
-
-## ✅ 正确
-{correct_text}，并用独立读取与回归测试确认结果。
-
-## 消费与防复发
-由沉淀 Skill、结构校验器和集成测试共同消费；主观语义仍交由人工审查。
-"""
-
-if "SLOW_CANDIDATE" in prompt:
-    time.sleep(float(os.environ.get("MOCK_LLM_SLEEP", "1")))
-    emit("unsure", reason="mock sleep completed")
-elif "BAD_CANDIDATE" in prompt:
-    print("not-json")
-elif "合并成文器" in prompt:
-    emit(
-        "merge",
-        "anti-patterns",
-        "ap-0028",
-        markdown=v2_document(
-            "0028 — Synthetic merge boundary",
-            "Synthetic merge preserves explicit boundaries",
-            "身份与分支职责发生错配，合并候选也未保留通用增量。",
-            "身份边界没有绑定到实际执行分支",
-            "保持身份与分支职责一致并保留合并候选的通用增量",
-            doc_id="ap-0028",
-        ),
-    )
-elif "DENY_CANDIDATE" in prompt:
-    emit(
-        "new",
-        "anti-patterns",
-        markdown=v2_document(
-            "敏感内容",
-            "FAKEPROJ 信息泄漏",
-            "FAKEPROJ 内部标识进入了公开知识内容。",
-            "生成阶段没有执行脱敏检查",
-            "先删除 FAKEPROJ 等内部标识再进入审稿",
-        ),
-    )
-elif "NEW_CANDIDATE" in prompt:
-    emit(
-        "new",
-        "anti-patterns",
-        markdown=v2_document(
-            "自动沉淀测试条目",
-            "自动沉淀新条目的测试症状",
-            "忽略机械防线并直接修改知识真源。",
-            "知识写入没有形成可审计链路",
-            "先产出隔离审稿分支",
-            related="ap-0028",
-        ),
-    )
-elif "SECRET_CANDIDATE" in prompt:
-    emit(
-        "new",
-        "anti-patterns",
-        markdown=v2_document(
-            "密钥测试",
-            "密钥形态必须被拦截",
-            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 被写进知识正文。",
-            "生成阶段没有执行密钥扫描",
-            "检测到密钥形态时拒绝写入并保留审计证据",
-        ),
-    )
-elif "MERGE_CANDIDATE" in prompt:
-    emit("merge", "anti-patterns", "ap-0028")
-elif "SKIP_CANDIDATE" in prompt:
-    emit("skip", target="ap-0028")
-else:
-    emit("unsure", reason="留人工确认")
-'''
+MOCK_LLM = '#!/usr/bin/env python3\nimport json\nimport os\nimport sys\nimport time\n\nprompt = sys.stdin.read()\ncounter = os.environ.get("MOCK_LLM_COUNT")\nif counter:\n    try:\n        count = int(open(counter, encoding="utf-8").read())\n    except (FileNotFoundError, ValueError):\n        count = 0\n    with open(counter, "w", encoding="utf-8") as handle:\n        handle.write(str(count + 1))\n\ndef emit(action, container="", target=None, doc_id=None, markdown="", reason="mock"):\n    print(json.dumps({\n        "action": action,\n        "container": container,\n        "target_doc_id": target,\n        "doc_id": doc_id,\n        "markdown": markdown,\n        "reason": reason,\n    }, ensure_ascii=False))\n\ndef v2_document(title, summary, error_text, cause_text, correct_text, *, doc_id="ap-9999", related="", extra=""):\n    related_line = f"related: [{related}]\\n" if related else ""\n    return f"""---\ndoc_id: {doc_id}\ncontainer: anti-patterns\nplatform: cross\nsummary: {summary}\nsedimentation_schema: 2\nproblem_type: bug-fix\nevidence_status: verified\n{related_line}---\n\n# {title}\n\n## 问题原型\n在受控知识写入任务中出现可观察偏差，期望形成可审计闭环，实际结果未满足约束。{extra}\n\n## ❌ 错误\n{error_text}\n\n## 为什么错\n{cause_text}；测试证据已经复现该行为并排除了无关的排版差异。\n\n## 适用边界\n适用于知识生成和合并；只读检索且不产生知识写入时不适用，证据不足时保留存疑。\n\n## 判定样本\n\n### 路由正例\n- **输入**：自动生成知识条目但没有审稿与验证闭环\n- **预期**：apply\n- **原因**：命中受控知识写入条件\n- **来源**：observed\n\n### 路由反例\n- **输入**：只读查询现有知识且不修改任何条目\n- **预期**：skip\n- **原因**：没有发生知识写入动作\n- **来源**：constructed\n\n### 执行合格例\n- **做法或输出**：生成审稿分支并通过结构和证据门禁\n- **预期**：pass\n- **原因**：形成可回读的验证闭环\n- **来源**：observed\n\n### 执行失败例\n- **做法或输出**：只写一段结论就直接宣称沉淀完成\n- **预期**：fail\n- **原因**：缺少边界样本和实际验收证据\n- **来源**：observed\n\n## ✅ 正确\n{correct_text}，并用独立读取与回归测试确认结果。\n\n## 消费与防复发\n由沉淀 Skill、结构校验器和集成测试共同消费；主观语义仍交由人工审查。\n"""\n\nif "SLOW_CANDIDATE" in prompt:\n    time.sleep(float(os.environ.get("MOCK_LLM_SLEEP", "1")))\n    emit("unsure", reason="mock sleep completed")\nelif "BAD_CANDIDATE" in prompt:\n    print("not-json")\nelif "合并成文器" in prompt:\n    emit(\n        "merge",\n        "anti-patterns",\n        "ap-0028",\n        markdown=v2_document(\n            "0028 — Synthetic merge boundary",\n            "Synthetic merge preserves explicit boundaries",\n            "身份与分支职责发生错配，合并候选也未保留通用增量。",\n            "身份边界没有绑定到实际执行分支",\n            "保持身份与分支职责一致并保留合并候选的通用增量",\n            doc_id="ap-0028",\n        ),\n    )\nelif "DENY_CANDIDATE" in prompt:\n    emit(\n        "new",\n        "anti-patterns",\n        markdown=v2_document(\n            "敏感内容",\n            "FAKEPROJ 信息泄漏",\n            "FAKEPROJ 内部标识进入了公开知识内容。",\n            "生成阶段没有执行脱敏检查",\n            "先删除 FAKEPROJ 等内部标识再进入审稿",\n        ),\n    )\nelif "NEW_CANDIDATE" in prompt:\n    emit(\n        "new",\n        "anti-patterns",\n        markdown=v2_document(\n            "自动沉淀测试条目",\n            "自动沉淀新条目的测试症状",\n            "忽略机械防线并直接修改知识真源。",\n            "知识写入没有形成可审计链路",\n            "先产出隔离审稿分支",\n            related="ap-0028",\n        ),\n    )\nelif "SECRET_CANDIDATE" in prompt:\n    emit(\n        "new",\n        "anti-patterns",\n        markdown=v2_document(\n            "密钥测试",\n            "密钥形态必须被拦截",\n            "ghp' '_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 被写进知识正文。",\n            "生成阶段没有执行密钥扫描",\n            "检测到密钥形态时拒绝写入并保留审计证据",\n        ),\n    )\nelif "MERGE_CANDIDATE" in prompt:\n    emit("merge", "anti-patterns", "ap-0028")\nelif "SKIP_CANDIDATE" in prompt:\n    emit("skip", target="ap-0028")\nelse:\n    emit("unsure", reason="留人工确认")\n'
 
 
 MOCK_KB_INDEX = r'''#!/usr/bin/env python3
@@ -208,19 +61,32 @@ class AutoSedimentIntegrationTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "--template=", "-b", "main", str(self.repo)], check=True)
         subprocess.run(["git", "config", "user.name", "Auto Sediment Test"], cwd=self.repo, check=True)
         subprocess.run(
-            ["git", "config", "user.email", "auto-sediment@example.invalid"],
+            ["git", "config", "user.email", "auto-sediment@example.com"],
             cwd=self.repo,
             check=True,
         )
         installed_scripts = (
+            "sulde/__init__.py",
+            "sulde/paths.py",
+            "sulde/loader.py",
+            "sulde/platform/__init__.py",
+            "sulde/platform/file_lock.py",
+            "sulde/platform/runtime.py",
+            "sulde/platform/process.py",
+            "sulde/platform/path_guard.py",
+            "sulde/storage/__init__.py",
+            "sulde/storage/routing.py",
             "hooks/lib/kb_cli.py",
+            "hooks/lib/memory_source.py",
             "hooks/lib/prompt_noise.py",
             "hooks/lib/session_identity.py",
             "scripts/kb/auto-sediment.py",
+            "scripts/kb/sulde_paths.py",
             "scripts/kb/build-index-md.py",
             "scripts/kb/build-corpus-manifest.py",
             "scripts/kb/command_template.py",
             "scripts/kb/file_lock.py",
+            "scripts/kb/windows_secure_store.py",
             "scripts/kb/kb-deny-lint.py",
             "scripts/kb/lint-frontmatter.py",
             "scripts/kb/lint-sedimentation.py",
@@ -230,8 +96,11 @@ class AutoSedimentIntegrationTests(unittest.TestCase):
             "scripts/kb/l2-draft.py",
             "tools/kb-index/common.py",
             "tools/kb-index/build.py",
+            "tools/kb-index/document_store.py",
             "tools/kb-index/corpus_manifest.py",
             "tools/kb-index/memory.py",
+            "tools/kb-index/storage.py",
+            "tools/kb-index/memory_schema_upgrade.py",
             "skills/sediment/SKILL.md",
             "templates/knowledge/schema.json",
             "templates/knowledge/anti-pattern.md",
@@ -472,6 +341,34 @@ runpy.run_path(entry, run_name='__main__')
         self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo), b"")
         self.assertEqual(subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.repo, text=True, encoding="utf-8", errors="replace").count("worktree "), 1)
 
+    def test_packaged_legacy_apply_recovers_block_related_without_model(self) -> None:
+        runtime = self.package_runtime()
+        self.bind_source()
+        self.mock_llm.write_text(MOCK_LLM.replace(
+            'f"related: [{related}]\\n"', 'f"related:\\n  - {related}\\n"'), encoding="utf-8")
+        self.write_candidates("NEW_CANDIDATE")
+        decided = self.run_auto(runtime=runtime, extra_arguments=["--decide-only"])
+        self.assertEqual(decided.returncode, 0, decided.stderr)
+        run_id = self.run_id(decided.stdout)
+        path = self.home / "sediment-runs" / f"decisions-{run_id}.jsonl"
+        original = path.read_bytes()
+        self.assertIn("related:\\n  - ap-0028", original.decode("utf-8"))
+        runtime_before = self.file_snapshot(runtime)
+        counter = self.home / "forbidden-model-call"
+        applied = self.run_auto(runtime=runtime, extra_arguments=["--apply", run_id],
+                              extra_environment={"MOCK_LLM_COUNT": str(counter)})
+        self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+        self.assertFalse(counter.exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.file_snapshot(runtime), runtime_before)
+        branch = self.surgery_branch(applied.stdout)
+        content = subprocess.check_output(
+            ["git", "show", f"{branch}:knowledge/anti-patterns/0029-auto-sediment.md"],
+            cwd=self.repo, text=True, encoding="utf-8", errors='replace')
+        self.assertIn('related: ["ap-0028"]', content)
+        self.assertIn("## 判定样本", content)
+        self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo), b"")
+
     def test_binding_rejects_knowledge_symlink_and_isolation_bypass(self) -> None:
         runtime = self.package_runtime()
         self.bind_source()
@@ -497,7 +394,7 @@ runpy.run_path(entry, run_name='__main__')
         return match.group(1)
 
     def run_id(self, output: str) -> str:
-        match = re.search(r"\brun_id=(\d{8}-\d{6})\b", output)
+        match = re.search(r"\brun_id=(\d{8}-\d{6}(?:-[0-9a-f]{32})?)\b", output)
         self.assertIsNotNone(match, output)
         return match.group(1)
 
@@ -587,7 +484,8 @@ runpy.run_path(entry, run_name='__main__')
         )
         created_id = re.search(r'doc_id: "(ap-\d{4})"', rendered).group(1)
         self.assertIn(created_id, reverse)
-        self.assertIn("✅ 已沉淀 ap-", (self.home / "distill-candidates.md").read_text(encoding="utf-8"))
+        self.assertIn("✅ 候选已成文待入库 ap-", (self.home / "distill-candidates.md").read_text(encoding="utf-8"))
+        self.assertIn("database_ingested=false", completed.stdout)
         self.assertTrue((self.home / "auto-sediment.log").is_file())
 
     def test_merge_skip_and_unsure_have_correct_effects(self) -> None:
@@ -639,7 +537,7 @@ runpy.run_path(entry, run_name='__main__')
         )
         self.assertIn("MERGE: MERGE_CANDIDATE -> ap-0028", message)
         candidates = (self.home / "distill-candidates.md").read_text(encoding="utf-8")
-        self.assertIn("MERGE_CANDIDATE（✅ 已沉淀 ap-0028）", candidates)
+        self.assertIn("MERGE_CANDIDATE（✅ 候选已成文待入库 ap-0028）", candidates)
         self.assertIn("SKIP_CANDIDATE（✅ 判重放弃:已有 ap-0028）", candidates)
         self.assertIn("UNSURE_CANDIDATE（❓ 证据不足待裁决）", candidates)
 
@@ -932,7 +830,7 @@ runpy.run_path(entry, run_name='__main__')
                 errors="replace",
             ),
         )
-        self.assertIn("✅ 已沉淀", (self.home / "distill-candidates.md").read_text(encoding="utf-8"))
+        self.assertIn("✅ 候选已成文待入库", (self.home / "distill-candidates.md").read_text(encoding="utf-8"))
 
     def test_resume_skips_persisted_indices_and_calls_llm_only_for_remaining(self) -> None:
         self.write_candidates("UNSURE_ONE", "UNSURE_TWO", "UNSURE_THREE")
@@ -962,7 +860,20 @@ runpy.run_path(entry, run_name='__main__')
         self.assertEqual(len(self.decision_records(run_id)), 3)
 
     def test_per_candidate_timeout_downgrades_to_unsure_and_continues(self) -> None:
+        self.assert_candidate_timeout_batch()
+
+    def test_second_candidate_timeout_still_finishes_and_preserves_git(self) -> None:
+        # Inject delay only in the external fixture provider. The real batch
+        # entry and its per-candidate 100ms deadline remain unchanged.
+        self.mock_llm.write_text(MOCK_LLM.replace(
+            'elif "SKIP_CANDIDATE" in prompt:\n',
+            'elif "SKIP_CANDIDATE" in prompt:\n    time.sleep(1)\n'), encoding="utf-8")
+        self.assert_candidate_timeout_batch(require_second_timeout=True)
+
+    def assert_candidate_timeout_batch(self, *, require_second_timeout: bool = False) -> None:
         self.write_candidates("SLOW_CANDIDATE", "SKIP_CANDIDATE")
+        before_refs = subprocess.check_output(["git", "show-ref", "--heads"], cwd=self.repo)
+        before_status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo)
         before = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
             cwd=self.repo,
@@ -977,12 +888,30 @@ runpy.run_path(entry, run_name='__main__')
         )
 
         self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
-        self.assertIn("new=0 merge=0 skip=1 unsure=1", completed.stdout)
         records = self.decision_records(self.run_id(completed.stdout))
-        self.assertIn("判定超时降级", records[0]["decision"]["reason"])
+        self.assertEqual([(row["candidate_line_index"], row["lesson"]) for row in records],
+                         [(2, "SLOW_CANDIDATE"), (3, "SKIP_CANDIDATE")])
+        first, second = (row["decision"] for row in records)
+        self.assertEqual((first["action"], first["target_doc_id"]), ("unsure", None))
+        self.assertTrue(first["reason"].startswith("判定超时降级: "), first)
+        # Each subprocess has its own deadline, including interpreter startup.
+        # A fast fixture is not guaranteed to finish within 100ms under load.
+        if second["action"] == "skip":
+            self.assertFalse(require_second_timeout, second)
+            self.assertEqual(second["target_doc_id"], "ap-0028")
+            self.assertEqual(second["reason"], "mock")
+            self.assertIn("new=0 merge=0 skip=1 unsure=1", completed.stdout)
+            second_marker = "SKIP_CANDIDATE（✅ 判重放弃:已有 ap-0028）"
+        else:
+            self.assertEqual((second["action"], second["target_doc_id"]), ("unsure", None))
+            self.assertTrue(second["reason"].startswith("判定超时降级: "), second)
+            self.assertIn("new=0 merge=0 skip=0 unsure=2", completed.stdout)
+            second_marker = "SKIP_CANDIDATE（❓ 证据不足待裁决）"
+        self.assertIn("decided=2", completed.stdout)
+        self.assertIn("applied=2", completed.stdout)
         candidates = (self.home / "distill-candidates.md").read_text(encoding="utf-8")
         self.assertIn("SLOW_CANDIDATE（❓ 证据不足待裁决）", candidates)
-        self.assertIn("SKIP_CANDIDATE（✅ 判重放弃:已有 ap-0028）", candidates)
+        self.assertIn(second_marker, candidates)
         self.assertIn("branch=none", completed.stdout)
         self.assertEqual(
             subprocess.check_output(
@@ -1004,6 +933,8 @@ runpy.run_path(entry, run_name='__main__')
                 errors="replace",
             ).splitlines(),
         )
+        self.assertEqual(subprocess.check_output(["git", "show-ref", "--heads"], cwd=self.repo), before_refs)
+        self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo), before_status)
 
     def test_repeated_apply_of_same_run_is_rejected(self) -> None:
         self.write_candidates("UNSURE_CANDIDATE")
@@ -1083,7 +1014,7 @@ runpy.run_path(entry, run_name='__main__')
         self.assertIn("phase=manual-resolve resolved=2", resolved.stdout)
         self.assertIn("new=0 merge=1 skip=1 branch=none", resolved.stdout)
         candidates = (self.home / "distill-candidates.md").read_text(encoding="utf-8")
-        self.assertIn("UNSURE_ONE（✅ 已沉淀 ap-0028）", candidates)
+        self.assertIn("UNSURE_ONE（✅ 候选已成文待入库 ap-0028）", candidates)
         self.assertIn(
             "UNSURE_TWO（✅ 判重放弃:已有 resume-kit-skill/consistency-check.js）",
             candidates,

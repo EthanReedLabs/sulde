@@ -38,13 +38,8 @@ def main() -> int:
             (plugin / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
         )
         expected = str(descriptor.get("version") or "")
-    complete = (
-        (plugin / "runtime" / "knowledge" / "MANIFEST.json").is_file()
-        and (plugin / "hooks" / "hooks.json").is_file()
-    )
-    if complete:
-        validated = installer.validate_plugin_root(plugin, expected_version=expected)
-    else:
+    source = (ROOT / "integrations/codex/plugins/sulde").resolve()
+    if plugin == source:
         # The repository integration tree is intentionally sparse. Validate
         # the same fully assembled marketplace that installation consumes,
         # using only the standard library and a disposable directory.
@@ -79,12 +74,31 @@ def main() -> int:
                 marketplace,
                 expected_version=expected,
             )
+        scope = "assembled_repository_source"
+    else:
+        # Never substitute freshly staged source for a supplied artifact.
+        binding = installer.hook_package.read_binding(plugin)
+        if binding and plugin.name == "sulde" and plugin.parent.name == "plugins":
+            validated = installer.validate_staged_marketplace(
+                plugin.parent.parent, expected_version=expected,
+            )
+            scope = "supplied_marketplace"
+        else:
+            validated = installer.validate_plugin_root(plugin, expected_version=expected)
+            scope = "supplied_plugin"
+            if binding:
+                if plugin.parent.name != "sulde":
+                    raise installer.InstallError("split plugin requires its marketplace or installed cache layout")
+                companion = plugin.parent.parent / installer.hook_package.NAME / binding["version"]
+                installer.hook_package.validate(companion, binding)
+                scope = "supplied_plugin_and_fixed_hooks"
     print(
         json.dumps(
             {
                 "schema": "sulde-codex-plugin-validation-v1",
                 "status": "valid",
                 "plugin": str(plugin),
+                "validated_scope": scope,
                 "version": validated["version"],
                 "validator": "repository-stdlib",
                 "pyyaml_required": False,

@@ -1,0 +1,2 @@
+# Optional; SQLite discovery and execution do not import this driver.
+psycopg[binary]==3.2.10

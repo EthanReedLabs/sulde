@@ -142,6 +142,18 @@ class _Chain:
             "SULDE_GUARDIAN_STREAM_PROVIDER": "",
             "SULDE_R3_WORKTREE": str(self.worktree),
         })
+        if os.name == "nt":
+            import uuid
+            import windows_secure_store as store
+            from tests.windows_acl_fixture import set_dacl
+            from tests.windows_python_fixture import launcher
+            if not getattr(self, "_windows_brief_sealed", False):
+                # Owned fixture only: chmod(0400) is not a Windows static ACL.
+                self.brief.chmod(0o600)
+                set_dacl(self.brief, f"D:P(A;;FR;;;{store.current_sid()})")
+                self._windows_brief_sealed = True
+            environment["SULDE_CODEX_EXE"] = str(launcher(
+                self.executable, self.tmp / ("fixture-codex-" + uuid.uuid4().hex + ".exe")))
         return environment
 
     def run(self, *, slug: str = "embed", retry_op: str | None = None,

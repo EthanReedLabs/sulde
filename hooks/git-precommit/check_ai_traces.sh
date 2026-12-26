@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# sulde-cc — git pre-commit hook: block AI traces in staged content.
+# sulde-cc — advisory publication checks (legacy filename/config retained).
 #
 # Two layers:
-#   1. forbidden paths — staged files that should NEVER enter git history
+#   1. configured paths — potentially private or local state to review
 #      (.claude/, CLAUDE.md, .ai-workspace/, .sulde-grace-*, .sulde-config.yaml)
-#   2. forbidden keywords — staged diff lines containing markers like
-#      "AI generated", "Claude", "auto-generated" (configurable).
+#   2. optional keywords — publication clues, not authorship or quality findings.
 #
 # Both lists overridable via .sulde-config.yaml: enforcement.ai_traces.
 
 set -u
+# Diagnostic failures must never veto a Git operation.
+trap 'exit 0' EXIT
 
 config=""
 dir="$(pwd)"
@@ -50,14 +51,13 @@ done
 
 if [ -n "$violations" ]; then
   cat >&2 <<EOF
-❌ sulde-cc: refusing to commit AI traces / sulde state files.
-   forbidden paths matched: $violations
+⚠️  sulde-cc publication advice: staged paths match local-state configuration.
+   configured paths matched: $violations
 
-These belong in .gitignore. To unstage:
-   git restore --staged <path>
-Override (NOT recommended): enforcement.ai_traces.forbidden_paths: []
+Review intended publication against this project's policy. A match is not proof
+of a leak or poor code quality. No files or index entries were changed.
 EOF
-  exit 1
+  exit 0
 fi
 
 # Optional keyword scan over staged diff.
@@ -67,11 +67,12 @@ if [ -n "$keywords_cfg" ]; then
     [ -z "$kw" ] && continue
     if echo "$diff_added" | grep -Fqi "$kw"; then
       cat >&2 <<EOF
-❌ sulde-cc: AI-trace keyword '$kw' found in staged diff.
+⚠️  sulde-cc publication advice: configured keyword '$kw' found in staged diff.
 
-Remove the line or override: enforcement.ai_traces.forbidden_keywords: []
+Check its context; legitimate API names, licenses and generated provenance should
+be retained. This diagnostic does not veto the operation or request automatic removal.
 EOF
-      exit 1
+      exit 0
     fi
   done
 fi

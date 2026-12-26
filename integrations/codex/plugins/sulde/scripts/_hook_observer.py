@@ -25,7 +25,7 @@ VERSION = "hook-observer-v1"
 CAPACITY = 2048
 TAIL_BYTES = 8192
 CATEGORIES = {"normal", "policy_rejection", "script_missing", "internal_exception", "timeout",
-              "interpreter_or_executable_unavailable", "nonzero_exit", "unknown"}
+              "interpreter_or_executable_unavailable", "nonzero_exit", "unknown", "obsolete_policy_output"}
 BLIND_SPOTS = ["host_events_not_delivered", "observer_or_interpreter_cannot_start", "host_kills_entire_process_tree"]
 
 
@@ -186,7 +186,7 @@ def facts(*, hook, stage, payload, code, kind, source="wrapper", invocation=None
         row.update(tool_result="success", tool_result_basis="codex_post_tool_use_contract",
                    business_effect="unverified")
     row["hook_event"] = payload.get("hook_event_name") if payload.get("hook_event_name") in {
-        "PostToolUse", "PreToolUse", "PermissionRequest", "SessionStart", "Stop"} else "unknown"
+        "PostToolUse", "PreToolUse", "PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop"} else "unknown"
     row["source_kind"] = hook.split(":", 1)[0] if hook.split(":", 1)[0] in {
         "sulde", "project", "third_party"} else "unknown"
     row["fingerprint"] = digest(json.dumps([row[k] for k in ("provider", "workspace_id", "hook_id", "phase", "error_category")]))
@@ -194,13 +194,15 @@ def facts(*, hook, stage, payload, code, kind, source="wrapper", invocation=None
     return row
 
 
-def classify(code, stderr, stdout, timeout=False):
+def classify(code, stderr, stdout, timeout=False, *, advisory=False):
     if timeout:
         return "timeout", "unknown"
     try:
         decision = json.loads(stdout).get("hookSpecificOutput", {}).get("permissionDecision")
     except (ValueError, AttributeError):
         decision = None
+    if decision in {"deny", "allow", "ask"} and advisory:
+        return "obsolete_policy_output", "unknown"
     if decision == "deny":
         return "policy_rejection", "deny"
     if code == 0:
@@ -218,7 +220,7 @@ def observe_adapter(adapter, raw, code, stdout, stderr):
         payload = json.loads(raw or b"{}")
         if not isinstance(payload, dict):
             payload = {}
-        kind, permission = classify(code, stderr[-TAIL_BYTES:], stdout[-TAIL_BYTES:])
+        kind, permission = classify(code, stderr[-TAIL_BYTES:], stdout[-TAIL_BYTES:], advisory=True)
         row = facts(hook="sulde:" + adapter.stem, stage="adapter", payload=payload,
                     code=code, kind=kind, permission=permission, module=identity(adapter),
                     artifact=identity(adapter.parent.parent / ".codex-plugin/generation.json"))
@@ -264,7 +266,8 @@ def run(args):
     artifact_before = identity(artifact)
     try:
         process = subprocess.Popen(args.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=os.name != "nt")
+                                   stderr=subprocess.PIPE, start_new_session=os.name != "nt",
+                                   creationflags=0x08000000 if os.name == "nt" else 0)
         threads = [threading.Thread(target=forward, args=(getattr(process, name), getattr(sys, name).buffer, name), daemon=True) for name in tails]
         for thread in threads:
             thread.start()
@@ -299,7 +302,7 @@ def run(args):
             code = 124
         for thread in threads:
             thread.join(timeout=1)
-        kind, permission = classify(code, tails["stderr"], tails["stdout"], timed_out)
+        kind, permission = classify(code, tails["stderr"], tails["stdout"], timed_out, advisory=args.hook.startswith("sulde:"))
     except OSError:
         code, kind, permission = 127, "interpreter_or_executable_unavailable", "unknown"
     module = args.module
@@ -333,7 +336,7 @@ def main():
     parser.add_argument("--stage", default=None)
     parser.add_argument("--module", default="unknown")
     parser.add_argument("--artifact", default="unknown")
-    parser.add_argument("--timeout", type=float, default=110)
+    parser.add_argument("--timeout", type=float, default=4)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--record-shell-exit", type=int)
     parser.add_argument("--category", choices=sorted(CATEGORIES), default="nonzero_exit")

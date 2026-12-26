@@ -3,7 +3,7 @@
     "value": 0.5,
     "op": ">=",
     "unit": "score",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的同项目召回门。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的同项目召回门。",
     "owner": "mem_recall",
     "observation": {
       "source": "threshold_registry",
@@ -15,7 +15,7 @@
     "value": 0.8,
     "op": ">=",
     "unit": "ratio",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的 KB golden CI 门。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的 KB golden CI 门。",
     "owner": "kb-golden-ci",
     "observation": {
       "source": "kb_golden",
@@ -39,7 +39,7 @@
     "value": 20,
     "op": ">=",
     "unit": "entries",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的最小蒸馏窗口。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的最小蒸馏窗口。",
     "owner": "auto-distill",
     "observation": {
       "source": "auto_distill",
@@ -51,7 +51,7 @@
     "value": 300,
     "op": "<=",
     "unit": "entries",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的最大蒸馏窗口；absolute_margin 为试点值,待趋势数据校准。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的最大蒸馏窗口；absolute_margin 为试点值,待趋势数据校准。",
     "owner": "auto-distill",
     "absolute_margin": 20,
     "observation": {
@@ -64,7 +64,7 @@
     "value": 40000,
     "op": "<=",
     "unit": "characters",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的蒸馏字符上限；absolute_margin 为试点值,待趋势数据校准。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的蒸馏字符上限；absolute_margin 为试点值,待趋势数据校准。",
     "owner": "auto-distill",
     "absolute_margin": 2000,
     "observation": {
@@ -77,7 +77,7 @@
     "value": 1800,
     "op": "<=",
     "unit": "seconds",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的任务滞留 30 分钟线。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的任务滞留 30 分钟线。",
     "owner": "fleet",
     "observation": {
       "source": "fleet",
@@ -89,7 +89,7 @@
     "value": 172800,
     "op": "<=",
     "unit": "seconds",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的蒸馏滞留 48 小时线。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的蒸馏滞留 48 小时线。",
     "owner": "auto-distill",
     "observation": {
       "source": "auto_distill",
@@ -101,7 +101,7 @@
     "value": 86400,
     "op": "<=",
     "unit": "seconds",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的导出滞留 24 小时线。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的导出滞留 24 小时线。",
     "owner": "mem-sync-export",
     "observation": {
       "source": "sync_export",
@@ -113,7 +113,7 @@
     "value": 500,
     "op": "<=",
     "unit": "entries",
-    "rationale": "docs/sulde-memory-design.md §4.2.8 登记的待嵌积压线。",
+    "rationale": "docs/kb-retrieval-contract.md §4.2.8 登记的待嵌积压线。",
     "owner": "sulde-status",
     "observation": {
       "source": "status",
@@ -133,47 +133,11 @@
       "bucket": "runtime_health"
     }
   },
-  "interventions_open": {
-    "value": 0,
-    "op": "<=",
-    "unit": "items",
-    "rationale": "任何尚未裁决的外部副作用 unknown 都必须保持人工可见，不能被生命周期 ready 或自动重试掩盖。",
-    "owner": "effect-intervention",
-    "observation": {
-      "source": "status",
-      "field": "interventions_open",
-      "bucket": "runtime_health"
-    }
-  },
-  "effect_blocking": {
-    "value": 0,
-    "op": "<=",
-    "unit": "attempts",
-    "rationale": "已派发、待验证或仍为 unknown 的 effect attempt 会阻断同通道依赖写入，必须显式收敛。",
-    "owner": "effect-intervention",
-    "observation": {
-      "source": "status",
-      "field": "effect_blocking",
-      "bucket": "runtime_health"
-    }
-  },
-  "intervention_invalid_stores": {
-    "value": 0,
-    "op": "<=",
-    "unit": "stores",
-    "rationale": "外部副作用事实日志必须可完整重放；损坏或序列缺口不得降级为无待办。",
-    "owner": "effect-intervention",
-    "observation": {
-      "source": "status",
-      "field": "intervention_invalid_stores",
-      "bucket": "runtime_health"
-    }
-  },
   "l2_coverage_rate": {
     "value": 0.3,
     "op": ">=",
     "unit": "ratio",
-    "rationale": "docs/sulde-memory-design.md §4.3 登记的 L2 覆盖升级提醒线。",
+    "rationale": "docs/kb-retrieval-contract.md §4.3 登记的 L2 覆盖升级提醒线。",
     "owner": "governance-weekly",
     "observation": {
       "source": "mem_edges",

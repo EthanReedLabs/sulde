@@ -1,14 +1,17 @@
 {
   "name": "sulde-cc",
-  "version": "0.8.11",
-  "description": "Sulde — task orchestration, project knowledge, memory, and verifiable delivery for Claude Code and Codex. Includes host adapters, skills, hooks, MCP/CLI interfaces, and project templates. Open source under the MIT License.",
+  "version": "0.13.7",
+  "description": "Claude Code adapter for Sulde, a host-independent, protocol-driven Agent Harness for knowledge, memory, orchestration, execution and verification. CLI/MCP interfaces expose declared capabilities; built-in managed Agent adapters currently support Claude Code, Codex, and Antigravity (agy). Platform templates are optional assets, not a product boundary. Distributed under the MIT License.",
   "author": {
-    "name": "eric.gao.tech",
-    "email": "eric.gao.tech@gmail.com"
+    "name": "EthanReedLabs",
+    "email": "noreply@example.com"
   },
   "homepage": "https://github.com/EthanReedLabs/sulde",
   "license": "MIT",
   "keywords": [
+    "agent-harness",
+    "cli",
+    "mcp",
     "claude-code",
     "codex",
     "multi-end",
@@ -24,5 +27,18 @@
     "mobile-harmony"
   ],
   "skills": "./skills/",
-  "commands": "./commands/"
+  "commands": "./commands/",
+  "mcpServers": {
+    "sulde_kb": {
+      "command": "python3",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/kb/kb-mcp",
+        "--stable"
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "SULDE_HOST_PROVIDER": "claude"
+      }
+    }
+  }
 }

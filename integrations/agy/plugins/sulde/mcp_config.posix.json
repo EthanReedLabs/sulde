@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sulde-kb": {
+      "command": "sh",
+      "args": ["./scripts/run-mcp.sh"],
+      "env": {
+        "SULDE_HOST_PROVIDER": "agy"
+      }
+    }
+  }
+}

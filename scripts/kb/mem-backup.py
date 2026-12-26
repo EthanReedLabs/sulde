@@ -13,6 +13,17 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
+import uuid
+
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
 
 
 BACKUP_PREFIX = "memory-"
@@ -30,13 +41,6 @@ DATE_GROUP = re.compile(
 
 class BackupError(RuntimeError):
     """Expected operational error (exit code 2)."""
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def backup_date(value: str) -> str:
@@ -68,7 +72,7 @@ def grouped_dates(backup_dir: Path) -> list[str]:
     return sorted(dates)
 
 
-def create_backup(home: Path, date: str, keep: int) -> tuple[list[Path], list[str]]:
+def create_sqlite_backup(home: Path, date: str, keep: int) -> tuple[list[Path], list[str]]:
     source_path = home / "memory.db"
     if not source_path.is_file():
         raise BackupError(f"memory database does not exist: {source_path}")
@@ -118,6 +122,44 @@ def create_backup(home: Path, date: str, keep: int) -> tuple[list[Path], list[st
             candidate.unlink()
     created = [final_path for _, final_path in staged]
     return created, grouped_dates(backup_dir)
+
+
+def create_backup(home: Path, date: str, keep: int) -> tuple[list[Path], list[str]]:
+    try:
+        target = _storage_routing.resolve(home=home)
+        if target.backend == "sqlite":
+            return create_sqlite_backup(home, date, keep)
+        runtime = _load_runtime_module("tools/kb-index/storage_migrate.py", name="storage_migrate")
+        directory = home / "backups"
+        directory.mkdir(parents=True, exist_ok=True)
+        bundle = directory / f"postgres-{date}-{uuid.uuid4().hex[:12]}"
+        runtime.backup_postgres(target, bundle)
+        runtime.verify_postgres_backup(bundle)
+        complete = []
+        protected = 0
+        for candidate in directory.iterdir():
+            match = re.fullmatch(r"postgres-(\d{8})-[0-9a-f]{12}", candidate.name)
+            if not match or not candidate.is_dir() or candidate.is_symlink():
+                continue
+            try:
+                runtime.verify_postgres_backup(candidate)
+            except Exception:
+                protected += 1
+                continue  # Incomplete/unknown backups are preserved, not rotated.
+            complete.append((match.group(1), candidate))
+        dates = sorted({stamp for stamp, _path in complete})
+        obsolete = set(dates[:-keep])
+        for stamp, candidate in complete:
+            if stamp in obsolete:
+                shutil.rmtree(candidate)
+        print(f"backend=postgres store_id={target.store_id} readback=sealed_readback_verified restore=not_run")
+        if protected:
+            print(f"protected_incomplete_backups={protected}")
+        return [bundle / "sealed.json"], [stamp for stamp in dates if stamp not in obsolete]
+    except BackupError:
+        raise
+    except Exception as error:
+        raise BackupError(f"selected store backup failed ({type(error).__name__}); no SQLite fallback") from None
 
 
 def main() -> int:

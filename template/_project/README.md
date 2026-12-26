@@ -40,5 +40,5 @@ After `/sulde-init` runs, the coordinator should:
 
 ## See also
 
-- `${CLAUDE_PLUGIN_ROOT}/docs/V0.2.0-DESIGN-v2.md` — full spec
+- `${CLAUDE_PLUGIN_ROOT}/docs/dual-runtime-contract.md` — full spec
 - `${CLAUDE_PLUGIN_ROOT}/docs/GETTING_STARTED.md` — user-facing walkthrough

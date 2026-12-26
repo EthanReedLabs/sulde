@@ -1,0 +1,227 @@
+name: KB Quality
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".gitattributes"
+      - "spec/**"
+      - ".github/workflows/kb-quality.yml"
+      - ".claude-plugin/**"
+      - "hooks/**"
+      - "integrations/codex/**"
+      - "integrations/agy/**"
+      - "skills/**"
+      - "commands/**"
+      - "templates/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "knowledge/**"
+      - "scripts/release/**"
+      - "tools/**"
+      - "scripts/kb/**"
+      - "scripts/sulde.py"
+      - "scripts/sulde.ps1"
+      - "sulde/**"
+      - "pyproject.toml"
+      - "tests/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".gitattributes"
+      - "spec/**"
+      - ".github/workflows/kb-quality.yml"
+      - ".claude-plugin/**"
+      - "hooks/**"
+      - "integrations/codex/**"
+      - "integrations/agy/**"
+      - "skills/**"
+      - "commands/**"
+      - "templates/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "knowledge/**"
+      - "scripts/release/**"
+      - "tools/**"
+      - "scripts/kb/**"
+      - "scripts/sulde.py"
+      - "scripts/sulde.ps1"
+      - "sulde/**"
+      - "pyproject.toml"
+      - "tests/**"
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Linux Public Harness, Empty-Corpus KB & Staging Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: hooks/requirements.txt
+      - name: Install hook runtime dependencies
+        run: python3 -B -m pip install -r hooks/requirements.txt numpy jieba
+      - name: Verify Python syntax across all tracked source files
+        run: |
+          python3 -B - <<'PY'
+          import ast
+          import subprocess
+          from pathlib import Path
+
+          files = [
+              raw.decode("utf-8")
+              for raw in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+              if raw and raw.decode("utf-8").endswith(".py")
+          ]
+          for rel in files:
+              src = Path(rel).read_text(encoding="utf-8")
+              compile(ast.parse(src, filename=rel), rel, "exec")
+          print(f"Python AST/syntax check PASSED ({len(files)} files).")
+          PY
+      - name: Run standalone doctor, frontmatter lint, and repo hygiene
+        run: |
+          python3 -B scripts/sulde.py doctor --strict
+          python3 -B scripts/kb/lint-frontmatter.py
+          python3 -B -m sulde.hygiene.cli check --root . --repo --doc-reality
+      - name: Run empty-corpus KB, memory, advisory, and contract unit tests
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/kb-unit
+        run: |
+          python3 -B -m unittest -v \
+            tests.test_kb_index_common \
+            tests.test_kb_search_polarity \
+            tests.test_v0132_kb_fts_fallback \
+            tests.test_memory_empty_startup \
+            tests.test_memory_graph_quality \
+            tests.test_agy_memory_recall_and_dedup \
+            tests.test_guardian_advisory_boundary \
+            tests.test_hygiene_doc_reality \
+            tests.test_platform_runtime \
+            tests.test_platform_write_paths \
+            tests.test_process_lifecycle \
+            tests.test_session_telemetry_audit \
+            tests.test_llm_diagnostics \
+            tests.test_v0137_b18_noise_speed \
+            tests.test_v0132_b13_review_contracts \
+            tests.test_b16_ai_eval_qa \
+            tests.test_v0132_b11_trihost_agent_security \
+            tests.test_agent_owned_human_decisions \
+            tests.test_dual_runtime_contract \
+            tests.test_host_capabilities \
+            tests.test_life_cycle \
+            tests.test_user_prompt_control_plane
+      - name: Stage tri-host release artifacts
+        run: |
+          python3 -B scripts/release/stage_plugin.py --target claude --output "${{ runner.temp }}/claude"
+          python3 -B scripts/release/stage_plugin.py --target codex --platform posix --output "${{ runner.temp }}/codex"
+          python3 -B scripts/release/stage_plugin.py --target agy --platform posix --output "${{ runner.temp }}/agy"
+      - name: Smoke staged Codex POSIX launchers
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/codex-kb
+        run: |
+          printf '%s\n' '{}' | bash "${{ runner.temp }}/codex/plugins/sulde/scripts/run-hook.sh" session-start | python3 -B -c "import json,sys; json.load(sys.stdin)"
+          printf '%s\n' '{"prompt":"CI launcher smoke"}' | bash "${{ runner.temp }}/codex/plugins/sulde/scripts/run-hook.sh" user-prompt-submit | python3 -B -c "import json,sys; json.load(sys.stdin)"
+      - name: Validate staged hooks and templates
+        env:
+          SULDE_PLUGIN_UNDER_TEST: ${{ runner.temp }}/claude
+          SULDE_KB_HOME: ${{ runner.temp }}/claude-kb
+        run: |
+          python3 -B tests/p1_hook_dryrun.py
+          python3 -B tests/p2_template_dryrun.py
+
+  windows-smoke:
+    name: Windows Native Harness, PowerShell & Doctor Smoke
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install hook runtime dependencies
+        shell: pwsh
+        run: python -B -m pip install -r hooks/requirements.txt numpy jieba setuptools
+      - name: Verify Python and PowerShell strict doctor
+        shell: pwsh
+        run: |
+          python -B scripts/sulde.py doctor --strict
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sulde.ps1 doctor --strict
+      - name: Stage Windows tri-host artifacts
+        shell: pwsh
+        run: |
+          python -B scripts/release/stage_plugin.py --target claude --output "${{ runner.temp }}\claude"
+          python -B scripts/release/stage_plugin.py --target codex --platform windows --output "${{ runner.temp }}\codex"
+          python -B scripts/release/stage_plugin.py --target agy --platform windows --output "${{ runner.temp }}\agy"
+      - name: Smoke staged Codex Windows launchers
+        shell: pwsh
+        env:
+          SULDE_KB_HOME: "${{ runner.temp }}/codex-kb"
+        run: |
+          '{}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${{ runner.temp }}\codex\plugins\sulde\scripts\run-hook.ps1" session-start | python -B -c "import json,sys; json.load(sys.stdin)"
+          '{"prompt":"CI launcher smoke"}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${{ runner.temp }}\codex\plugins\sulde\scripts\run-hook.ps1" user-prompt-submit | python -B -c "import json,sys; json.load(sys.stdin)"
+      - name: Verify native PowerShell hook transport and Windows platform contracts
+        shell: pwsh
+        env:
+          SULDE_KB_HOME: "${{ runner.temp }}/win-unit"
+        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol tests.test_hygiene_doc_reality tests.test_v0131_envelope_and_no_pyc tests.test_kb_index_common tests.test_memory_empty_startup tests.test_v0137_b18_noise_speed
+      - name: Validate staged hooks and templates on Windows
+        shell: pwsh
+        env:
+          SULDE_PLUGIN_UNDER_TEST: "${{ runner.temp }}/claude"
+          SULDE_KB_HOME: "${{ runner.temp }}/win-claude-kb"
+        run: |
+          python -B tests/p1_hook_dryrun.py
+          python -B tests/p2_template_dryrun.py
+
+  macos-runtime-contract:
+    name: macOS Runtime & Empty-Corpus Contract Gate
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install hook runtime dependencies
+        run: python3 -B -m pip install -r hooks/requirements.txt numpy jieba
+      - name: Run strict doctor and macOS runtime contract unit tests
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/macos-kb
+        run: |
+          python3 -B scripts/sulde.py doctor --strict
+          python3 -B -m unittest -v \
+            tests.test_platform_runtime \
+            tests.test_platform_write_paths \
+            tests.test_process_lifecycle \
+            tests.test_platform_process_entry \
+            tests.test_platform_artifact_contract \
+            tests.test_dual_runtime_contract \
+            tests.test_host_capabilities \
+            tests.test_life_cycle \
+            tests.test_user_prompt_control_plane \
+            tests.test_kb_index_common \
+            tests.test_memory_empty_startup

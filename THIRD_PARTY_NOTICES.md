@@ -60,3 +60,5 @@ If adding dependencies, native binaries, dictionaries, or model weights to a dis
 
 These records supplement the [licensing guide](docs/LICENSING.md). Product names identify integration
 points and sources; they do not imply endorsement or ownership by Sulde.
+
+Optional PostgreSQL storage adapter dependency: `psycopg[binary]>=3.1` (LGPL-3.0-only).

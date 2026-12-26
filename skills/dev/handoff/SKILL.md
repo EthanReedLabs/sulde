@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: Dev 写 handoff 给协调端 / 任务完工交接 / /handoff / 提交 handoff doc / 交接给协调端。任务执行完毕,Dev 写一份结构化 handoff doc 把改动 / verify 证据 / escalation 候选交给协调端。当用户说"写 handoff""提交 handoff""交接给协调端""跑完了写交接"时触发。**handoff 必含 5 段强制**,缺段会被 PreToolUse hook `check_handoff_verify.py` 拦截。
+description: Dev 写 handoff 给协调端 / 任务完工交接 / /handoff / 提交 handoff doc / 交接给协调端。任务执行完毕,Dev 写一份结构化 handoff doc 把改动 / verify 证据 / escalation 候选交给协调端。当用户说"写 handoff""提交 handoff""交接给协调端""跑完了写交接"时触发。**handoff 必含 5 段强制**,缺段会由 PreToolUse hook `check_handoff_verify.py` 提示；Sulde 不硬拦，交接仍须如实披露缺项。
 user-invocable: true
 ---
 
@@ -142,7 +142,7 @@ Success
 - ❌ § verify 写"build 过了"一行无命令 / 无输出
 - ❌ § escalation 候选写"无" 但实际发现了相邻问题没登记
 - ❌ 把 verify 截图 / log 散在 `.ai-workspace/screenshots/` `.ai-workspace/log/` → 统一归 `.ai-workspace/diag/{date}-{slug}-{purpose}.{ext}` 方便协调端 grep
-- ❌ handoff doc 内出现 `AI / Claude / GPT / generated` 字样 → pre-commit hook 拦
+- handoff 保留准确的模型名、生成来源和证据范围；发布诊断只提示，不因关键词否决，也不要求删除真实归属。
 
 ## §5 协调端如何用这份 handoff
 
@@ -152,5 +152,11 @@ Success
 2. § verify 三联实证 cross check
 3. § escalation 候选 → 走 `coordinator-maintenance` skill 派 follow-up task
 4. handoff 处理完归档到 `.ai-workspace/handoff/archive/`
+
+**跨 CLI 只读交接投影（Claude / Codex / AGY）**：跨宿主交接时，可运行只读投影命令导出剥离宿主 `session_id` 且标注 `authority_transferred=false` 的工作区/锁前置快照（不写新持久化目录）：
+
+```bash
+python3 scripts/kb/intent-guardian.py handoff --source-host <claude|codex|agy> --target-host <claude|codex|agy> --workspace <path> --format markdown
+```
 
 **你的 handoff 质量 = 协调端能不能信任 "Dev 跑完了"** — 直接影响下个 task md 是否还需重新 verify。

@@ -10,9 +10,15 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from sulde.loader import load_module as _load_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
 
-from sedimentation_schema import split_document, validate_document  # noqa: E402
+_schema = _load_module(Path(__file__).resolve().with_name("sedimentation_schema.py"), name="sedimentation_schema")
+split_document = _schema.split_document
+validate_document = _schema.validate_document
 
 
 KNOWLEDGE_CONTAINERS = {"anti-patterns", "platform-kb", "tech-docs", "work-model"}

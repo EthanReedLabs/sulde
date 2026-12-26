@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -26,7 +25,6 @@ def _load_stager():
 
 
 stage_plugin = _load_stager()
-import intent_guardian  # noqa: E402
 
 
 class ReleaseInventoryTests(unittest.TestCase):
@@ -76,55 +74,31 @@ class ReleaseInventoryTests(unittest.TestCase):
             set(stage_plugin.REQUIRED_RUNTIME_SOURCE_FILES),
         )
 
-    def test_authorization_digest_covers_every_explicit_release_input(self) -> None:
-        self.assertEqual(
-            tuple(stage_plugin.REQUIRED_RUNTIME_SOURCE_FILES),
-            intent_guardian.EXPLICIT_RELEASE_RUNTIME_INPUTS,
-        )
-        with tempfile.TemporaryDirectory(prefix="sulde-release-binding-") as name:
+    def test_preindex_reuse_input_changes_stale_consumed_release_binding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sulde-release-reuse-binding-") as name:
             root = Path(name)
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            tracked = root / "README.md"
-            tracked.write_text("tracked\n", encoding="utf-8")
-            subprocess.run(
-                ["git", "add", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
+            (root / "README.md").write_text("tracked\n", encoding="utf-8")
             self.write_required_sources(root)
-            baseline = intent_guardian._workspace_tracked_tree_sha256(root)
-            unknown = root / "scripts" / "kb" / "unknown-local.py"
-            unknown.write_text("LOCAL_SECRET = True\n", encoding="utf-8")
-            self.assertEqual(
-                intent_guardian._workspace_tracked_tree_sha256(root),
-                baseline,
-            )
-            for index, relative in enumerate(
-                stage_plugin.REQUIRED_RUNTIME_SOURCE_FILES
+            tracked = [stage_plugin.GitEntry(Path("README.md"), 0o100644)]
+            with mock.patch.object(stage_plugin, "git_entries", return_value=tracked):
+                staged = {entry.path for entry in stage_plugin.release_entries(root)}
+            baseline = stage_plugin.tree_digest(root)
+            self.assertEqual(stage_plugin.tree_digest(root), baseline)
+            for relative in (
+                Path("scripts/kb/reuse_advice.py"), Path("scripts/kb/reuse_cache.py"),
+                Path("scripts/kb/reuse_languages.py"), Path("hooks/reuse-requirements.txt"),
+                Path("spec/proactive-reuse.md"),
             ):
-                changed = root / relative
-                original = changed.read_bytes()
-                changed.write_text(
-                    f"# changed required runtime module {index}\n",
-                    encoding="utf-8",
-                )
-                self.assertNotEqual(
-                    intent_guardian._workspace_tracked_tree_sha256(root),
-                    baseline,
-                    relative,
-                )
-                changed.write_bytes(original)
-                self.assertEqual(
-                    intent_guardian._workspace_tracked_tree_sha256(root),
-                    baseline,
-                    relative,
-                )
+                with self.subTest(input=relative):
+                    self.assertIn(relative, staged)
+                    path = root / relative
+                    original = path.read_bytes()
+                    try:
+                        path.write_bytes(original + b"# changed consumed input\n")
+                        self.assertNotEqual(stage_plugin.tree_digest(root), baseline)
+                    finally:
+                        path.write_bytes(original)
+                    self.assertEqual(stage_plugin.tree_digest(root), baseline)
 
     def hostile_runtime_allowlists(
         self,
@@ -136,7 +110,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         alias_parent = root / "scripts" / "kb" / "alias-parent"
         alias_parent.mkdir()
         parent_alias = Path(
-            "scripts/kb/alias-parent/../approval_timeout_policy.py"
+            "scripts/kb/alias-parent/../sulde_paths.py"
         )
         symlink_parent = root / "scripts" / "kb" / "symlink-parent"
         try:
@@ -144,7 +118,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         except OSError as error:
             self.skipTest(f"parent symlink fixture unavailable: {error}")
         symlink_alias = Path(
-            "scripts/kb/symlink-parent/approval_timeout_policy.py"
+            "scripts/kb/symlink-parent/sulde_paths.py"
         )
         return {
             "exact_duplicate": (*original, original[0]),
@@ -163,71 +137,11 @@ class ReleaseInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sulde-release-hostile-") as name:
             root = Path(name) / "repo"
             root.mkdir()
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            tracked = root / "README.md"
-            tracked.write_text("tracked\n", encoding="utf-8")
-            subprocess.run(
-                ["git", "add", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
             self.write_required_sources(root)
-            guardian_state = sys.modules[
-                intent_guardian._workspace_tracked_tree_sha256.__module__
-            ]
 
             for label, hostile_inputs in self.hostile_runtime_allowlists(
                 root
             ).items():
-                with self.subTest(side="guardian", attack=label):
-                    with (
-                        mock.patch.object(
-                            guardian_state,
-                            "EXPLICIT_RELEASE_RUNTIME_INPUTS",
-                            hostile_inputs,
-                        ),
-                        mock.patch.object(
-                            guardian_state.os,
-                            "lstat",
-                            side_effect=AssertionError("os.lstat was touched"),
-                        ) as guardian_lstat,
-                        mock.patch.object(
-                            guardian_state.os,
-                            "readlink",
-                            side_effect=AssertionError("os.readlink was touched"),
-                        ) as guardian_readlink,
-                        mock.patch.object(
-                            guardian_state.subprocess,
-                            "run",
-                            side_effect=AssertionError("Git was touched"),
-                        ) as guardian_git,
-                        mock.patch.object(
-                            guardian_state.hashlib,
-                            "sha256",
-                            side_effect=AssertionError("SHA-256 was touched"),
-                        ) as guardian_hash,
-                    ):
-                        with self.assertRaisesRegex(
-                            intent_guardian.IntentGuardianError,
-                            "invalid explicit release runtime input allowlist",
-                        ):
-                            intent_guardian._workspace_tracked_tree_sha256(root)
-                    self.assertEqual(
-                        (
-                            guardian_lstat.call_count,
-                            guardian_readlink.call_count,
-                            guardian_git.call_count,
-                            guardian_hash.call_count,
-                        ),
-                        (0, 0, 0, 0),
-                    )
-
                 with self.subTest(side="stager", attack=label):
                     output = Path(name) / f"artifact-{label}"
                     with (
@@ -289,24 +203,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sulde-release-real-") as name:
             root = Path(name) / "repo"
             root.mkdir()
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            tracked = root / "README.md"
-            tracked.write_text("tracked\n", encoding="utf-8")
-            subprocess.run(
-                ["git", "add", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
             self.write_required_sources(root)
-            guardian_state = sys.modules[
-                intent_guardian._workspace_tracked_tree_sha256.__module__
-            ]
             attacks = self.hostile_runtime_allowlists(root)
 
             for label in (
@@ -315,18 +212,6 @@ class ReleaseInventoryTests(unittest.TestCase):
                 "parent_symlink_alias",
             ):
                 hostile_inputs = attacks[label]
-                with self.subTest(side="guardian", attack=label):
-                    with mock.patch.object(
-                        guardian_state,
-                        "EXPLICIT_RELEASE_RUNTIME_INPUTS",
-                        hostile_inputs,
-                    ):
-                        with self.assertRaisesRegex(
-                            intent_guardian.IntentGuardianError,
-                            "invalid explicit release runtime input allowlist",
-                        ):
-                            intent_guardian._workspace_tracked_tree_sha256(root)
-
                 with self.subTest(side="stager", attack=label):
                     output = Path(name) / f"real-artifact-{label}"
                     with mock.patch.object(
@@ -340,170 +225,6 @@ class ReleaseInventoryTests(unittest.TestCase):
                         ):
                             stage_plugin.stage_codex(root, output, "posix")
                     self.assertFalse(output.exists())
-
-    def test_authorization_digest_binds_consumed_tree_not_index_object_history(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sulde-release-binding-index-") as name:
-            root = Path(name)
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            tracked = root / "README.md"
-            second = root / "SECOND.md"
-            before = {
-                tracked: b"before left\n",
-                second: b"before right\n",
-            }
-            for path, content in before.items():
-                path.write_bytes(content)
-            subprocess.run(
-                ["git", "add", "README.md", "SECOND.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "user.name=Sulde Test",
-                    "-c",
-                    "user.email=sulde-test@example.invalid",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "base",
-                ],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            self.write_required_sources(root)
-
-            def blob_oid(content: bytes) -> str:
-                material = b"blob " + str(len(content)).encode("ascii") + b"\0" + content
-                return hashlib.sha1(material).hexdigest()
-
-            before_order = blob_oid(before[tracked]) < blob_oid(before[second])
-            for index in range(1_000):
-                reviewed = b"reviewed left " + str(index).encode("ascii") + b"\n"
-                reviewed_second = b"reviewed right " + str(index).encode("ascii") + b"\n"
-                if (blob_oid(reviewed) < blob_oid(reviewed_second)) != before_order:
-                    break
-            else:
-                self.fail("fixture did not reverse Git object-id ordering")
-            projected = intent_guardian._workspace_tracked_tree_sha256(
-                root,
-                overrides={
-                    tracked.resolve(): reviewed,
-                    second.resolve(): reviewed_second,
-                },
-            )
-            tracked.write_bytes(reviewed)
-            second.write_bytes(reviewed_second)
-            subprocess.run(
-                ["git", "add", "README.md", "SECOND.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            after_add = intent_guardian._workspace_tracked_tree_sha256(root)
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "user.name=Sulde Test",
-                    "-c",
-                    "user.email=sulde-test@example.invalid",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "reviewed",
-                ],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            after_commit = intent_guardian._workspace_tracked_tree_sha256(root)
-
-            self.assertEqual(projected, after_add)
-            self.assertEqual(projected, after_commit)
-
-            tracked.write_text("unreviewed drift\n", encoding="utf-8")
-            self.assertNotEqual(
-                projected,
-                intent_guardian._workspace_tracked_tree_sha256(root),
-            )
-            tracked.write_bytes(reviewed)
-            subprocess.run(
-                ["git", "update-index", "--chmod=+x", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            self.assertNotEqual(
-                projected,
-                intent_guardian._workspace_tracked_tree_sha256(root),
-            )
-
-            subprocess.run(
-                ["git", "update-index", "--chmod=-x", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            extra = root / "EXTRA.md"
-            extra.write_text("extra tracked path\n", encoding="utf-8")
-            subprocess.run(
-                ["git", "add", "EXTRA.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            self.assertNotEqual(
-                projected,
-                intent_guardian._workspace_tracked_tree_sha256(root),
-            )
-
-    def test_authorization_digest_rejects_nonzero_index_stage(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sulde-release-binding-stage-") as name:
-            root = Path(name)
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            tracked = root / "README.md"
-            tracked.write_text("tracked\n", encoding="utf-8")
-            blob = subprocess.run(
-                ["git", "hash-object", "-w", "README.md"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            ).stdout.strip()
-            subprocess.run(
-                ["git", "update-index", "--index-info"],
-                cwd=root,
-                input=f"100644 {blob} 1\tREADME.md\n",
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            self.write_required_sources(root)
-
-            with self.assertRaisesRegex(
-                intent_guardian.IntentGuardianError,
-                "unsafe path",
-            ):
-                intent_guardian._workspace_tracked_tree_sha256(root)
 
     def test_copy_rejects_a_tracked_symlink_even_when_it_stays_in_tree(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sulde-release-symlink-") as name:
@@ -571,31 +292,31 @@ class ReleaseInventoryTests(unittest.TestCase):
                 output / "plugins" / "sulde" / "runtime" / "scripts" / "kb"
             )
             for relative in stage_plugin.REQUIRED_RUNTIME_SOURCE_FILES:
-                staged_relative = relative.relative_to(Path("scripts/kb"))
-                self.assertTrue((runtime_modules / staged_relative).is_file())
+                self.assertTrue((runtime_modules.parent.parent / relative).is_file())
 
             imported = subprocess.run(
                 [
                     sys.executable,
+                    "-B",
                     "-c",
                     (
-                        "import command_template, decision_kernel, "
-                        "local_file_operations, approval_timeout_policy, "
-                        "native_decision_journal, operational_readiness, "
-                        "production_recovery, production_recovery_control, "
-                        "production_recovery_targets, sulde_paths, task_ownership; "
-                        "from intent_guardian_parts import native_grant, "
-                        "pre_execution_control, pre_execution_proof; "
-                        "assert approval_timeout_policy.REASSESS_AFTER_SECONDS == 300; "
+                        "import sys; sys.path.insert(0, '../..'); "
+                        "import command_template, guardian_advisory, "
+                        "legacy_ledger_inspect, local_file_operations, "
+                        "managed_advisory, operational_readiness, "
+                        "provider_events, sulde_paths, task_issues, "
+                        "task_issue_delivery, workspace_closeout; "
+                        "import sulde, sulde.hygiene.cli; "
                         "assert hasattr(command_template, 'literal_git_add_paths'); "
-                        "assert hasattr(decision_kernel, 'prepare_human_grant'); "
-                        "assert hasattr(native_grant, 'execute_native_grant_decision'); "
-                        "assert hasattr(pre_execution_control, 'finalize_pre_execution_probe'); "
-                        "assert hasattr(pre_execution_proof, 'observe_probe'); "
+                        "assert callable(operational_readiness.project); "
+                        "assert callable(provider_events.normalize_provider_events); "
+                        "assert callable(provider_events.extract_brief_summary); "
+                        "assert callable(legacy_ledger_inspect.inspect_summary); "
+                        "assert callable(legacy_ledger_inspect.export_redacted); "
+                        "assert callable(workspace_closeout.prepare); "
                         "import runpy; cli = runpy.run_path('intent-guardian.py'); "
-                        "assert callable(cli['prepare_pre_execution_probe']); "
-                        "assert callable(cli['finalize_pre_execution_probe']); "
-                        "assert hasattr(task_ownership, 'claim_critic_lane_batch')"
+                        "assert callable(cli['main']); "
+                        "assert isinstance(cli['RETIRED_ACTIONS'], frozenset)"
                     ),
                 ],
                 cwd=runtime_modules,

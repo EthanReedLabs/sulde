@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import venv
 import runpy
 
@@ -24,6 +25,134 @@ def _corpus_count() -> int:
 
 
 class StagePluginTests(unittest.TestCase):
+    def test_staged_status_summary_cold_refresh_and_read_only_warm_for_both_hosts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            for host in ("claude", "codex"):
+                with self.subTest(host=host):
+                    artifact, home = base / host, base / (host + "-home")
+                    built = subprocess.run([sys.executable, "-B", str(STAGER), "--target", host,
+                        "--output", str(artifact)], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=30)
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    runtime = artifact if host == "claude" else artifact / "plugins/sulde/runtime"
+                    self.assertEqual((runtime / "scripts/kb/event_summary.py").read_bytes(),
+                                     (ROOT / "scripts/kb/event_summary.py").read_bytes())
+                    home.mkdir()
+                    source = home / "notify-log.jsonl"
+                    source.write_bytes(b'{"ts":"2026-10-21T00:00:00Z"}\n{bad}\n')
+                    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "",
+                           "SULDE_HOME": str(base / "no-install"), "SULDE_RUNTIME_ROOT": str(runtime),
+                           "SULDE_KB_HOME": str(home), "SULDE_CLAUDE_PROJECTS_HOME": str(base / "no-projects")}
+                    for readonly in (False, True):
+                        before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+                        done = subprocess.run([sys.executable, "-B", str(runtime / "scripts/kb/sulde-status.py"),
+                            "--home", str(home), "--json", *(["--read-only"] if readonly else [])],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30)
+                        self.assertEqual(done.returncode, 1, done.stderr + done.stdout)
+                        value = json.loads(done.stdout)
+                        self.assertEqual(value["event_rows_total"], 2)
+                        self.assertEqual(value["event_invalid_rows"], 1)
+                        self.assertFalse(value["event_contract_healthy"])
+                        self.assertEqual(value["event_summary_cache_status"], "hit" if readonly else "full_rebuild")
+                        if readonly:
+                            self.assertEqual(value["event_summary_rows_replayed"], 0)
+                            self.assertEqual(before, {p: p.read_bytes() for p in home.rglob("*") if p.is_file()})
+                    self.assertEqual(list(artifact.rglob("*.pyc")), [])
+
+    def test_claude_declared_mcp_command_discovers_ingest_from_another_project(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            artifact = base / "claude plugin"
+            staged = subprocess.run([sys.executable, "-B", str(STAGER), "--target", "claude",
+                "--output", str(artifact)], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30)
+            self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+            descriptor = json.loads((artifact / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+            server = descriptor["mcpServers"]["sulde_kb"]
+            home = base / "shared kb"
+            venv.EnvBuilder(with_pip=False).create(home / "venv")
+            environment = {**os.environ, **server.get("env", {}),
+                "SULDE_HOME": str(base / "sulde"), "SULDE_KB_HOME": str(home),
+                "SULDE_LAUNCHER_HOME": "", "PYTHONPATH": "",
+                "PYTHONDONTWRITEBYTECODE": "1", "SULDE_MCP_OBSERVE_INITIALIZE": "0"}
+            with mock.patch.dict(os.environ, environment):
+                contract = runpy.run_path(str(artifact / "scripts/kb/launcher_contract.py"))
+                contract["install_launchers"](home, artifact, interpreter_home=home,
+                    data_home=home, environment=environment)
+            project = base / "unrelated project"
+            project.mkdir()
+            command = [part.replace("${CLAUDE_PLUGIN_ROOT}", str(artifact))
+                       for part in [server["command"], *server.get("args", [])]]
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            ]
+            done = subprocess.run(command, cwd=project,
+                input="".join(json.dumps(row) + "\n" for row in requests),
+                env=environment,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            responses = [json.loads(line) for line in done.stdout.splitlines()]
+            self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "sulde-kb")
+            self.assertIn("kb_ingest", [tool["name"] for tool in responses[1]["result"]["tools"]])
+            self.assertFalse((home / "kb.db").exists())
+            self.assertEqual(list(project.iterdir()), [])
+
+    def test_kb_ingest_contract_and_discovery_are_distributed_for_both_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for target in ("codex", "claude"):
+                with self.subTest(target=target):
+                    artifact = Path(directory) / target
+                    staged = subprocess.run([sys.executable, "-B", str(STAGER), "--target", target,
+                        "--output", str(artifact)], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=30)
+                    self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+                    runtime = artifact / "plugins/sulde/runtime" if target == "codex" else artifact
+                    for relative in ("tools/kb-index/ingest_contract.py", "tools/kb-index/build.py",
+                                     "tools/kb-mcp/server.py", "docs/kb-independent-data/CONTRACT.md",
+                                     "skills/sediment/SKILL.md"):
+                        self.assertEqual((runtime / relative).read_bytes(), (ROOT / relative).read_bytes())
+                    requests = [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                         "params": {"name": "kb_ingest", "arguments": {"documents": []}}},
+                    ]
+                    done = subprocess.run([sys.executable, "-S", "-B", str(runtime / "scripts/kb/kb-mcp"),
+                        "--engineering-python", sys.executable],
+                        input="".join(json.dumps(row) + "\n" for row in requests),
+                        env={**os.environ, "SULDE_KB_HOME": str(Path(directory) / "absent-kb")},
+                        cwd=Path(directory), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    responses = [json.loads(line) for line in done.stdout.splitlines()]
+                    tool = next(item for item in responses[1]["result"]["tools"] if item["name"] == "kb_ingest")
+                    self.assertFalse(tool["annotations"]["readOnlyHint"])
+                    rejected = responses[2]["result"]
+                    self.assertTrue(rejected["isError"])
+                    self.assertEqual(json.loads(rejected["content"][0]["text"])["commit_status"], "not_started")
+                    self.assertFalse((Path(directory) / "absent-kb").exists())
+
+    def test_report_evidence_guide_is_distributed_for_both_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for target in ("codex", "claude"):
+                with self.subTest(target=target):
+                    artifact = Path(directory) / target
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(STAGER), "--target", target,
+                         "--output", str(artifact)], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    runtime = artifact / "plugins/sulde/runtime" if target == "codex" else artifact
+                    # These controls establish valid staging before testing the missing guide.
+                    for relative in ("spec/task-authoring.md", "spec/task-closeout.md",
+                                     "scripts/kb/report_evidence.py", "spec/report-evidence.md"):
+                        self.assertTrue((runtime / relative).is_file(), relative)
+                        self.assertEqual((runtime / relative).read_bytes(), (ROOT / relative).read_bytes())
+
     def test_claude_release_excludes_only_private_publishing_inputs(self) -> None:
         select = runpy.run_path(str(STAGER))["is_claude_release_path"]
         excluded = (
@@ -54,17 +183,145 @@ class StagePluginTests(unittest.TestCase):
     def assert_distributed_task_inputs(self, runtime: Path) -> None:
         paths = (
             "spec/task-authoring.md", "spec/task-contract.md",
+            "spec/engineering-integration.md", "scripts/kb/engineering_contract.py",
+            "scripts/kb/engineering_entry.py", "scripts/kb/execution_method.py",
+            "scripts/kb/requirement_evidence.py", "scripts/kb/task_closeout.py", "scripts/kb/verification_plan.py",
+            "scripts/kb/requirement_projection.py", "scripts/kb/sealed_projection.py", "scripts/kb/sealed_projection_driver.py",
+            "scripts/kb/task_context.py", "scripts/kb/prediction_checkpoint.py", "scripts/kb/runtime_adapters.py",
+            "spec/requirement-evidence.md", "spec/task-closeout.md", "spec/verification-plan.md",
+            "spec/task-context.md", "spec/prediction-checkpoint.md", "spec/execution-assistance.md",
+            "scripts/kb/execution_assistance.py",
+            "scripts/kb/reuse_advice.py", "scripts/kb/reuse_cache.py", "spec/proactive-reuse.md",
+            "scripts/kb/reuse_languages.py", "hooks/reuse-requirements.txt",
+            "hooks/run_hook.py", "hooks/hooks.json",
+            "scripts/kb/engineering_maintenance_policy.py",
             "template/_project/docs-hub/00_shared-rules/task-brief.md.template",
+            "scripts/kb/configure-global.py", "templates/global/claude-rules.md",
+            "templates/global/codex-agents-rules.md",
             "docs/kb-retrieval-contract.md",
+            "docs/guardian-advisory.md",
+            "scripts/kb/provider_events.py",
         )
         for relative in paths:
             with self.subTest(distributed_input=relative):
                 self.assertEqual((runtime / relative).read_bytes(), (ROOT / relative).read_bytes())
+        with tempfile.TemporaryDirectory(prefix="staged-reuse-") as directory:
+            project = Path(directory).resolve()
+            (project / "BasePage.py").write_text("class BasePage:\n    pass\n")
+            payload = {"client": "fixture", "session_id": "stage", "cwd": str(project),
+                       "call_id": "write", "tool_name": "Write", "tool_input": {"file_path": "Page.py"}}
+            observed = subprocess.run([sys.executable, "-S", "-B", str(runtime / "hooks/pre_tool_use.py")],
+                input=json.dumps(payload), cwd=project, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                env={**os.environ, "PYTHONPATH": "", "SULDE_HOME": str(project / "product"),
+                     "SULDE_KB_HOME": str(project / "kb"), "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            context = json.loads(observed.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn('"BasePage.py":', context)
+            self.assertNotIn("permissionDecision", observed.stdout)
+            # Exercise the distributed launcher, not just the underlying Hook.
+            launched = subprocess.run([sys.executable, "-B", str(runtime / "hooks/run_hook.py"), "pre_tool_use.py"],
+                input=json.dumps({**payload, "session_id": "declared-launcher"}),
+                cwd=project, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                env={**os.environ, "SULDE_HOME": str(project / "product"),
+                     "SULDE_KB_HOME": str(project / "kb"), "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(launched.returncode, 0, launched.stderr)
+            self.assertIn('"BasePage.py":', json.loads(launched.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertNotIn("permissionDecision", launched.stdout)
+            (project / "Shared.java").write_text("class Shared { String normalize(String value) { return value; } }\n")
+            (project / "Page.java").write_text("class Page { String render(String value) { return normalize(value); } }\n")
+            payload["tool_input"] = {"file_path": "Page.java"}
+            payload["call_id"] = "java-fallback"
+            fallback = subprocess.run([sys.executable, "-S", "-B", str(runtime / "hooks/pre_tool_use.py")],
+                input=json.dumps(payload), cwd=project, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                env={**os.environ, "PYTHONPATH": "", "SULDE_HOME": str(project / "fallback"),
+                     "SULDE_KB_HOME": str(project / "kb"), "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertIn("parser_unavailable", fallback.stdout)
+            self.assertNotIn("permissionDecision", fallback.stdout)
+            if os.environ.get("SULDE_REQUIRE_REUSE_PARSERS") == "1":
+                payload["call_id"] = "java-syntax"
+                parsed = subprocess.run([sys.executable, "-B", str(runtime / "hooks/pre_tool_use.py")],
+                    input=json.dumps(payload), cwd=project, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                    env={**os.environ, "SULDE_HOME": str(project / "syntax"),
+                         "SULDE_KB_HOME": str(project / "kb"), "PYTHONDONTWRITEBYTECODE": "1"})
+                self.assertEqual(parsed.returncode, 0, parsed.stderr)
+                context = json.loads(parsed.stdout)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn('"Shared.java":', context)
+                self.assertIn("语法位置", context)
+                self.assertNotIn("降级", context)
+                self.assertNotIn("permissionDecision", parsed.stdout)
+        claude = (runtime / ".claude-plugin/plugin.json").is_file()
+        plugin = runtime if claude else runtime.parent
+        skills = ("dispatch-task", "intent-guardian", "dev/code-review") if claude else ("dispatch-task", "intent-guardian")
+        for skill in skills:
+            relative = Path("skills") / skill / "SKILL.md"
+            with self.subTest(distributed_skill=skill):
+                self.assertEqual((plugin / relative).read_bytes(), (ROOT / relative).read_bytes())
         spec = runtime / "spec/task-authoring.md"
         for relative in re.findall(r"\]\(([^)]+)\)", spec.read_text(encoding="utf-8")):
             target = (spec.parent / relative).resolve()
             self.assertTrue(target.is_relative_to(runtime.resolve()))
             self.assertTrue(target.is_file())
+        # Fresh candidate process; no source-tree imports, packages or user's KB.
+        result = subprocess.run(
+            [sys.executable, "-S", "-B", str(runtime / "scripts/kb/engineering_entry.py"), "query", "describe"],
+            cwd=runtime, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            env={**os.environ, "PYTHONPATH": "", "SULDE_KB_HOME": str(runtime / "absent-kb")},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        capabilities = json.loads(result.stdout)
+        self.assertEqual(capabilities["payload"]["operations"]["query"]["describe"], "available")
+        self.assertEqual(capabilities["payload"]["operations"]["query"]["context"], "available")
+        self.assertFalse((runtime / "absent-kb").exists())
+        maintenance = subprocess.run(
+            [sys.executable, "-S", "-B", str(runtime / "scripts/kb/engineering_maintenance_policy.py"), "status"],
+            cwd=runtime, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            env={**os.environ, "PYTHONPATH": "", "SULDE_HOME": str(runtime / "absent-home"),
+                 "SULDE_KB_HOME": str(runtime / "absent-kb")})
+        self.assertEqual(maintenance.returncode, 0, maintenance.stderr)
+        self.assertEqual(json.loads(maintenance.stdout)["status"], "not_configured")
+        self.assertFalse((runtime / "absent-kb").exists())
+        self.assertFalse((runtime / "absent-home").exists())
+        # The installed router must resolve the staged spec, independently of KB.
+        global_guidance = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest",
+             "tests.test_configure_global_cli.ConfigureGlobalCliTest.test_task_guidance_uses_template_source_without_knowledge_and_preserves_user_rules",
+             "tests.test_configure_global_recovery"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            env={**os.environ, "SULDE_PLUGIN_UNDER_TEST": str(runtime), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(global_guidance.returncode, 0, global_guidance.stdout + global_guidance.stderr)
+        producer_chain = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest",
+             "tests.test_engineering_phase2.Project.test_actual_producer_reader_closeout",
+             "tests.test_engineering_phase2.Project.test_actual_mcp_protocol_and_same_producer_without_kb",
+             "tests.test_sealed_projection.ProjectionUnitTests",
+             "tests.test_read_set_limits",
+             "tests.test_d07_case_pages.CasePageDeliveryTests.test_large_actual_v3_cli_to_cli_and_mcp_closeout"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            env={**os.environ, "SULDE_ENGINEERING_SOURCE_ROOT": str(runtime), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(producer_chain.returncode, 0, producer_chain.stdout + producer_chain.stderr)
+        # Reuse the established control-root/brief fixture with the CANDIDATE
+        # runtime selected before any imports. Fake provider proves delivery only.
+        delivery = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest",
+             "tests.test_guardian_s2_runtime.RuntimeConsumerTests.test_project_evidence_in_old_brief_reaches_stdin_without_new_fields"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            env={**os.environ, "SULDE_R3_SOURCE_ROOT": str(runtime), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(delivery.returncode, 0, delivery.stdout + delivery.stderr)
+        adapter = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest",
+             "tests.test_runtime_adapters.RuntimeAdapterTests.test_real_runner_success_bound_namespace_usage_and_v2",
+             "tests.test_engineering_integration.IntegrationTests.test_actual_mcp_context_without_graph_or_kb",
+             "tests.test_engineering_assembly.AssemblyEntryTests.test_cli_and_persistent_mcp_share_local_identity_and_assembled_plan",
+             "tests.test_engineering_assembly.AssemblyEntryTests.test_actual_managed_pull_uses_same_entry_and_leaves_business_result_alone",
+             "tests.test_d08_protocol_closure"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            env={**os.environ, "SULDE_ENGINEERING_SOURCE_ROOT": str(runtime), "SULDE_R3_SOURCE_ROOT": str(runtime),
+                 "SULDE_D08_SOURCE_ROOT": str(runtime), "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(adapter.returncode, 0, adapter.stdout + adapter.stderr)
 
     def test_required_runtime_source_inventory_is_exact_and_unique(self) -> None:
         module = runpy.run_path(str(STAGER))
@@ -72,28 +329,52 @@ class StagePluginTests(unittest.TestCase):
         self.assertEqual(
             required,
             (
-                Path("scripts/kb/approval_timeout_policy.py"),
+                Path("scripts/kb/task_issues.py"),
+                Path("scripts/kb/task_issue_delivery.py"),
+                Path("scripts/kb/codex_tool_results.py"),
+                Path("spec/runtime-issues.md"),
+                Path("scripts/kb/reuse_advice.py"),
+                Path("scripts/kb/reuse_cache.py"),
+                Path("scripts/kb/reuse_languages.py"),
+                Path("hooks/reuse-requirements.txt"),
+                Path("spec/proactive-reuse.md"),
                 Path("scripts/kb/codex_cli_contract.py"),
-                Path("scripts/kb/decision_kernel.py"),
                 Path("scripts/kb/local_file_operations.py"),
-                Path("scripts/kb/native_decision_journal.py"),
-                Path("scripts/kb/intent_guardian_parts/figma_read_recovery.py"),
-                Path("scripts/kb/intent_guardian_parts/intervention_control.py"),
-                Path("scripts/kb/intent_guardian_parts/native_grant.py"),
-                Path("scripts/kb/intent_guardian_parts/orchestrator_resources.py"),
-                Path("scripts/kb/intent_guardian_parts/pre_execution_control.py"),
-                Path("scripts/kb/intent_guardian_parts/pre_execution_proof.py"),
-                Path("scripts/kb/intent_guardian_parts/session_workspace.py"),
                 Path("scripts/kb/operational_readiness.py"),
-                Path("scripts/kb/production_recovery.py"),
-                Path("scripts/kb/production_recovery_readiness.py"),
-                Path("scripts/kb/production-recovery.py"),
-                Path("scripts/kb/production_recovery_control.py"),
-                Path("scripts/kb/production_recovery_targets.py"),
+                Path("scripts/kb/provider_events.py"),
+                Path("scripts/kb/legacy_ledger_inspect.py"),
+                Path("scripts/kb/ssh_readonly.py"),
+                Path("scripts/kb/interception_scope.py"),
+                Path("scripts/kb/guardian_advisory.py"),
+                Path("scripts/kb/managed_advisory.py"),
+                Path("hooks/git-precommit/advisory_runner.py"),
+                Path("docs/guardian-advisory.md"),
                 Path("scripts/kb/sulde_paths.py"),
                 Path("scripts/kb/sulde-statusline.py"),
                 Path("scripts/kb/sulde_status_snapshot.py"),
-                Path("scripts/kb/task_ownership.py"),
+                Path("scripts/kb/windows_secure_store.py"),
+                Path("scripts/kb/windows_scheduler_admission.py"),
+                Path("scripts/kb/windows_test_isolation.py"),
+                Path("scripts/kb/windows_agent_contract.py"),
+                Path("scripts/kb/windows_agent_output.py"),
+                Path("scripts/kb/windows_agent_control.py"),
+                Path("sulde/loader.py"),
+                Path("sulde/platform/__init__.py"),
+                Path("sulde/platform/file_lock.py"),
+                Path("sulde/platform/runtime.py"),
+                Path("sulde/platform/process.py"),
+                Path("sulde/storage/__init__.py"),
+                Path("sulde/storage/routing.py"),
+                Path("sulde/advisory/__init__.py"),
+                Path("sulde/advisory/interception.py"),
+                Path("sulde/advisory/guardian.py"),
+                Path("sulde/advisory/legacy_ledger.py"),
+                Path("sulde/advisory/provider_events.py"),
+                Path("sulde/advisory/managed_advisory.py"),
+                Path("sulde/advisory/cli.py"),
+                Path("sulde/cli/__init__.py"),
+                Path("sulde/cli/status.py"),
+                Path("scripts/kb/sulde-hygiene"),
             ),
         )
         self.assertEqual(len(required), len(set(required)))
@@ -166,7 +447,7 @@ class StagePluginTests(unittest.TestCase):
 
         self.assertEqual(
             locations(),
-            [("scripts/kb/codex_cli_contract.py", "codex-cli 0.160.0")],
+            [("scripts/kb/codex_cli_contract.py", "codex-cli 0.177.4")],
         )
         self.assertEqual(
             locations(
@@ -179,7 +460,7 @@ class StagePluginTests(unittest.TestCase):
             ),
             [
                 ("integrations/codex/copied-contract.toml", "codex-cli 0.153.4"),
-                ("scripts/kb/codex_cli_contract.py", "codex-cli 0.160.0"),
+                ("scripts/kb/codex_cli_contract.py", "codex-cli 0.177.4"),
             ],
         )
 
@@ -221,7 +502,7 @@ class StagePluginTests(unittest.TestCase):
                 digest(runtime)
 
     def assert_no_developer_paths(self, root: Path) -> None:
-        forbidden = "/Users/eric/ClaudePlugin/sulde-cc-pro"
+        forbidden = str(ROOT.resolve())
         offenders: list[str] = []
         for path in root.rglob("*"):
             if not path.is_file():
@@ -340,17 +621,20 @@ class StagePluginTests(unittest.TestCase):
             self.assertTrue((claude / "scripts" / "kb" / "agent-runtime.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "execution_backend.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "event_projection_cache.py").is_file())
+            self.assertTrue((claude / "scripts" / "kb" / "event_summary.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "sulde-statusline.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "sulde_status_snapshot.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "observation_privacy.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "managed_process_wrapper.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "terminal_invariants.py").is_file())
-            self.assertTrue((claude / "scripts" / "kb" / "correction_intervention.py").is_file())
-            self.assertTrue((claude / "scripts" / "kb" / "approval_invariant.py").is_file())
+            self.assertTrue((claude / "scripts" / "kb" / "provider_events.py").is_file())
+            self.assertTrue((claude / "scripts" / "kb" / "legacy_ledger_inspect.py").is_file())
+            self.assertTrue((claude / "scripts" / "kb" / "managed_advisory.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "intent-guardian.py").is_file())
+            self.assertTrue((claude / "scripts" / "kb" / "sulde-hygiene").is_file())
+            self.assertTrue((claude / "sulde" / "__init__.py").is_file())
+            self.assertTrue((claude / "sulde" / "hygiene" / "cli.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "host_capabilities.py").is_file())
-            self.assertTrue((claude / "scripts" / "kb" / "session_continuity.py").is_file())
-            self.assertTrue((claude / "scripts" / "kb" / "intervention.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "sedimentation_schema.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "lint-sedimentation.py").is_file())
             self.assertTrue((claude / "scripts" / "kb" / "sedimentation-eval.py").is_file())
@@ -362,6 +646,7 @@ class StagePluginTests(unittest.TestCase):
             self.assertTrue((claude / "tools" / "kb-index" / "search_contract.py").is_file())
             self.assertTrue((claude / "docs" / "dual-runtime-contract.md").is_file())
             self.assertTrue((claude / "docs" / "intent-guardian.md").is_file())
+            self.assertTrue((claude / "docs" / "hygiene-engine.md").is_file())
             claude_hooks = json.loads((claude / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
             self.assertIn("PostToolUseFailure", claude_hooks)
             self.assertIn("Stop", claude_hooks)
@@ -393,6 +678,7 @@ class StagePluginTests(unittest.TestCase):
             self.assert_python_syntax((
                 claude / "scripts" / "kb" / "kb-index",
                 claude / "scripts" / "kb" / "kb-mcp",
+                claude / "scripts" / "kb" / "sulde-hygiene",
             ))
 
     def test_stages_self_contained_codex_windows_artifact(self) -> None:
@@ -508,7 +794,7 @@ class StagePluginTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(imported.returncode, 0, imported.stderr)
-            self.assertEqual(imported.stdout.strip(), "codex-cli 0.160.0")
+            self.assertEqual(imported.stdout.strip(), "codex-cli 0.177.4")
             mcp_manifest = json.loads(
                 (plugin / ".mcp.json").read_text(encoding="utf-8")
             )["mcpServers"]["sulde_kb"]
@@ -552,16 +838,16 @@ class StagePluginTests(unittest.TestCase):
                     / "runtime"
                     / "scripts"
                     / "kb"
-                    / "correction_intervention.py"
+                    / "legacy_ledger_inspect.py"
                 ).is_file()
             )
             self.assertTrue(
                 (
                     plugin
                     / "runtime"
-                    / "scripts"
-                    / "kb"
-                    / "approval_invariant.py"
+                    / "sulde"
+                    / "hygiene"
+                    / "cli.py"
                 ).is_file()
             )
             self.assertTrue(
@@ -572,6 +858,9 @@ class StagePluginTests(unittest.TestCase):
             )
             self.assertTrue(
                 (plugin / "runtime" / "scripts" / "kb" / "event_observer.py").is_file()
+            )
+            self.assertTrue(
+                (plugin / "runtime" / "scripts" / "kb" / "event_summary.py").is_file()
             )
             self.assertTrue(
                 (
@@ -595,10 +884,13 @@ class StagePluginTests(unittest.TestCase):
                 (plugin / "runtime" / "scripts" / "kb" / "intent-guardian.py").is_file()
             )
             self.assertTrue(
-                (plugin / "runtime" / "scripts" / "kb" / "session_continuity.py").is_file()
+                (plugin / "runtime" / "scripts" / "kb" / "sulde-hygiene").is_file()
             )
             self.assertTrue(
-                (plugin / "runtime" / "scripts" / "kb" / "intervention.py").is_file()
+                (plugin / "runtime" / "scripts" / "kb" / "provider_events.py").is_file()
+            )
+            self.assertTrue(
+                (plugin / "runtime" / "scripts" / "kb" / "managed_advisory.py").is_file()
             )
             self.assertTrue(
                 (plugin / "runtime" / "scripts" / "kb" / "human_control.py").is_file()
@@ -617,6 +909,9 @@ class StagePluginTests(unittest.TestCase):
             )
             self.assertTrue(
                 (plugin / "runtime" / "docs" / "intent-guardian.md").is_file()
+            )
+            self.assertTrue(
+                (plugin / "runtime" / "docs" / "hygiene-engine.md").is_file()
             )
             self.assertTrue(
                 (plugin / "runtime" / "docs" / "event-observability.md").is_file()
@@ -681,7 +976,7 @@ class StagePluginTests(unittest.TestCase):
             for skill in ("dispatch-task", "intent-guardian", "kb-search", "memory-distill", "sediment"):
                 self.assertTrue((plugin / "skills" / skill / "SKILL.md").is_file())
             self.assertNotIn(
-                "/Users/",
+                '/Us' 'ers/',
                 (plugin / "scripts" / "session-start.py").read_text(
                     encoding="utf-8"
                 ),
@@ -751,10 +1046,10 @@ class StagePluginTests(unittest.TestCase):
                 self.assertIn("hookSpecificOutput", output)
                 if script.name == "session-start.py":
                     context = output["hookSpecificOutput"]["additionalContext"]
-                    status_line = context.splitlines()[0]
-                    self.assertIn("状态快照待刷新", status_line)
-                    self.assertNotIn("状态脚本无输出", status_line)
-                    self.assertNotIn("\ufffd", status_line)
+                    self.assertTrue(context.startswith("[Sulde 主动确认协议 / advisory-v1]"))
+                    self.assertIn("状态快照待刷新", context)
+                    self.assertNotIn("状态脚本无输出", context)
+                    self.assertNotIn("\ufffd", context)
 
     def test_staged_codex_mcp_completes_initialize_handshake(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -792,16 +1087,28 @@ class StagePluginTests(unittest.TestCase):
                 }
             )
             plugin = codex / "plugins" / "sulde"
-            stable_launcher = home / "bin" / "sulde-kb-mcp"
-            stable_launcher.parent.mkdir()
-            packaged_server = plugin / "runtime" / "tools" / "kb-mcp" / "server.py"
-            stable_launcher.write_text(
-                "#!/usr/bin/env python3\n"
-                "import os, sys\n"
-                f"os.execv(sys.executable, [sys.executable, {str(packaged_server)!r}, *sys.argv[1:]])\n",
-                encoding="utf-8",
-            )
-            stable_launcher.chmod(0o755)
+            if os.name == "nt":
+                environment.update({"SULDE_LAUNCHER_HOME": "", "CODEX_HOME": str(temp / "codex-home"),
+                                    "PYTHONPATH": "", "SULDE_MCP_OBSERVE_INITIALIZE": "0"})
+                environment.pop("SULDE_KB_MCP", None)
+                installed = subprocess.run(
+                    [sys.executable, "-B", str(plugin / "runtime" / "scripts" / "kb" / "launcher_contract.py"),
+                     "install", "--home", str(home), "--interpreter-home", str(home),
+                     "--data-home", str(home), "--source-root", str(plugin / "runtime")],
+                    env=environment, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=60, check=False)
+                self.assertEqual(installed.returncode, 0, installed.stderr)
+            else:
+                stable_launcher = home / "bin" / "sulde-kb-mcp"
+                stable_launcher.parent.mkdir()
+                packaged_server = plugin / "runtime" / "tools" / "kb-mcp" / "server.py"
+                stable_launcher.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    f"os.execv(sys.executable, [sys.executable, {str(packaged_server)!r}, *sys.argv[1:]])\n",
+                    encoding="utf-8",
+                )
+                stable_launcher.chmod(0o755)
             route = json.loads(
                 (plugin / ".mcp.json").read_text(encoding="utf-8")
             )["mcpServers"]["sulde_kb"]
@@ -958,9 +1265,10 @@ class StagePluginTests(unittest.TestCase):
             project.mkdir()
             (project / ".git").mkdir()
             contract = temp / "intent.json"
-            created = subprocess.run(
+            retired = subprocess.run(
                 [
                     sys.executable,
+                    "-B",
                     str(runtime / "scripts" / "kb" / "intent-guardian.py"),
                     "create",
                     "--intent-id",
@@ -982,7 +1290,55 @@ class StagePluginTests(unittest.TestCase):
                 errors="replace",
                 check=False,
             )
-            self.assertEqual(created.returncode, 0, created.stderr)
+            self.assertEqual(retired.returncode, 2, retired.stderr)
+            self.assertIn("advisory-v1", retired.stderr)
+            self.assertIn("legacy-inspect", retired.stderr)
+            self.assertFalse(contract.exists())
+
+            kb_home = temp / "kb-home"
+            inspected = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(runtime / "scripts" / "kb" / "intent-guardian.py"),
+                    "legacy-inspect",
+                    "--home",
+                    str(kb_home),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            inspect_payload = json.loads(inspected.stdout)
+            self.assertEqual(inspect_payload["schema"], "sulde-legacy-ledger-inspect-v1")
+            self.assertEqual(inspect_payload["mode"], "read_only_offline")
+
+            doctor = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(runtime / "scripts" / "kb" / "intent-guardian.py"),
+                    "doctor",
+                    "--home",
+                    str(kb_home),
+                    "--workspace",
+                    str(project),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(doctor.returncode, 0, doctor.stderr)
+            doctor_payload = json.loads(doctor.stdout)
+            self.assertEqual(doctor_payload["schema"], "sulde-advisory-doctor-v1")
+            self.assertEqual(doctor_payload["supervision_mode"], "advisory-v1")
+
             environment = os.environ.copy()
             environment.pop("SULDE_GUARDIAN_STREAM_OWNER", None)
             modules = temp / "modules"
@@ -993,8 +1349,7 @@ class StagePluginTests(unittest.TestCase):
             )
             environment.update(
                 {
-                    "SULDE_INTENT_CONTRACT": str(contract),
-                    "SULDE_KB_HOME": str(temp / "kb-home"),
+                    "SULDE_KB_HOME": str(kb_home),
                     "SULDE_TEST_MODE": "1",
                     "PYTHONPATH": str(modules),
                 }
@@ -1054,10 +1409,10 @@ class StagePluginTests(unittest.TestCase):
                 )
                 output = json.loads(invoked.stdout.strip())
                 decision = output["hookSpecificOutput"]
-                self.assertEqual(decision["permissionDecision"], "deny")
-                self.assertIn("blocked this action", decision["permissionDecisionReason"])
-                self.assertNotIn("event_fingerprint=", decision["permissionDecisionReason"])
-                self.assertNotIn("批准事件", decision["permissionDecisionReason"])
+                self.assertEqual(set(decision), {"hookEventName", "additionalContext"})
+                self.assertIn("风险", decision["additionalContext"])
+                self.assertNotIn("event_fingerprint=", decision["additionalContext"])
+                self.assertNotIn("批准事件", decision["additionalContext"])
             self.assertEqual(list(runtime.rglob("*.pyc")), [])
             self.assertEqual(list(runtime.rglob("__pycache__")), [])
 

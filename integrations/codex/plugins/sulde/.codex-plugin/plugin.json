@@ -1,34 +1,37 @@
 {
-  "name": "sulde",
-  "version": "0.2.5+codex.20261007132614-423ac8f6e0",
-  "description": "Self-contained Codex host for Sulde intent supervision, knowledge, memory and constrained L2/L3/L4 lifecycle automation.",
   "author": {
-    "name": "eric.gao.tech",
-    "email": "eric.gao.tech@gmail.com"
+    "email": "noreply@example.com",
+    "name": "EthanReedLabs"
   },
+  "description": "Codex adapter for Sulde, a host-independent, protocol-driven Agent Harness for knowledge, memory, orchestration, execution and verification.",
   "homepage": "https://github.com/EthanReedLabs/sulde",
-  "repository": "https://github.com/EthanReedLabs/sulde",
-  "license": "MIT",
-  "keywords": [
-    "knowledge-base",
-    "memory",
-    "context-injection",
-    "codex"
-  ],
-  "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "Sulde",
-    "shortDescription": "Guard intent and recall Sulde knowledge in every Codex turn.",
-    "longDescription": "Maintains a shared intent contract, supervises observable Skill/MCP/tool actions, shows Sulde health, recalls relevant knowledge and memory, and ships the self-contained runtime used by constrained L2/L3/L4 lifecycle automation.",
-    "developerName": "eric.gao.tech",
-    "category": "Engineering",
     "capabilities": [
       "Interactive",
       "Read",
       "Write"
     ],
+    "category": "Engineering",
     "defaultPrompt": [
       "Guard my intent and recall relevant Sulde knowledge for this task."
-    ]
-  }
+    ],
+    "developerName": "EthanReedLabs",
+    "displayName": "Sulde",
+    "longDescription": "Maintains a shared intent contract, supervises observable Skill/MCP/tool actions, shows Sulde health, recalls relevant knowledge and memory, and ships the self-contained runtime used by constrained L2/L3/L4 lifecycle automation.",
+    "shortDescription": "Guard intent and recall Sulde knowledge in every Codex turn."
+  },
+  "keywords": [
+    "agent-harness",
+    "cli",
+    "mcp",
+    "knowledge-base",
+    "memory",
+    "context-injection",
+    "codex"
+  ],
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "name": "sulde",
+  "repository": "https://github.com/EthanReedLabs/sulde",
+  "version": "0.13.7+codex.20261225173000-v0137-b18-noise-speed"
 }

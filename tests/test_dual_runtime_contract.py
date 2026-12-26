@@ -13,6 +13,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from tests.windows_task_fixture import authority as runner_authority, copy_helpers, JOBS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,17 +57,19 @@ class DualRuntimeContractTests(unittest.TestCase):
             "plugin_tree_sha256": "b" * 64,
             "runtime_tree_sha256": digest,
             "generation": generation,
-            "artifact": "C:/sealed/artifact",
-            "installed_plugin": "C:/sealed/plugin",
-            "runtime_root": "C:/sealed/plugin/runtime",
-            "managed_labels": ["Sulde-Codex-Harvest", "Sulde-Daily-Distill"],
-            "scheduler_runner": "C:/kb/bin/sulde-windows-task.py",
+            "artifact": 'C' ':/sealed/artifact',
+            "installed_plugin": 'C' ':/sealed/plugin',
+            "runtime_root": 'C' ':/sealed/plugin/runtime',
+            "managed_labels": list(JOBS),
+            "scheduler_runner": 'C' ':/kb/bin/sulde-windows-task.py',
             "scheduler_runner_sha256": "c" * 64,
+            "native_runtime_authority": {},
+            "native_runtime_authority_sha256": "1" * 64,
         }
         launcher = {
             "schema": "sulde-launcher-install-v1",
             "schema_version": 1,
-            "spec_version": 8,
+            "spec_version": 14,
             "provider": "codex",
             "platform": "windows",
             "generated_at": "2026-08-20T00:00:00+00:00",
@@ -74,10 +77,11 @@ class DualRuntimeContractTests(unittest.TestCase):
             "runtime_sha256": "d" * 64,
             "runtime_tree_sha256": digest,
             "generation": generation,
-            "interpreter": "C:/kb/.venv/Scripts/python.exe",
+            "interpreter": 'C' ':/kb/.venv/Scripts/python.exe',
             "interpreter_sha256": "e" * 64,
-            "interpreter_prefix": "C:/kb/.venv/Scripts/python.exe",
+            "interpreter_prefix": 'C' ':/kb/.venv/Scripts/python.exe',
             "codex_hook_surface_sha256": "f" * 64,
+            "codex_hook_file_sha256": {"hooks/hooks.json": "a" * 64},
             "command_effects_sha256": "1" * 64,
             "launchers": {},
             "scheduler_runner": deployment["scheduler_runner"],
@@ -307,10 +311,11 @@ class DualRuntimeContractTests(unittest.TestCase):
 
     def test_windows_scheduler_rejects_noncanonical_actions_before_child_runs(self) -> None:
         with tempfile.TemporaryDirectory() as directory_name:
-            root = Path(directory_name)
+            root = Path(directory_name).resolve()
             runtime = root / "plugin/runtime"
             scripts = runtime / "scripts/kb"
             scripts.mkdir(parents=True)
+            copy_helpers(scripts)
             child_runs = root / "child-runs.txt"
             (scripts / "codex-harvest.py").write_text(
                 "import json, os\n"
@@ -352,6 +357,8 @@ class DualRuntimeContractTests(unittest.TestCase):
             shutil.copy2(SCRIPT_DIR / "windows-task.py", stable_runner)
             runner_sha256 = module["sha256_file"](stable_runner)
             provider_executable = root / "Codex.exe"
+            provider_executable.write_bytes(b"sealed non-executing provider fixture")
+            native = runner_authority(runtime.resolve(), generation, provider_executable.resolve())
 
             def canonical_action(job: str) -> str:
                 return (
@@ -367,8 +374,8 @@ class DualRuntimeContractTests(unittest.TestCase):
                 "provider": "codex",
                 "platform": "windows",
                 "artifact_platform": "windows",
-                "status": "installed_degraded",
-                "operational_ready": False,
+                "status": "generation_verified",
+                "operational_ready": True,
                 "plugin_version": "1.2.3+fixture",
                 "plugin_tree_sha256": "b" * 64,
                 "runtime_root": str(runtime.resolve()),
@@ -376,15 +383,17 @@ class DualRuntimeContractTests(unittest.TestCase):
                 "generation": generation,
                 "artifact": str((root / "artifact").resolve()),
                 "installed_plugin": str(runtime.parent.resolve()),
-                "managed_labels": ["Sulde-Codex-Harvest", "Sulde-Daily-Distill"],
+                "managed_labels": list(JOBS),
                 "scheduler_runner": str(stable_runner.resolve()),
                 "scheduler_runner_sha256": runner_sha256,
+                "native_runtime_authority": native,
+                "native_runtime_authority_sha256": native["authority_sha256"],
             }
             owner = {
                 "schema_version": 2,
                 "status": "active",
-                "installation_status": "installed_degraded",
-                "operational_ready": False,
+                "installation_status": "generation_verified",
+                "operational_ready": True,
                 "provider": "codex",
                 "executable": str(provider_executable),
                 "source_root": str(runtime.resolve()),
@@ -392,21 +401,23 @@ class DualRuntimeContractTests(unittest.TestCase):
                 "runtime_tree_sha256": digest,
                 "generation": generation,
                 "scheduler_runner_sha256": runner_sha256,
-                "managed_labels": ["Sulde-Codex-Harvest", "Sulde-Daily-Distill"],
+                "managed_labels": list(JOBS),
                 "retired_labels": ["Sulde-Claude-Harvest", "Sulde-Claude-Distill"],
+                "disabled_labels": [],
                 "task_readback": [
                     {
                         "task_name": name,
                         "action_execute": sys.executable,
                         "action_arguments": canonical_action(
-                            "harvest" if name == "Sulde-Codex-Harvest" else "distill"
+                            JOBS[name]
                         ),
                         "runtime_root": str(runtime.resolve()),
                         "generation": generation,
                         "runner_sha256": runner_sha256,
                         "LastTaskResult": 0,
+                        "enabled": True,
                     }
-                    for name in ("Sulde-Codex-Harvest", "Sulde-Daily-Distill")
+                    for name in JOBS
                 ],
                 "scheduler": "windows-task-scheduler",
                 "installed_at": "2026-08-20T00:00:00+00:00",
@@ -414,7 +425,7 @@ class DualRuntimeContractTests(unittest.TestCase):
             launcher = {
                 "schema": "sulde-launcher-install-v1",
                 "schema_version": 1,
-                "spec_version": 8,
+                "spec_version": 14,
                 "provider": "codex",
                 "platform": "windows",
                 "generated_at": "2026-08-20T00:00:00+00:00",
@@ -426,6 +437,7 @@ class DualRuntimeContractTests(unittest.TestCase):
                 "interpreter_sha256": "d" * 64,
                 "interpreter_prefix": sys.executable,
                 "codex_hook_surface_sha256": "e" * 64,
+                "codex_hook_file_sha256": {"hooks/hooks.json": "a" * 64},
                 "command_effects_sha256": "f" * 64,
                 "launchers": {},
                 "scheduler_runner": str(stable_runner.resolve()),
@@ -474,7 +486,7 @@ class DualRuntimeContractTests(unittest.TestCase):
             self.assertEqual(child_runs.read_text(encoding="utf-8"), "run\n")
             self.assertEqual(
                 [row["action_arguments"] for row in owner["task_readback"]],
-                [canonical_action("harvest"), canonical_action("distill")],
+                [canonical_action(job) for job in JOBS.values()],
             )
 
             harvest_action = canonical_action("harvest")
@@ -494,10 +506,10 @@ class DualRuntimeContractTests(unittest.TestCase):
             negative_actions = (
                 (
                     "malicious executable plus decoy arguments",
-                    "C:/attacker/malware.exe",
+                    'C' ':/attacker/malware.exe',
                     malicious_decoy,
                 ),
-                ("wrong executable", "C:/wrong/pythonw.exe", harvest_action),
+                ("wrong executable", 'C' ':/wrong/pythonw.exe', harvest_action),
                 (
                     "runner basename",
                     sys.executable,
@@ -522,7 +534,7 @@ class DualRuntimeContractTests(unittest.TestCase):
                     sys.executable,
                     harvest_action.replace(
                         f'"{provider_executable}" harvest',
-                        '"C:/attacker/codex.exe" harvest',
+                        '"C' ':/attacker/codex.exe" harvest',
                     ),
                 ),
                 (
@@ -628,6 +640,7 @@ class DualRuntimeContractTests(unittest.TestCase):
             owner["managed_labels"] = [
                 "Sulde-Codex-Harvest",
                 "Sulde-Daily-Distill",
+                "Sulde-Memory-Embed",
             ]
             (kb_home / "runtime-owner.json").write_text(
                 json.dumps(owner), encoding="utf-8"
@@ -652,7 +665,10 @@ class DualRuntimeContractTests(unittest.TestCase):
             source = (SCRIPT_DIR / name).read_text(encoding="utf-8")
             self.assertNotIn('DEFAULT_LLM_CMD = "claude ', source, name)
             self.assertNotIn('DEFAULT_LLM_CMD = "codex ', source, name)
-            self.assertIn('default_llm_command"]()', source, name)
+            self.assertTrue(
+                'default_llm_command()' in source or 'default_llm_command"]()' in source,
+                name,
+            )
 
     def test_default_command_keeps_prompt_off_argv(self) -> None:
         helper = runpy.run_path(str(SCRIPT_DIR / "command_template.py"))
@@ -769,12 +785,20 @@ class DualRuntimeContractTests(unittest.TestCase):
             scripts.mkdir(parents=True)
             shutil.copy2(SCRIPT_DIR / "install-agents.sh", scripts / "install-agents.sh")
             for runtime_support in (
-                "production_recovery_readiness.py",
-                "recovery_lane.py",
+                "platform_runtime.py",
                 "sulde_paths.py",
-                "supervisor_state.py",
+                "observer_runner.py",
+                "experience_maintenance.py",
+                "file_lock.py",
+                "pipe_readiness.py",
+                "process_lifecycle.py",
             ):
                 shutil.copy2(SCRIPT_DIR / runtime_support, scripts / runtime_support)
+            shutil.copytree(
+                ROOT / "sulde",
+                runtime / "sulde",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
             shutil.copytree(
                 ROOT / "templates/launchagents",
                 runtime / "templates/launchagents",
@@ -790,6 +814,7 @@ class DualRuntimeContractTests(unittest.TestCase):
                 "kb-aging.py",
                 "kb-dedup.py",
                 "life-cycle.py",
+                "life-health.py",
                 "mem-backup.py",
                 "memory-embed-worker.py",
                 "mem-sync.py",
@@ -1069,11 +1094,32 @@ class DualRuntimeContractTests(unittest.TestCase):
             self.assertIn(
                 "com.sulde.codex-cache-repair", owner["retired_labels"]
             )
-            self.assertEqual(len(owner["managed_labels"]), 16)
+            self.assertEqual(len(owner["managed_labels"]), 17)
+            self.assertIn("com.sulde.hook-observer", owner["managed_labels"])
+            drain_plist = launchagents / "com.sulde.hook-observer.plist"
+            with drain_plist.open("rb") as handle:
+                drain = plistlib.load(handle)
+            self.assertEqual(drain["StartInterval"], 60)
+            drain_args = drain["ProgramArguments"]
+            self.assertEqual(drain_args[-1], "--aggregate")
+            self.assertEqual(drain_args[drain_args.index("--target") + 1], "scripts/kb/observer_runner.py")
+            self.assertEqual(drain_args[drain_args.index("--generation") + 1], generation)
+            child = drain_args[drain_args.index("--", drain_args.index("--") + 1) + 1:]
+            self.assertEqual(child[:3], [drain_args[0], "-B", str((scripts / "life-health.py").resolve())])
+            self.assertEqual(drain["StandardOutPath"], "/dev/null")
+            self.assertEqual(drain["StandardErrorPath"], "/dev/null")
+            drained = subprocess.run(drain_args, capture_output=True, text=True,
+                                     encoding="utf-8", errors='replace', env={**environment, **drain["EnvironmentVariables"]}, timeout=10)
+            self.assertEqual(drained.returncode, 0, drained.stderr)
+            self.assertEqual(json.loads(drained.stdout)["child_returncode"], 0)
+            observed = json.loads((kb_home / "logs/hook-observer-active.log").read_text())
+            self.assertEqual(observed["argv"], ["--home", str(kb_home.resolve()), "--aggregate"])
+            self.assertFalse(observed["secret_visible"])
+            last = json.loads((kb_home / "logs/hook-observer-last.json").read_text())
+            self.assertEqual(last["status"], "ready")
+            self.assertEqual(last["child_returncode"], 0)
+            self.assertEqual(len(last["run_id"]), 32)
             self.assertEqual(owner_path.stat().st_mode & 0o777, 0o600)
-            recovery_key = kb_home / "control/recovery.key"
-            self.assertEqual(len(recovery_key.read_bytes()), 32)
-            self.assertEqual(recovery_key.stat().st_mode & 0o777, 0o600)
 
             repeated = subprocess.run(
                 [*command, "--accept-llm-data-egress"],

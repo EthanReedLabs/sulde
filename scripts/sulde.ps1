@@ -3,6 +3,7 @@ param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
+$env:PYTHONDONTWRITEBYTECODE = "1"
 
 $candidates = @(
     [pscustomobject]@{ Name = "python3"; Prefix = @() },
@@ -16,7 +17,7 @@ foreach ($candidate in $candidates) {
     if (-not $command) { continue }
     & $command.Source @($candidate.Prefix) -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" *> $null
     if ($LASTEXITCODE -eq 0) {
-        & $command.Source @($candidate.Prefix) (Join-Path $scriptDir "sulde.py") @Arguments
+        & $command.Source @($candidate.Prefix) -B (Join-Path $scriptDir "sulde.py") @Arguments
         exit $LASTEXITCODE
     }
 }

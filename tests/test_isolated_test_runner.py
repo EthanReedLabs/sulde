@@ -122,7 +122,9 @@ class IsolatedTestRunnerTests(unittest.TestCase):
             root = Path(directory_name)
             kb = root / "scripts" / "kb"
             kb.mkdir(parents=True)
-            for source in (SCRIPT, SCRIPT.with_name("audit_cursor.py"), SCRIPT.with_name("sulde_paths.py")):
+            shutil.copytree(ROOT / "sulde", root / "sulde", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for source in (SCRIPT, SCRIPT.with_name("audit_cursor.py"), SCRIPT.with_name("sulde_paths.py"),
+                           SCRIPT.with_name("windows_secure_store.py")):
                 shutil.copy2(source, kb / source.name)
             environment = dict(os.environ)
             environment.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -375,7 +377,11 @@ except PermissionError:
         with tempfile.TemporaryDirectory() as directory_name:
             root = Path(directory_name)
             production = root / "production-kb"
-            production.mkdir()
+            if os.name == "nt":
+                from tests.windows_acl_fixture import private_directory
+                private_directory(production)
+            else:
+                production.mkdir()
             host.provision_provenance_key(production)
             started_at = datetime.now(timezone.utc)
             before_filesystem = module.filesystem_snapshot(production)
@@ -536,167 +542,6 @@ except PermissionError:
             self.assertEqual(accepted, 0)
             self.assertIn("lacks attributable provenance", reason)
 
-    def test_parent_guardian_read_projection_is_attributed_but_direct_contract_write_fails(
-        self,
-    ) -> None:
-        module = load_module()
-        guardian = module._intent_guardian_module()
-        with tempfile.TemporaryDirectory() as directory_name:
-            production = Path(directory_name) / "production-kb"
-            relative = module._guardian_relative_paths(ROOT)
-            contract_path = production / relative["contract"]
-            contract = guardian.default_contract(
-                intent_id="isolated-runner-parent-guard",
-                objective="verify parent hook attribution",
-                rationale="test fixture",
-                acceptance_criteria=["read-only parent events are replayable"],
-                workspace=ROOT,
-                mode="enforce",
-                preserve=["production state"],
-                reject=["test writes"],
-                allowed_paths=["**"],
-                confirmed_by="human",
-            )
-            guardian.write_contract(contract_path, contract)
-            monitor = guardian.GuardianSession(
-                contract_path,
-                provider="codex",
-                session_id="parent-session",
-            )
-
-            def observe_read(phase: str) -> None:
-                event = guardian.normalize_hook_event(
-                    {
-                        "client": "codex",
-                        "session_id": "parent-session",
-                        "cwd": str(ROOT),
-                        "tool_name": "Read",
-                        "tool_input": {"path": str(ROOT / "README.md")},
-                        "success": True,
-                        "call_id": "parent-poll",
-                    },
-                    phase=phase,
-                    provider="codex",
-                )
-                decision = monitor.observe(event)
-                self.assertEqual(decision.action, "allow")
-
-            def observe_unknown_completion(phase: str, call_id: str) -> None:
-                event = guardian.normalize_hook_event(
-                    {
-                        "client": "codex",
-                        "session_id": "parent-session",
-                        "cwd": str(ROOT),
-                        "tool_name": "Bash",
-                        "tool_input": {"command": "opaque-parent-runner-command"},
-                        "success": True,
-                        "call_id": call_id,
-                    },
-                    phase=phase,
-                    provider="codex",
-                )
-                self.assertEqual(event["effect"], "unknown")
-                decision = monitor.observe(event)
-                self.assertEqual(decision.action, "allow")
-
-            observe_read("started")
-            observe_read("completed")
-            started_at = datetime.now(timezone.utc)
-            before_filesystem = module.filesystem_snapshot(production)
-            before_observation = module._observation_baseline(production)
-            before_guardian = module._guardian_baseline(production, ROOT)
-            observe_read("started")
-            ended_at = datetime.now(timezone.utc)
-            after_filesystem = module.filesystem_snapshot(production)
-            safe, accepted, reason = module.production_mutation_verdict(
-                production,
-                before_filesystem=before_filesystem,
-                before_observation=before_observation,
-                after_filesystem=after_filesystem,
-                started_at=started_at,
-                ended_at=ended_at,
-                parent_host_sessions={"codex": "parent-session"},
-                expected_workspace=ROOT,
-                before_guardian=before_guardian,
-            )
-
-            self.assertTrue(safe, reason)
-            self.assertEqual(accepted, 1)
-
-            observe_unknown_completion("started", "parent-command")
-            started_at = datetime.now(timezone.utc)
-            before_filesystem = module.filesystem_snapshot(production)
-            before_observation = module._observation_baseline(production)
-            before_guardian = module._guardian_baseline(production, ROOT)
-            observe_unknown_completion("completed", "parent-command")
-            ended_at = datetime.now(timezone.utc)
-            after_filesystem = module.filesystem_snapshot(production)
-            safe, accepted, reason = module.production_mutation_verdict(
-                production,
-                before_filesystem=before_filesystem,
-                before_observation=before_observation,
-                after_filesystem=after_filesystem,
-                started_at=started_at,
-                ended_at=ended_at,
-                parent_host_sessions={"codex": "parent-session"},
-                expected_workspace=ROOT,
-                before_guardian=before_guardian,
-            )
-
-            self.assertTrue(safe, reason)
-            self.assertEqual(accepted, 1)
-
-            started_at = datetime.now(timezone.utc)
-            before_filesystem = module.filesystem_snapshot(production)
-            before_observation = module._observation_baseline(production)
-            before_guardian = module._guardian_baseline(production, ROOT)
-            observe_unknown_completion("completed", "unmatched-parent-command")
-            ended_at = datetime.now(timezone.utc)
-            after_filesystem = module.filesystem_snapshot(production)
-            safe, accepted, reason = module.production_mutation_verdict(
-                production,
-                before_filesystem=before_filesystem,
-                before_observation=before_observation,
-                after_filesystem=after_filesystem,
-                started_at=started_at,
-                ended_at=ended_at,
-                parent_host_sessions={"codex": "parent-session"},
-                expected_workspace=ROOT,
-                before_guardian=before_guardian,
-            )
-
-            self.assertFalse(safe)
-            self.assertEqual(accepted, 0)
-            self.assertIn("not an attributable read event", reason)
-
-            started_at = datetime.now(timezone.utc)
-            before_filesystem = module.filesystem_snapshot(production)
-            before_observation = module._observation_baseline(production)
-            before_guardian = module._guardian_baseline(production, ROOT)
-            tampered = json.loads(contract_path.read_text(encoding="utf-8"))
-            tampered["runtime"]["sequence"] += 1
-            contract_path.write_text(
-                json.dumps(tampered, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            ended_at = datetime.now(timezone.utc)
-            after_filesystem = module.filesystem_snapshot(production)
-            safe, accepted, reason = module.production_mutation_verdict(
-                production,
-                before_filesystem=before_filesystem,
-                before_observation=before_observation,
-                after_filesystem=after_filesystem,
-                started_at=started_at,
-                ended_at=ended_at,
-                parent_host_sessions={"codex": "parent-session"},
-                expected_workspace=ROOT,
-                before_guardian=before_guardian,
-            )
-
-            self.assertFalse(safe)
-            self.assertEqual(accepted, 0)
-            self.assertIn("changed without an audit append", reason)
-
     def test_snapshot_catches_a_non_python_guard_bypass(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory_name:
@@ -765,6 +610,31 @@ except PermissionError:
             self.assertEqual(second["catchup_bytes"], 0)
             self.assertEqual(third["catchup_bytes"], len(appended))
 
+    def test_log_baseline_and_append_preserve_crlf_and_ctrl_z_bytes(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory_name:
+            log = Path(directory_name) / "observations.jsonl"
+            before = b'{"fixture":"prefix"}\r\n'
+            appended = b'{"fixture":"suffix"}\r\n\x1a\n'
+            log.write_bytes(before)
+            baseline = module._append_log_baseline(log)
+            self.assertTrue(baseline["valid"], baseline)
+            self.assertEqual(baseline["size"], len(before))
+            with log.open("ab") as handle:
+                handle.write(appended)
+            actual, reason = module._read_appended_log(log, baseline, label="fixture")
+            self.assertEqual(actual, appended, reason)
+
+    def test_filesystem_snapshot_uses_posix_relative_names(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory_name:
+            root = Path(directory_name)
+            (root / "intent" / "workspaces").mkdir(parents=True)
+            (root / "intent" / "workspaces" / "fixture.json").write_bytes(b"{}")
+            names = {row[0] for row in module.filesystem_snapshot(root)}
+            self.assertIn("intent/workspaces/fixture.json", names)
+            self.assertIn("intent/workspaces", names)
+
     def test_os_boundary_canonicalizes_alias_for_each_backend(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as name:
@@ -780,7 +650,8 @@ except PermissionError:
                         mock.patch.object(module.shutil, 'which', return_value=executable):
                     command = module.os_isolated_test_command(['fixture'], alias)
                     if platform == 'darwin':
-                        self.assertIn(f'(subpath "{real.resolve()}")', command[2])
+                        escaped = str(real.resolve()).replace('\\', '\\\\').replace('"', '\\"')
+                        self.assertIn(f'(subpath "{escaped}")', command[2])
                         self.assertNotIn(str(alias), command[2])
                     else:
                         index = command.index('--ro-bind')

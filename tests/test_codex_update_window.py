@@ -78,7 +78,7 @@ class UpdateWindowTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertEqual(process.returncode, 0, error)
         result = json.loads(output) if output.strip() else {}
         decision = result.get("hookSpecificOutput", {}).get("permissionDecision")
-        self.assertEqual(decision, None if tool == "Read" else "deny", (output, error))
+        self.assertIsNone(decision, (output, error))
         self.assertNotIn("fallback failed", output)
 
     def test_normal_running_old_hook_reads(self):
@@ -117,7 +117,7 @@ class UpdateWindowTests(CodexPluginInstallFixture, unittest.TestCase):
     def test_running_old_hook_reads_after_registry_remove_and_recovers(self):
         self._window_and_recovery("registry.after_remove")
 
-    def test_running_old_hook_still_denies_write_after_registry_prune(self):
+    def test_running_old_hook_remains_advisory_for_write_after_registry_prune(self):
         self._window_and_recovery("registry.after_add", tool="Write")
 
     def test_running_old_hook_reads_before_launcher_publish_and_recovers(self):

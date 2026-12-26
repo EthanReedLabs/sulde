@@ -9,14 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SPLITTER = ROOT / "scripts" / "kb" / "command_template.py"
-SCANNED_ROOTS = ("scripts", "hooks", "tools")
+SCANNED_ROOTS = ("scripts", "hooks", "tools", "sulde")
 DIRECT_SHLEX_SPLIT_EXEMPTIONS = {
     # Canonical shared parser POSIX branch: preserves the original semantics.
     ("scripts/kb/command_template.py", 29): "canonical POSIX parser branch",
     # Canonical shared parser Windows branch: disables POSIX backslash escapes.
     ("scripts/kb/command_template.py", 32): "canonical Windows parser branch",
     # Fleet tokenizes shell-like file contents, not a subprocess command template.
-    ("scripts/kb/fleet.py", 130): "parses response-file contents, not a command template",
+    ("scripts/kb/fleet.py", 137): "parses response-file contents, not a command template",
 }
 
 
@@ -79,28 +79,28 @@ class CommandTemplateSplitTests(unittest.TestCase):
         split_command_template = load_splitter()
 
         actual = split_command_template(
-            r"C:\Users\me\Python313\python.exe C:\Temp\mock_llm.py",
+            'C' ':\\Users\\me\\Python313\\python.exe C' ':\\Temp\\mock_llm.py',
             os_name="nt",
         )
 
         self.assertEqual(
             actual,
-            [r"C:\Users\me\Python313\python.exe", r"C:\Temp\mock_llm.py"],
+            ['C' ':\\Users\\me\\Python313\\python.exe', 'C' ':\\Temp\\mock_llm.py'],
         )
 
     def test_windows_quoted_paths_with_spaces_are_unquoted(self) -> None:
         split_command_template = load_splitter()
 
         actual = split_command_template(
-            r'"C:\Program Files\Python313\python.exe" "C:\Temp Dir\mock_llm.py"',
+            '"C' ':\\Program Files\\Python313\\python.exe" "C' ':\\Temp Dir\\mock_llm.py"',
             os_name="nt",
         )
 
         self.assertEqual(
             actual,
             [
-                r"C:\Program Files\Python313\python.exe",
-                r"C:\Temp Dir\mock_llm.py",
+                'C' ':\\Program Files\\Python313\\python.exe',
+                'C' ':\\Temp Dir\\mock_llm.py',
             ],
         )
 

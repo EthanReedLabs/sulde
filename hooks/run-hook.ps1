@@ -1,4 +1,4 @@
-param([Parameter(Position = 0)][string]$Hook)
+﻿param([Parameter(Position = 0)][string]$Hook)
 $scripts = @{
     "pre-tool-use" = "pre_tool_use.py"
     "user-prompt-submit" = "user_prompt_submit.py"
@@ -17,12 +17,14 @@ if (-not $scripts.ContainsKey($Hook) -or $args.Count -ne 0) {
     exit 2
 }
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$pluginRoot = Split-Path -Parent $scriptDir
 $kbRoot = $env:SULDE_KB_HOME
 if (-not $kbRoot) {
     $suldeRoot = $env:SULDE_HOME
     if (-not $suldeRoot) { $suldeRoot = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".sulde" }
     $kbRoot = Join-Path $suldeRoot "data/kb"
 }
+$env:PYTHONPATH = if ($env:PYTHONPATH) { "$pluginRoot$([IO.Path]::PathSeparator)$env:PYTHONPATH" } else { $pluginRoot }
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 $env:PYTHONDONTWRITEBYTECODE = "1"

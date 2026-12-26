@@ -21,10 +21,10 @@ CHANNEL_ORGANS = {
 CLOSED_EXPERIMENTS = {"retained", "rolled_back", "inconclusive", "rejected"}
 OBSERVATIONS_REQUIRED = 2
 
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde/data/kb"
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
 
 
 def now_iso() -> str:
@@ -104,6 +104,9 @@ def metric_value(metric: str, l2: dict[str, Any], l3: dict[str, Any]) -> int | N
 
 
 def build_brief(experiment: dict[str, Any]) -> str:
+    publication = ("\n- 正式自动沉淀入口：`scripts/kb/auto-sediment.py --publish`；默认无flag仅审稿，"
+                   "保留兼容channel名sediment_draft不代表正式写入已经完成。\n"
+                   if experiment["organ"] == "auto-sediment" else "")
     return f"""# 器官升级实验：{experiment['organ']} — {experiment['signal']}
 
 ## 目标
@@ -120,6 +123,7 @@ def build_brief(experiment: dict[str, Any]) -> str:
 - 基线指标：`{experiment['metric']} = {experiment['baseline_value']}`
 - 成功标准：完成 L3 隔离验收后，至少 {OBSERVATIONS_REQUIRED} 次独立生命周期观察均取得有效样本，且最后样本小于基线；否则只能建议回退或记为 inconclusive。
 - 禁止用本实验生成的数据给自身验收；代码测试与运行效果必须分别取证。
+{publication}
 
 ## 完成标准
 1. 给出一手根因证据，并说明为什么改动能影响登记指标。

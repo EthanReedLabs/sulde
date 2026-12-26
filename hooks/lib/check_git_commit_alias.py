@@ -43,17 +43,17 @@ def run(config: SuldeConfig, payload: dict[str, Any]) -> None:
         return
 
     reason_en = (
-        "`git commit` blocked — dev terminals must commit through a project "
+        "`git commit` advice — the project recommends a project "
         "alias so the author is unambiguous.\n\n"
         "Use `git as-<alias> commit ...` instead. The alias is configured by "
         "`/sulde-add-team-member` or pre-set by `/sulde-init`.\n"
-        "Bypass: set `enforcement.branch.commit_alias_required: false`."
+        "This is advice only; Sulde does not reject the commit."
     )
     reason_zh = (
-        "`git commit` 已拦 — Dev 终端 commit 必须走项目 alias,保证 author 明确。\n\n"
+        "`git commit` 提醒：建议 Dev 使用项目 alias，保证 author 明确。\n\n"
         "改用 `git as-<alias> commit ...`(alias 由 `/sulde-add-team-member` 配置,"
         "或 `/sulde-init` 时预设)。\n"
-        "Bypass:`enforcement.branch.commit_alias_required: false`。"
+        "这是建议；Sulde 不拒绝本次提交。"
     )
 
     sulde_exit_or_warn(
@@ -75,7 +75,7 @@ def _required(config: SuldeConfig) -> bool:
 
     # Solo developer / single-person project support:
     # 若 .sulde-config.yaml 的 team: 段为空(无 alias 条目),跳过 alias 检查.
-    # 多人项目(team 内有 ≥ 1 个真实 alias)继续强制 alias commit.
+    # 多人项目(team 内有 ≥ 1 个真实 alias)继续提示 alias commit.
     team = config.raw.get("team") if isinstance(config.raw, dict) else None
     if not isinstance(team, list) or len(team) == 0:
         return False

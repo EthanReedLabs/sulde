@@ -64,19 +64,19 @@ This frontend's Dev commits as `{{git_alias}}`. The alias resolves to:
 - Name: `{{author_name}}`
 - Email: `{{author_email}}`
 
-Run `git as-{{alias}} commit ...` (alias installed by `/sulde-add-team-member`). Plain `git commit` is blocked by the `check_commit_alias.sh` pre-commit hook.
+Run `git as-{{alias}} commit ...` (alias installed by `/sulde-add-team-member`). Sulde reports alias advice and does not reject plain `git commit`.
 
 ## Branch convention
 
 - Integration branch: `{{integration_branch}}` (typically `develop`)
-- Per-task branches: `dev/{{git_alias}}/{slug}` (enforced by `check_branch_format.sh` pre-commit hook)
+- Per-task branches: `dev/{{git_alias}}/{slug}` (suggested by `check_branch_format.sh`; advice only)
 - Fast-forward merge to integration; delete branch after merge
 
 ## Commit message style
 
 - Imperative, ≤50 chars
-- No AI traces — pre-commit hook `check_ai_traces.sh` blocks `AI / Claude / GPT / LLM / generated / auto-generated` keywords
-- Reads like an engineer's notes-to-self
+- Describe the actual change and reason in the project's language; preserve truthful attribution.
+- Keep API/model names, licenses and generated notices. Publication diagnostics are advisory, not quality scores or commit vetoes.
 
 Examples for Android:
 
@@ -93,7 +93,7 @@ This frontend installs `sulde-cc` git pre-commit hooks via `scripts/pre-commit-i
 1. branch protection (no direct commits to `main` / `develop`)
 2. branch name format (`dev/<alias>/<slug>`)
 3. `git as-<alias>` usage (sentinel env var)
-4. AI traces in paths + diff
+4. configured publication paths and optional diff keywords (advice only)
 
 Do not bypass with `--no-verify` unless the user explicitly authorises it.
 

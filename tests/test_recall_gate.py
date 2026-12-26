@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 from pathlib import Path
 import unittest
@@ -108,6 +109,11 @@ class RecallGateTest(unittest.TestCase):
 
 
 class KnowledgeRecallNoiseGateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env = mock.patch.dict(os.environ, {"SULDE_KB_RECALL_MODE": "cli_hybrid"}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
     @staticmethod
     def kb_item(
         doc_id: str,

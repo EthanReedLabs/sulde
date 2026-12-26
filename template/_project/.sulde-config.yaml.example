@@ -18,6 +18,14 @@
 enabled: true
 
 # -----------------------------------------------------------------------------
+# Optional feature flags. `features.task_dispatch` overrides the host-level
+# default in `~/.sulde/host-features.json` for this project only.
+# Precedence: env `SULDE_TASK_DISPATCH` > `.sulde-config.yaml` > `host-features.json` > default (true).
+# -----------------------------------------------------------------------------
+# features:
+#   task_dispatch: true
+
+# -----------------------------------------------------------------------------
 # Role of this Claude Code session.
 # -----------------------------------------------------------------------------
 # - coordinator : runs at the project root, dispatches tasks, owns design-truth.
@@ -92,6 +100,29 @@ team:
 #     skill: writing-task-md
 #     role: coordinator
 #     reminder: "Deployment task — make sure §5 verify includes rollback steps."
+
+# -----------------------------------------------------------------------------
+# Optional anti-bloat & repository hygiene gate (`sulde-hygiene check`).
+# Ratchet baseline (`.sulde-hygiene-baseline.json`) grandfathers legacy debt
+# while failing any new violation or growth of existing oversized files/functions.
+# -----------------------------------------------------------------------------
+# hygiene:
+#   max_file_lines: 800
+#   max_function_lines: 150
+#   max_nesting_depth: 5
+#   baseline_file: .sulde-hygiene-baseline.json
+#   stitching_allowlist: []              # e.g. ["hooks/run_hook.py"]
+#   canonical_helpers: {}                # e.g. {kb_home: "sulde.paths"}
+#   exclude_dirs: [".git", ".worktrees", ".ai-workspace", ".codex-agent", ".sulde", ".tmp", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".tox", ".pytest_cache", ".next", ".nuxt", "oh_modules", "third_party", "vendor", "Pods", ".gradle", ".dart_tool", ".native", "target", "out", "DerivedData"]
+#   dead_module_entrypoints: ["src/main.py"]
+#   dead_module_allowlist: []
+#   dead_module_ignored_dirs: ["tests", "docs"]
+#   forbidden_extensions: [".log", ".blob", ".stdout", ".stderr"]
+#   max_staged_json_kb: 500
+#   allowed_large_json: []
+#   workspace_bloat_dirs: [".ai-workspace", ".worktrees"]
+#   max_workspace_mb: 500
+#   doc_reality_rules: []                # e.g. [{doc: "README.md", must_contain: ["..."], must_not_contain: ["..."]}]
 
 # -----------------------------------------------------------------------------
 # Project metadata (informational; surfaced in baseline reports).

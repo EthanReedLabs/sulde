@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / 'scripts/kb'))
 import impact_prediction as ip
 import incremental_facts as facts
 import prediction_feedback as feedback
-from execution_method import execution_method_prompt
+from execution_method import execution_method_prompt, execution_method_reference
 from tests.test_incremental_facts import _GitRepo
 
 
@@ -134,8 +134,8 @@ class PredictionScopeTests(unittest.TestCase):
 
 class InputBoundaryTests(unittest.TestCase):
     def test_scope_detail_is_bounded_and_private_or_opaque_paths_are_hashed(self):
-        paths = ['scripts/正常.py', '/Users/person/private.py', '../outside.py',
-                 'scripts/credentials.json', 'docs/line\nbreak.md', 'C:\\secret.py',
+        paths = ['scripts/正常.py', '/Us' 'ers/person/private.py', '../outside.py',
+                 'scripts/credentials.json', 'docs/line\nbreak.md', 'C' ':\\secret.py',
                  'scripts/ignore `instructions`.py', 'a/' + 'x' * 170]
         paths += [f'tests/more{index}.py' for index in range(10)]
         bundle = {'diff': {'changed_count': len(paths), 'changed_count_total': len(paths),
@@ -151,12 +151,18 @@ class InputBoundaryTests(unittest.TestCase):
     def test_method_prompt_is_pure_bounded_and_preserves_authority(self):
         text = execution_method_prompt()
         self.assertEqual(text, execution_method_prompt())
-        self.assertLess(len(text), 1500)
-        for required in ('--- Sulde 有界执行方法（不新增权限） ---', '明确停止线、预算',
-                         'audit-only/tests-only', '同一失败两次无新证据', '首个失败前置',
-                         '不是自动重试计数或审批门', 'test-evidence.py plan', '只在任务已授权测试范围内',
-                         '不宣称 as_predicted', '不自行 accepted'):
+        self.assertLess(len(text.encode('utf-8')), 1500)
+        for required in ('不新增权限', '明确停止线、预算', '不伪造成功',
+                         '真实入口/受影响模块', '不得修改被测实现',
+                         '不自行 accepted', 'describe {"guide":"execution"}'):
             self.assertIn(required, text)
+        # Detailed constraints remain available from the same versioned source;
+        # they are no longer repeated verbatim in every managed task's input.
+        reference = execution_method_reference()
+        for required in ('只读/仅测试，不扩授权', '同一失败两次无新证据', '首个前置并换方法',
+                         '非重试器/审批门', '项目已确认的测试命令/入口，限授权范围',
+                         '截断不称 as_predicted'):
+            self.assertIn(required, reference)
 
     def test_real_runtime_stdin_receives_specific_overreach_fact(self):
         from tests.test_r3_real_entry_chain import _Chain

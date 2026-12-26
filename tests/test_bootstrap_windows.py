@@ -17,7 +17,7 @@ ROOT = Path(
 )
 BOOTSTRAP = ROOT / "scripts" / "kb" / "bootstrap.sh"
 GIT_BASH = (
-    Path(r"C:\Program Files\Git\bin\bash.exe")
+    Path('C' ':\\Program Files\\Git\\bin\\bash.exe')
     if os.name == "nt"
     else Path(shutil.which("bash") or "")
 )
@@ -134,6 +134,7 @@ class BootstrapLauncherTest(unittest.TestCase):
                 "sulde-kb-mcp": ("scripts/kb/kb-mcp", "python"),
                 "mem-sync": ("scripts/kb/mem-sync.py", "python"),
                 "intent-guardian": ("scripts/kb/intent-guardian.py", "python"),
+                "sulde-hygiene": ("scripts/kb/sulde-hygiene", "python"),
             }
             for launcher_name, (target_relative, target_kind) in launchers.items():
                 with self.subTest(launcher=launcher_name):

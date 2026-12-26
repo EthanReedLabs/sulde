@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -44,20 +45,28 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         installer = load_installer()
         row = {"pluginId": "sulde@sulde-local", "name": "sulde", "marketplaceName": "sulde-local",
                "version": "1", "installed": True, "source": {"source": "local", "path": "/fixture"}}
-        for value in ("garbage", "{}", '{"installed":null}',
-                      json.dumps({"installed": [{"name": "sulde"}]}),
-                      json.dumps({"installed": [row, row]})):
+        for value, reason in (("garbage", "inventory_json_invalid"), ("{}", "inventory_schema_invalid"),
+                      ('{"installed":null}', "inventory_schema_invalid"),
+                      (json.dumps({"installed": [{"name": "sulde"}]}), "inventory_schema_invalid"),
+                      (json.dumps({"installed": [row, row]}), "inventory_ambiguous")):
             with self.subTest(value=value):
                 def host(command, **kwargs):
                     return installer.CommandResult(tuple(command), 0, value, "")
-                with self.assertRaisesRegex(installer.InstallError, "migration_required"):
+                with self.assertRaises(installer.InstallQueryError) as raised:
                     installer._stable_registry_installation(str(self.fake), host)
+                diagnostic = raised.exception.query_diagnostic
+                self.assertEqual(diagnostic["query"], "installed_inventory")
+                self.assertEqual(diagnostic["reason"], reason)
+                self.assertEqual(diagnostic["returncode"], 0)
+                self.assertEqual(diagnostic["stdout"], value)
+                self.assertFalse(self.kb_home.exists(), "inventory failure must not start installation")
 
     def test_empty_inventory_preserves_codex_residues_but_allows_shared_claude(self):
         self.prepare_artifact()
         installer = load_installer()
         def host(command, **kwargs):
-            return installer.CommandResult(tuple(command), 0, '{"installed":[]}' if "--json" in command else "", "")
+            return installer.CommandResult(tuple(command), 0,
+                '{"installed":[]}' if Path(command[-2]).name == "codex_installed_inventory.py" else "", "")
         candidate = self.artifact / "plugins/sulde"
         for relative in ("deployment-generation.json", "bin/sulde-codex-hook"):
             path = self.kb_home / relative
@@ -129,6 +138,29 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertEqual(json.loads(second.stdout)["hook_entry_migration"]["status"], "stable_update")
         self.assertNotEqual(bootstrap.read_bytes(), old)
 
+    def test_previous_stable_registration_keeps_verified_lineage(self):
+        first = self.run_installer()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        installer = load_installer()
+        deployed_path = self.kb_home / "deployment-generation.json"
+        deployed = json.loads(deployed_path.read_text())
+        installed = Path(deployed["installed_plugin"])
+        # Model a previously sealed installation, in this fixture's private home.
+        previous = Path(__file__).parent / "fixtures/codex-stable-v1-hooks.json"
+        (installed / "hooks/hooks.json").write_bytes(previous.read_bytes())
+        deployed["plugin_tree_sha256"] = installer.tree_digest(installed)
+        deployed_path.write_text(json.dumps(deployed))
+        before = deployed_path.read_bytes()
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_STATE": str(self.state)}):
+            projection = installer._stable_entry_migration_gate(
+                self.artifact / "plugins/sulde", self.kb_home, str(self.fake),
+                installer.run_command, platform="posix")
+            self.assertEqual(projection["status"], "stable_update")
+            with self.assertRaisesRegex(installer.InstallError, "candidate Hook registration is unknown"):
+                installer._stable_entry_migration_gate(
+                    installed, self.kb_home, str(self.fake), installer.run_command, platform="posix")
+        self.assertEqual(deployed_path.read_bytes(), before)
+
     def test_stable_template_without_lineage_is_not_migration_proof(self):
         self.prepare_artifact()
         candidate = self.artifact / "plugins/sulde"
@@ -137,7 +169,8 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         installer = load_installer()
         # The only host state injected is its read-only plugin inventory.
         def host(command, **kwargs):
-            return installer.CommandResult(tuple(command), 0, '{"installed": []}' if "--json" in command else "", "")
+            return installer.CommandResult(tuple(command), 0,
+                '{"installed": []}' if Path(command[-2]).name == "codex_installed_inventory.py" else "", "")
         with self.assertRaisesRegex(installer.InstallError, "migration_required"):
             installer._stable_entry_migration_gate(candidate, self.kb_home, str(self.fake), host, platform="posix")
 
@@ -145,7 +178,8 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.prepare_artifact()
         installer = load_installer()
         def host(command, **kwargs):
-            return installer.CommandResult(tuple(command), 0, '{"installed": []}' if "--json" in command else "", "")
+            return installer.CommandResult(tuple(command), 0,
+                '{"installed": []}' if Path(command[-2]).name == "codex_installed_inventory.py" else "", "")
         projection = installer._stable_entry_migration_gate(
             self.artifact / "plugins/sulde", self.kb_home, str(self.fake), host, platform="posix")
         self.assertEqual(projection["status"], "fresh_install")
@@ -185,7 +219,7 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertEqual(sorted((self.kb_home / "hook-entry").iterdir()), bundles)
         self.assertFalse((self.kb_home / ".install-recovery/active.json").exists())
 
-    def test_new_registered_command_survives_cache_removal_then_rolls_back(self):
+    def test_new_registered_command_survives_injected_cache_loss_then_rolls_back(self):
         first = self.run_installer()
         self.assertEqual(first.returncode, 0, first.stderr)
         result = json.loads(first.stdout)
@@ -196,6 +230,11 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         before = (self.kb_home / "bin/sulde-codex-hook").read_bytes()
         interrupted = self.run_installer(failpoint="registry.after_remove")
         self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+        # Updates now detach only the marketplace to preserve user settings.
+        # Inject cache loss explicitly to retain the independent stable-entry
+        # invariant tested here, without requiring destructive update behavior.
+        self.assertTrue(installed.is_dir())
+        shutil.rmtree(installed)
         self.assertFalse(installed.exists())
         # Start NEW processes after the old versioned path was deleted, using
         # the actual registered command string, never the cached wrapper.
@@ -211,7 +250,7 @@ class StableEntryInstallTests(CodexPluginInstallFixture, unittest.TestCase):
                 self.assertEqual(probe.returncode, 0, probe.stderr)
                 output = json.loads(probe.stdout) if probe.stdout.strip() else {}
                 self.assertEqual(output.get("hookSpecificOutput", {}).get("permissionDecision"),
-                                 None if tool == "Read" else "deny", (probe.stdout, probe.stderr))
+                                 None, (probe.stdout, probe.stderr))
         recovery = self.run_installer(recover_only=True)
         self.assertEqual(recovery.returncode, 0, recovery.stderr)
         self.assertEqual((self.kb_home / "bin/sulde-codex-hook").read_bytes(), before)

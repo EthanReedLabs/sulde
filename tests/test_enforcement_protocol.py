@@ -77,7 +77,7 @@ class EnforcementProtocolTests(unittest.TestCase):
         self.assertIn("fixture warning", stderr.getvalue())
         self.assertNotIn("permissionDecision", stderr.getvalue())
 
-    def test_balanced_hard_violation_still_emits_structured_deny(self) -> None:
+    def test_balanced_hard_violation_is_advisory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stdout = io.StringIO()
             stderr = io.StringIO()
@@ -86,14 +86,14 @@ class EnforcementProtocolTests(unittest.TestCase):
                     self.enforcement.sulde_exit_or_warn(
                         self.config(Path(td), "balanced"),
                         "hard",
-                        "fixture denial",
+                        "fixture warning",
                         hook_event="PreToolUse",
                         tool_name="Write",
                     )
 
         self.assertEqual(raised.exception.code, 0)
-        self.assertEqual(stderr.getvalue(), "")
-        self.assertIn('"permissionDecision": "deny"', stdout.getvalue())
+        self.assertIn("fixture warning", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
 
 
 if __name__ == "__main__":

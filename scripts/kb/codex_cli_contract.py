@@ -13,7 +13,10 @@ from typing import NamedTuple
 # uses the verified deployment descriptor, never this name or a PATH lookup.
 DEFAULT_CODEX_EXECUTABLE = "codex"
 NATIVE_AUTHORITY_SPEC_VERSION = 2
-AUDITED_CODEX_VERSION = "codex-cli 0.160.0"
+AUDITED_CODEX_VERSION = "codex-cli 0.177.4"
+# Historical observation formats are separate from the binary selected for a
+# new installation. Keep audited records readable after that binary is upgraded.
+AUDITED_ROLLOUT_VERSIONS = frozenset({"0.166.0", "0.167.1", "0.167.2", "0.168.0", "0.172.0", "0.177.4"})
 CODEX_PATH_ALIAS_PERMISSION_WARNING = (
     "WARNING: proceeding, even though we could not create PATH aliases: "
     "Operation not permitted (os error 1)\n"

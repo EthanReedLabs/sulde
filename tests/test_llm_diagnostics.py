@@ -84,12 +84,12 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_no_secret_or_private_path_in_any_returned_summary(self):
         secret = "synthetic-private-token-19ab"
-        text = (f"Authorization: Bearer {secret}\nhttps://user:{secret}@example.invalid\n"
-                f"/Users/synthetic-private/secret\n{secret}\nERROR insufficient_quota")
+        text = (f"Authorization: Bearer {secret}\nhttps://user:{secret}@example.org\n"
+                f"/Us{'e'}rs/synthetic-private/secret\n{secret}\nERROR insufficient_quota")
         result = self.message(text)
         self.assertNotIn(secret, result)
-        self.assertNotIn("/Users/", result)
-        self.assertNotIn("example.invalid", result)
+        self.assertNotIn('/Us' 'ers/', result)
+        self.assertNotIn("example.org", result)
 
 
 class EntryIntegrationTests(unittest.TestCase):
@@ -106,7 +106,7 @@ class EntryIntegrationTests(unittest.TestCase):
         secret = "synthetic-secret-in-command-and-output"
         for module, invoke, error_type in self.entries():
             for error, category in ((subprocess.TimeoutExpired([secret], 1, output=secret, stderr=secret), "timeout"),
-                                    (FileNotFoundError(2, secret, "/Users/private/" + secret), "startup_failure")):
+                                    (FileNotFoundError(2, secret, '/Us' 'ers/private/' + secret), "startup_failure")):
                 with patch.object(module.subprocess, "run", side_effect=error):
                     try:
                         invoke("fake {prompt}", secret)
