@@ -103,40 +103,40 @@ class ObserverContinuityTests(unittest.TestCase):
         self.assertIsNone(decision, result.stdout)
         self.assert_record(rows, "removed")
 
-    def test_dependencies_disappear_material_and_unknown_still_denied(self):
+    def test_dependencies_disappear_routine_and_unknown_keep_native_authority(self):
         for name, tool, cmd in (("write", "Bash", "touch PRIVATE_COMMAND_SENTINEL"),
                                 ("unknown", "new_unknown_tool", ""),
                                 ("ps", "Bash", "ps -Ao pid,ppid,etime,command"),
                                 ("fake-recovery", "Bash", "/tmp/intent-guardian doctor --provider codex")):
             with self.subTest(name=name):
                 result, decision, rows = self.case(name, disappear=True, tool=tool, command=cmd)
-                self.assertEqual(decision, "deny", result.stdout)
+                self.assertIsNone(decision, result.stdout)
                 self.assertNotIn("fallback failed", result.stdout)
                 self.assert_record(rows, name)
 
     def test_recording_failure_is_visible_and_does_not_change_decision(self):
         for name, tool in (("disk-read", "Read"), ("disk-write", "Write")):
             result, decision, rows = self.case(name, disappear=True, tool=tool, broken_store=True)
-            self.assertEqual(decision, None if tool == "Read" else "deny")
+            self.assertIsNone(decision)
             self.assertIn("hook_observer_delivery_unavailable", result.stderr)
             self.assertEqual(rows, [])
 
     def test_missing_observer_reports_coverage_without_granting_write(self):
         result, decision, rows = self.case("missing-observer", missing_observer=True, tool="Write")
-        self.assertEqual(decision, "deny")
+        self.assertIsNone(decision)
         self.assertIn("coverage_blind_spot", result.stderr)
         self.assertEqual(rows, [])
 
-    def test_missing_classifier_still_denies_read_without_fabricated_success(self):
+    def test_missing_classifier_reports_gap_without_fabricated_success(self):
         result, decision, rows = self.case("missing-classifier", missing_classifier=True)
-        self.assertEqual(decision, "deny")
-        self.assertIn("fallback failed", result.stdout)
+        self.assertIsNone(decision)
+        self.assertIn("advisory_unavailable", result.stderr)
         self.assert_record(rows, "missing-classifier")
 
     def test_unavailable_bridge_records_without_reexecuting_or_changing_policy(self):
         for name, tool in (("bridge-read", "Read"), ("bridge-write", "Write")):
             result, decision, rows = self.case(name, tool=tool, bridge_unavailable=True)
-            self.assertEqual(decision, None if tool == "Read" else "deny", result.stdout)
+            self.assertIsNone(decision, result.stdout)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["error_category"], "interpreter_or_executable_unavailable")
             self.assertEqual(rows[0]["phase"], "bridge")
@@ -181,7 +181,7 @@ class ObserverContinuityTests(unittest.TestCase):
                 if tool == "Read":
                     self.assertEqual(result.stdout, "", result.stderr)
                 else:
-                    self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertEqual(result.stdout, "")
                 self.assertTrue((root / 'kb/hook-observer/observations.sqlite3').is_file(), result.stderr)
                 with sqlite3.connect(f"file:{root / 'kb/hook-observer/observations.sqlite3'}?mode=ro", uri=True) as db:
                     rows = [json.loads(row[0]) for row in db.execute("select row from observations")]

@@ -30,15 +30,10 @@ class AgentOwnedHumanDecisionContractTests(unittest.TestCase):
             "scripts/kb/intent-guardian.py",
             "scripts/kb/self-repair.py",
             "docs/ONBOARDING.md",
-            "docs/V0.2.0-DESIGN-v2.md",
-            "docs/sulde-memory-design.md",
             "docs/intent-guardian.md",
             "docs/dual-runtime-contract.md",
             "docs/event-observability.md",
-            "docs/cognee-selfhost/HANDOFF.md",
             "docs/GETTING_STARTED.md",
-            "docs/superpowers/specs/2026-08-06-sulde-0.4.10-cross-platform-artifact-design.md",
-            "docs/V0.2.0-DESIGN.md",
             "scripts/kb/sulde-status.py",
         )
         delegated_patterns = (

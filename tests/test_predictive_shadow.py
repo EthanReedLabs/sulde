@@ -19,7 +19,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 
-import correction_intervention as ci  # noqa: E402
 import execution_judgment as ej  # noqa: E402
 import impact_prediction as ip  # noqa: E402
 import incremental_facts as facts  # noqa: E402
@@ -153,25 +152,6 @@ class PredictiveShadowScenarios(unittest.TestCase):
         self.assertFalse(judgment["model_review_used"])
         self.assertEqual(len(ej.load_judgments(self.harness.judgment_store,
                                                task_id=self.harness.task_id)), 1)
-
-    def test_executor_cannot_settle_correction_supervisor_gate(self):
-        """Plan §7: 双会话与权限 → 执行者不能自我结算;独立回读才能关闭."""
-        contract = Path(self.tmp.name) / "intent.json"
-        contract.write_text("{}", encoding="utf-8")
-        ci.propose_correction(contract, intent_id="i", intent_revision=1, provider="codex",
-                              session_id="s1", correction="fix drift", actor="agent",
-                              source="agent_monitor")
-        projection = ci.load_projection(contract)
-        intervention_id = next(iter(projection["interventions"]))
-        ci.transition_correction(contract, intervention_id, state="queued",
-                                 boundary="policy_pause", reason_code="queued", actor="system")
-        ci.transition_correction(contract, intervention_id, state="applied",
-                                 boundary="managed_run_monitor",
-                                 reason_code="managed_process_tree_interrupted", actor="system")
-        with self.assertRaises(ci.CorrectionInterventionError):
-            ci.transition_correction(contract, intervention_id, state="verified",
-                                     boundary="manual", reason_code="self_settle",
-                                     actor="agent", evidence_sha256="c" * 32)
 
     def test_degraded_supervisor_discloses_without_faking_verified(self):
         """Plan §7: 监督器故障 → 准确披露降级,不伪造成功."""

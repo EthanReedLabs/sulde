@@ -17,8 +17,17 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "tools" / "kb-index"))
-from knowledge_history import HistoryError, load_history
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+
+_history = _load_runtime_module("tools/kb-index/knowledge_history.py", name="knowledge_history")
+HistoryError = _history.HistoryError
+load_history = _history.load_history
 
 
 CONTAINER_DIRS = {"anti-patterns", "platform-kb", "tech-docs", "work-model"}
@@ -37,13 +46,6 @@ class AgingEntry:
     modified_at: datetime
     age_days: int
     adoption_count: int
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def tracked_documents(repo: Path) -> list[Path]:

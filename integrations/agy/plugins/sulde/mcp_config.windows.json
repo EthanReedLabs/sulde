@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "sulde-kb": {
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "./scripts/run-mcp.ps1"
+      ],
+      "env": {
+        "SULDE_HOST_PROVIDER": "agy"
+      }
+    }
+  }
+}

@@ -4,13 +4,16 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
+import sys
 import unittest
 from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 JOURNAL = ROOT / "scripts" / "release" / "install_transaction_journal.py"
+sys.path.insert(0, str(ROOT / "scripts/kb"))
 
 
 def load_journal():
@@ -23,6 +26,53 @@ def load_journal():
 
 
 class InstallTransactionJournalTests(unittest.TestCase):
+    def test_snapshot_reads_exact_crlf_nul_and_ctrl_z_bytes(self):
+        journal = load_journal()
+        payload = bytes(range(256)) + b"\r\n\x1a\x00end\r\n"
+        source = self.old_tree / "runtime.py"
+        source.write_bytes(payload)
+        content, _mode = journal._source_file(source)
+        self.assertEqual(content, payload)
+        private = self.recovery / "private-record"
+        journal._atomic_write(private, payload)
+        self.assertEqual(journal._read_secure(private), payload)
+        self.assertEqual(private.read_bytes(), payload)
+
+    def test_directory_sync_does_not_suppress_missing_target(self):
+        journal = load_journal()
+        with self.assertRaises(OSError):
+            journal._fsync_directory(self.root / "absent")
+
+    @unittest.skipUnless(os.name == "nt", "Windows private recovery DACL")
+    def test_windows_existing_untrusted_directory_is_rejected_not_repaired(self):
+        journal = load_journal()
+        from tests.windows_acl_fixture import private_directory, set_dacl
+        from windows_secure_store import current_sid
+        directory = private_directory(self.root / "unsafe-recovery")
+        set_dacl(directory, f"D:P(A;;FA;;;{current_sid()})(A;;FW;;;WD)")
+        for _ in range(2):
+            with self.assertRaisesRegex(journal.JournalError, "privacy"):
+                journal.begin_transaction(directory, self.descriptor(), snapshot_paths=(self.launcher,))
+        self.assertEqual(list(directory.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows private recovery DACL")
+    def test_windows_recovery_revalidates_directory_and_leaf_acl_drift(self):
+        journal = load_journal()
+        from tests.windows_acl_fixture import set_dacl
+        from windows_secure_store import current_sid
+        for target in ("transaction_root", "active_path", "journal_path", "snapshot_root"):
+            with self.subTest(target=target):
+                recovery = self.root / target
+                transaction = journal.begin_transaction(recovery, self.descriptor(), snapshot_paths=(self.launcher,))
+                transaction.append("prepared")
+                path = getattr(transaction, target)
+                before = transaction.active_path.read_bytes()
+                access = "FW" if path.is_dir() else "FR"
+                set_dacl(path, f"D:P(A;;FA;;;{current_sid()})(A;;{access};;;WD)")
+                with self.assertRaisesRegex(journal.JournalError, "privacy"):
+                    journal.load_active_transaction(recovery)
+                self.assertEqual(transaction.active_path.read_bytes(), before)
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -31,6 +81,7 @@ class InstallTransactionJournalTests(unittest.TestCase):
         self.old_tree.mkdir()
         (self.old_tree / "runtime.py").write_bytes(b"old runtime\r\n")
         (self.old_tree / "runtime.py").chmod(0o640)
+        self.old_runtime_mode = (self.old_tree / "runtime.py").stat().st_mode & 0o777
         self.launcher = self.root / "kb" / "bin" / "launcher"
         self.launcher.parent.mkdir(parents=True)
         self.launcher.write_bytes(b"old launcher\n")
@@ -112,11 +163,174 @@ class InstallTransactionJournalTests(unittest.TestCase):
         transaction.restore_snapshot()
         transaction.restore_snapshot()
         self.assertEqual((self.old_tree / "runtime.py").read_bytes(), b"old runtime\r\n")
-        self.assertEqual((self.old_tree / "runtime.py").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((self.old_tree / "runtime.py").stat().st_mode & 0o777, self.old_runtime_mode)
         self.assertFalse((self.old_tree / "extra").exists())
         self.assertEqual(self.launcher.read_bytes(), b"old launcher\n")
         self.assertFalse((self.root / "missing").exists())
         self.assertTrue(transaction.verify_restored_snapshot())
+
+    @unittest.skipUnless(os.name == "nt", "Windows held-directory deletion semantics")
+    def test_windows_held_same_version_cache_recovers_exactly_without_replacing_root(self):
+        from tests.windows_cache_fixture import held_directory
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor,
+                                                snapshot_paths=(self.old_tree, self.launcher))
+        transaction.append("prepared")
+        identity = self.old_tree.stat().st_ino
+        # Valid normal control: journal capture and readback work before the
+        # external native-cache boundary partially removes this directory.
+        self.assertTrue(transaction.verify_restored_snapshot())
+        with held_directory(self.old_tree):
+            with self.assertRaises(OSError) as blocked:
+                shutil.rmtree(self.old_tree)
+            self.assertEqual(blocked.exception.winerror, 32)
+            self.assertEqual(list(self.old_tree.iterdir()), [])
+            transaction.restore_snapshot()
+            self.assertTrue(transaction.verify_restored_snapshot())
+            self.assertEqual(self.old_tree.stat().st_ino, identity)
+            transaction.restore_snapshot()
+            self.assertTrue(transaction.verify_restored_snapshot())
+
+    @unittest.skipUnless(os.name == "nt", "Windows same-version partial recovery")
+    def test_windows_same_version_recovery_preserves_conflicting_user_bytes(self):
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor,
+                                                snapshot_paths=(self.old_tree, self.launcher))
+        transaction.append("prepared")
+        changed = self.old_tree / "runtime.py"
+        changed.write_bytes(b"concurrent change: do not overwrite\n")
+        with self.assertRaisesRegex(journal.JournalError, "in-place.*conflict"):
+            transaction.restore_snapshot()
+        self.assertEqual(changed.read_bytes(), b"concurrent change: do not overwrite\n")
+        self.assertEqual(transaction.stage, "prepared")
+
+    @unittest.skipUnless(os.name == "nt", "Windows occupied cross-version cache")
+    def test_windows_cross_version_partial_cache_recovers_without_replacing_root(self):
+        from tests.windows_cache_fixture import held_directory
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_plugin_tree_sha256"] = "2" * 64
+        descriptor["expected_postconditions"]["retirements"] = [{
+            "alias": str(self.old_tree), "alias_preexisting": False,
+            "prestate_tree_sha256": "2" * 64, "retired_tree_sha256": "2" * 64}]
+        transaction = journal.begin_transaction(self.recovery, descriptor,
+                                                snapshot_paths=(self.old_tree, self.launcher))
+        transaction.append("prepared")
+        identity = self.old_tree.stat().st_ino
+        with held_directory(self.old_tree):
+            with self.assertRaises(OSError) as blocked:
+                shutil.rmtree(self.old_tree)
+            self.assertEqual(blocked.exception.winerror, 32)
+            self.assertEqual(list(self.old_tree.iterdir()), [])
+            transaction.restore_snapshot()
+            transaction.restore_snapshot()
+            self.assertEqual(self.old_tree.stat().st_ino, identity)
+            self.assertTrue(transaction.verify_restored_snapshot())
+
+    @unittest.skipUnless(os.name == "nt", "Windows historical held-cache recovery")
+    def test_windows_sealed_historical_cache_uses_same_matching_byte_boundary(self):
+        from tests.windows_cache_fixture import held_directory
+        journal = load_journal()
+        historical = self.root / "historical-plugin"
+        historical.mkdir()
+        leaf = historical / "static.txt"
+        leaf.write_bytes(b"sealed static\r\n")
+        descriptor = self.descriptor()
+        descriptor["expected_postconditions"]["retirements"] = [{
+            "alias": str(historical), "alias_preexisting": False,
+            "alias_mode": "retained_directory", "prestate_tree_sha256": "2" * 64,
+            "retired_tree_sha256": "2" * 64}]
+        transaction = journal.begin_transaction(self.recovery, descriptor,
+            snapshot_paths=(self.old_tree, historical, self.launcher))
+        transaction.append("prepared")
+        identity = historical.stat().st_ino
+        leaf.unlink()
+        with held_directory(historical):
+            transaction.restore_in_place_cache(historical)
+            transaction.restore_snapshot()
+            self.assertTrue(transaction.verify_restored_snapshot())
+            self.assertEqual(historical.stat().st_ino, identity)
+            (historical / "foreign").write_bytes(b"keep")
+            with self.assertRaisesRegex(journal.JournalError, "in-place.*conflict"):
+                transaction.restore_snapshot()
+            self.assertEqual((historical / "foreign").read_bytes(), b"keep")
+            with self.assertRaisesRegex(journal.JournalError, "lacks sealed"):
+                transaction.restore_in_place_cache(self.root / "outside")
+
+    @unittest.skipUnless(os.name == "nt", "Windows matching partial cache recovery")
+    def test_windows_matching_partial_cache_resumes_with_nested_readers(self):
+        from tests.windows_cache_fixture import held_directory
+        journal = load_journal()
+        nested = self.old_tree / "runtime"
+        nested.mkdir()
+        (nested / "module.py").write_bytes(b"sealed module\r\n")
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor, snapshot_paths=(self.old_tree,))
+        transaction.append("prepared")
+        missing = self.old_tree / "runtime.py"
+        missing.unlink()
+        identity = (self.old_tree.stat().st_ino, nested.stat().st_ino)
+        with held_directory(self.old_tree), held_directory(nested):
+            transaction.restore_snapshot()
+            transaction.restore_snapshot()
+            self.assertEqual((self.old_tree.stat().st_ino, nested.stat().st_ino), identity)
+            self.assertTrue(transaction.verify_restored_snapshot())
+
+    @unittest.skipUnless(os.name == "nt", "Windows cache conflict ownership")
+    def test_windows_cache_unknown_entry_does_not_authorize_overlay(self):
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor, snapshot_paths=(self.old_tree,))
+        transaction.append("prepared")
+        unknown = self.old_tree / "unknown-user-file"
+        unknown.write_bytes(b"keep")
+        with self.assertRaisesRegex(journal.JournalError, "in-place.*conflict"):
+            transaction.restore_snapshot()
+        self.assertEqual(unknown.read_bytes(), b"keep")
+
+    @unittest.skipUnless(os.name == "nt", "Windows cache hard-link ownership")
+    def test_windows_cache_hardlink_does_not_authorize_overlay(self):
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor, snapshot_paths=(self.old_tree,))
+        transaction.append("prepared")
+        outside = self.root / "hardlink-reader"
+        try:
+            os.link(self.old_tree / "runtime.py", outside)
+        except PermissionError as error:
+            self.skipTest(f"native hard-link fixture creation denied by test environment: {error.winerror}")
+        with self.assertRaisesRegex(journal.JournalError, "in-place.*conflict"):
+            transaction.restore_snapshot()
+        self.assertEqual(outside.read_bytes(), b"old runtime\r\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows no-replace publication")
+    def test_windows_cache_file_created_during_publication_is_not_overwritten(self):
+        journal = load_journal()
+        descriptor = self.descriptor()
+        descriptor["registry"]["old_version"] = descriptor["registry"]["new_version"]
+        transaction = journal.begin_transaction(self.recovery, descriptor, snapshot_paths=(self.old_tree,))
+        transaction.append("prepared")
+        destination = self.old_tree / "runtime.py"
+        destination.unlink()
+        rename = os.rename
+
+        def concurrent_writer(source, target):
+            if Path(target) == destination:
+                destination.write_bytes(b"concurrent file\n")
+            return rename(source, target)
+
+        with mock.patch.object(journal.os, "rename", side_effect=concurrent_writer):
+            with self.assertRaises(FileExistsError):
+                transaction.restore_snapshot()
+        self.assertEqual(destination.read_bytes(), b"concurrent file\n")
+        self.assertTrue(transaction.active_path.exists())
 
     def test_truncation_snapshot_corruption_and_metadata_drift_fail_closed(self) -> None:
         journal = load_journal()
@@ -230,12 +444,15 @@ class InstallTransactionJournalTests(unittest.TestCase):
                                          expected_descriptor_sha256=digest)
         for ancestor in (self.recovery, self.recovery / "transactions", self.recovery / "snapshots"):
             with self.subTest(ancestor=ancestor.name):
-                ancestor.chmod(0o755)
-                try:
-                    with self.assertRaisesRegex(journal.JournalError, "mode"):
-                        load()
-                finally:
-                    ancestor.chmod(0o700)
+                # Windows chmod does not implement Unix ownership/mode bits.
+                # Link rejection below remains exercised on both platforms.
+                if os.name != "nt":
+                    ancestor.chmod(0o755)
+                    try:
+                        with self.assertRaisesRegex(journal.JournalError, "mode"):
+                            load()
+                    finally:
+                        ancestor.chmod(0o700)
                 held = ancestor.with_name(ancestor.name + "-held")
                 ancestor.rename(held)
                 ancestor.symlink_to(held, target_is_directory=True)

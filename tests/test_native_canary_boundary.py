@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts/release'))
-from native_pretool_canary import NativeCanary, NativeCanaryError
+from native_advisory_canary import NativeCanary, NativeCanaryError
 
 
 class NativeCanaryBoundaryTests(unittest.TestCase):

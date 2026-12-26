@@ -40,6 +40,7 @@ PUBLIC_LAUNCHERS = frozenset(
         "mem-sync",
         "model-dispatch",
         "intent-guardian",
+        "sulde-hygiene",
         ".sulde-launchers.json",
         ".sulde-command-effects.json",
     }

@@ -5,18 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import runpy
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = REPO_ROOT / "tools" / "kb-index" / "golden-mem.jsonl"
-_HOOK_LIB = REPO_ROOT / "hooks" / "lib"
-kb_cli = SimpleNamespace(**runpy.run_path(str(_HOOK_LIB / "kb_cli.py")))
-mem_recall = SimpleNamespace(**runpy.run_path(str(_HOOK_LIB / "mem_recall.py")))
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
+mem_recall = _load_runtime_module("hooks/lib/mem_recall.py", name="mem_recall")
 
 
 class GoldenError(RuntimeError):

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sulde.hook-observer</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__SULDE_SOURCE_ROOT__/scripts/kb/observer_runner.py</string>
+        <string>--log</string>
+        <string>__SULDE_KB_HOME__/logs/hook-observer-active.log</string>
+        <string>--legacy-log</string>
+        <string>__SULDE_KB_HOME__/hook-observer.log</string>
+        <string>--result-file</string>
+        <string>__SULDE_KB_HOME__/logs/hook-observer-last.json</string>
+        <string>--</string>
+        <string>__SULDE_SCHEDULER_PYTHON__</string>
+        <string>-B</string>
+        <string>__SULDE_SOURCE_ROOT__/scripts/kb/life-health.py</string>
+        <string>--home</string>
+        <string>__SULDE_KB_HOME__</string>
+        <string>--aggregate</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__SULDE_USER_BIN__:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>SULDE_KB_HOME</key>
+        <string>__SULDE_KB_HOME__</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+</dict>
+</plist>

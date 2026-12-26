@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -250,6 +251,136 @@ class LauncherContractTests(unittest.TestCase):
                 (neutral_kb / "venv").resolve()
             )
         )
+
+    def test_rebound_launcher_preserves_streams_arguments_environment_and_exit(self) -> None:
+        venv.EnvBuilder(with_pip=False).create(self.home / "venv")
+        target = self.root / "scripts" / "kb" / "intent-guardian.py"
+        target.write_text(
+            "import json,os,sys\n"
+            "from pathlib import Path\n"
+            "with Path(os.environ['LAUNCHER_TEST_COUNT']).open('a', encoding='utf-8') as stream:\n"
+            "    stream.write('once\\n')\n"
+            "print(json.dumps({'input': sys.stdin.read(), 'argv': sys.argv[1:],\n"
+            " 'prefix': sys.prefix, 'marker': os.environ['LAUNCHER_TEST_MARKER'],\n"
+            " 'rebound': os.environ.get('SULDE_LAUNCHER_INTERPRETER_REBOUND'),\n"
+            " 'no_bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE')}, ensure_ascii=False))\n"
+            "print('stderr: 中文完整', file=sys.stderr)\n"
+            "raise SystemExit(int(sys.argv[1]))\n",
+            encoding="utf-8",
+        )
+        installed = self.module.install_launchers(self.home, self.root)
+        counter = Path(self.temp.name) / "execution-count.txt"
+        environment = self.environment.copy()
+        environment.update(
+            LAUNCHER_TEST_COUNT=str(counter),
+            LAUNCHER_TEST_MARKER="环境保留",
+            PYTHONFAULTHANDLER="1",
+            PYTHONUTF8="1",
+        )
+        arguments = ["带 空格", 'quoted"value', "trailing\\", ""]
+        for index, exit_code in enumerate((0, 7), start=1):
+            with self.subTest(exit_code=exit_code):
+                completed = subprocess.run(
+                    [sys.executable, "-B", str(self.home / "bin" / "intent-guardian"),
+                     str(exit_code), *arguments],
+                    input="stdin: 中文\nsecond line\n".encode("utf-8"),
+                    capture_output=True,
+                    env=environment,
+                    timeout=20,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                self.assertEqual(completed.returncode, exit_code, completed.stderr)
+                actual = json.loads(completed.stdout.decode("utf-8", "strict"))
+                self.assertEqual(actual["input"], "stdin: 中文\nsecond line\n")
+                self.assertEqual(actual["argv"], [str(exit_code), *arguments])
+                self.assertEqual(Path(actual["prefix"]).resolve(), Path(installed["interpreter_prefix"]).resolve())
+                self.assertEqual(actual["marker"], "环境保留")
+                self.assertEqual(actual["rebound"], "1")
+                self.assertEqual(actual["no_bytecode"], "1")
+                self.assertEqual(completed.stderr.decode("utf-8", "strict"), "stderr: 中文完整\n")
+                self.assertEqual(counter.read_text(encoding="utf-8").splitlines(), ["once"] * index)
+
+    def test_interpreter_handoff_is_hidden_on_windows_and_exec_on_posix(self) -> None:
+        self.module.install_launchers(self.home, self.root)
+        launcher = self.home / "bin" / "intent-guardian"
+        tree = ast.parse(launcher.read_text(encoding="utf-8"))
+        rebind = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_rebind_interpreter")
+        body = compile(ast.Module(body=[rebind], type_ignores=[]), str(launcher), "exec")
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                fake_os = mock.Mock(name=platform, path=mock.Mock(wraps=os.path))
+                fake_os.name = platform
+                fake_os.path.isfile = mock.Mock(return_value=True)
+                fake_process = mock.Mock()
+                fake_process.CREATE_NO_WINDOW = 0x08000000
+                fake_process.run.return_value.returncode = 7
+                fake_os.execve.side_effect = SystemExit(11)
+                namespace = {
+                    "os": fake_os, "sys": mock.Mock(executable="other-python", prefix="other-prefix", argv=[str(launcher), "payload"]),
+                    "subprocess": fake_process, "__file__": str(launcher),
+                    "EXPECTED_INTERPRETER": "pinned-python", "EXPECTED_INTERPRETER_PREFIX": "pinned-prefix",
+                    "EXPECTED_INTERPRETER_SHA256": "digest", "_sha256": lambda _: "digest",
+                    "NO_BYTECODE_ENV": {"PYTHONDONTWRITEBYTECODE": "1"},
+                    "_fail": mock.Mock(side_effect=AssertionError("unexpected startup failure")),
+                }
+                exec(body, namespace)
+                with self.assertRaises(SystemExit) as result:
+                    namespace["_rebind_interpreter"]()
+                self.assertEqual(result.exception.code, 7 if platform == "nt" else 11)
+                expected_argv = ["pinned-python", str(launcher.absolute()), "payload"]
+                expected_env = {"PYTHONDONTWRITEBYTECODE": "1", "SULDE_LAUNCHER_INTERPRETER_REBOUND": "1"}
+                if platform == "nt":
+                    fake_process.run.assert_called_once_with(
+                        expected_argv, env=expected_env,
+                        stdin=namespace["sys"].stdin, stdout=namespace["sys"].stdout,
+                        stderr=namespace["sys"].stderr, creationflags=0x08000000,
+                    )
+                    fake_os.execve.assert_not_called()
+                else:
+                    fake_os.execve.assert_called_once_with("pinned-python", expected_argv, expected_env)
+                    fake_process.run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "real Windows PowerShell bridge")
+    @unittest.skipIf(bool(os.environ.get("SULDE_ISOLATED_TEST_ROOT")),
+                     "MXC denies PowerShell startup; covered by native fixture supplement")
+    def test_powershell_path_python_reaches_pinned_stable_bridge_once(self) -> None:
+        venv.EnvBuilder(with_pip=False).create(self.home / "venv")
+        counter = Path(self.temp.name) / "bridge-count.txt"
+        message = "桥接：中文与 🙂"
+        target = self.root / "scripts/kb/intent-guardian.py"
+        target.write_text(
+            "import json,sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['codex-hook', 'session-start'], sys.argv\n"
+            f"assert Path(sys.prefix).resolve() == Path({str(self.home / 'venv')!r}).resolve()\n"
+            f"with Path({str(counter)!r}).open('a') as stream: stream.write('once\\n')\n"
+            "payload = json.load(sys.stdin)\n"
+            "print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart',\n"
+            " 'additionalContext': payload['prompt']}}, ensure_ascii=False))\n",
+            encoding="utf-8",
+        )
+        self.module.install_launchers(self.home, self.root)
+        wrapper = self.plugin / "scripts"
+        wrapper.mkdir(parents=True, exist_ok=True)
+        for name in ("run-hook.ps1", "_hook_observer.py", "_recovery_defer.py"):
+            shutil.copy2(ROOT / "integrations/codex/plugins/sulde/scripts" / name, wrapper / name)
+        (wrapper / "session-start.py").write_text("raise SystemExit(91)\n", encoding="utf-8")
+        system = Path(os.environ.get("SystemRoot", 'C' ':/Windows'))
+        environment = {key: value for key, value in self.environment.items() if not key.startswith("SULDE_")}
+        environment.update(SULDE_HOME=str(self.home), SULDE_KB_HOME=str(self.home / "data/kb"),
+                           PATH=str(Path(sys._base_executable).parent) + os.pathsep + str(system / "System32"),
+                           PYTHONUTF8="0", PYTHONIOENCODING="ascii")
+        payload = json.dumps({"session_id": "temporary-bridge-fixture", "cwd": str(self.plugin),
+                              "hook_event_name": "SessionStart", "prompt": message}, ensure_ascii=False)
+        result = subprocess.run(
+            [str(system / "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile",
+             "-NonInteractive", "-File", str(wrapper / "run-hook.ps1"), "session-start"],
+            input=payload.encode("utf-8"), capture_output=True, env=environment,
+            timeout=20, creationflags=0x08000000,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], message)
+        self.assertEqual(counter.read_text().splitlines(), ["once"])
+        self.assertNotIn(b"advisory_unavailable", result.stderr)
 
     def test_launcher_target_cannot_create_bytecode_without_caller_environment(self) -> None:
         target = self.root / "scripts" / "kb" / "intent-guardian.py"
@@ -1013,81 +1144,83 @@ class LauncherContractTests(unittest.TestCase):
     def test_generated_launcher_fails_closed_after_runtime_change(self) -> None:
         self.module.install_launchers(self.home, self.root)
         launcher = self.home / "bin" / "intent-guardian"
-        healthy = subprocess.run(
-            [sys.executable, str(launcher), "--sulde-launcher-probe"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        healthy = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         self.assertEqual(healthy.returncode, 0, healthy.stderr)
         self.assertTrue(json.loads(healthy.stdout)["healthy"])
 
-        (self.root / "scripts" / "kb" / "shared.py").write_text(
-            "VALUE = 3\n", encoding="utf-8"
-        )
-        stale = subprocess.run(
-            [sys.executable, str(launcher), "--sulde-launcher-probe"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        (self.root / "scripts" / "kb" / "shared.py").write_text("VALUE = 3\n", encoding="utf-8")
+        stale = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         self.assertEqual(stale.returncode, 2)
         self.assertIn("runtime digest changed", stale.stderr)
         self.assertIn("--launchers-only", stale.stderr)
         self.assertNotIn("--repair-generated-bytecode", stale.stderr)
 
     def test_generated_launcher_matches_nested_runtime_digest_order(self) -> None:
-        nested = (
-            self.root
-            / "scripts"
-            / "kb"
-            / "intent_guardian_parts"
-            / "policy.py"
-        )
+        nested = self.root / "scripts" / "kb" / "intent_guardian_parts" / "policy.py"
         nested.parent.mkdir(parents=True)
         nested.write_text("POLICY = 'sealed'\n", encoding="utf-8")
 
-        self.module.install_launchers(
-            self.home,
-            self.root,
-            environment=self.environment,
-        )
-        installed = self.module.verify_installation(
-            self.home,
-            expected_source_root=self.root,
-            environment=self.environment,
-        )
+        self.module.install_launchers(self.home, self.root, environment=self.environment)
+        installed = self.module.verify_installation(self.home, expected_source_root=self.root, environment=self.environment)
         self.assertTrue(installed["healthy"], installed["issues"])
 
         launcher = self.home / "bin" / "intent-guardian"
-        healthy = subprocess.run(
-            [sys.executable, str(launcher), "--sulde-launcher-probe"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.environment,
-            check=False,
-        )
+        healthy = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=self.environment, check=False)
         self.assertEqual(healthy.returncode, 0, healthy.stderr)
         self.assertTrue(json.loads(healthy.stdout)["healthy"])
 
         nested.write_text("POLICY = 'drifted'\n", encoding="utf-8")
-        stale = subprocess.run(
-            [sys.executable, str(launcher), "--sulde-launcher-probe"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.environment,
-            check=False,
-        )
+        stale = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=self.environment, check=False)
         self.assertEqual(stale.returncode, 2)
         self.assertIn("runtime digest changed", stale.stderr)
+
+    def _sealed_probe(self) -> tuple[Path, dict]:
+        generation = self.seal_generation()
+        self.module.install_launchers(self.home, self.root, environment=self.environment)
+        launcher = self.home / "bin" / "intent-guardian"
+        completed = subprocess.run(
+            [sys.executable, "-B", str(launcher), "--sulde-launcher-probe"],
+            capture_output=True, text=True, encoding="utf-8", env=self.environment,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            check=False,
+            errors="replace",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["generation"], generation)
+        self.assertEqual(result["runtime_tree_sha256"], self.module.runtime_tree_digest(self.root))
+        self.assertEqual(result["runtime_sha256"], self.module.runtime_digest(self.root))
+        return launcher, result
+
+    def test_generated_sealed_probe_matches_mixed_case_tree_order(self) -> None:
+        upper, lower = self.root / "Z-sealed.txt", self.root / "a-sealed.txt"
+        upper.write_bytes(b"sealed-upper\r\n")
+        lower.write_bytes(b"sealed-lower\x00")
+        before = self.module.runtime_tree_digest(self.root)
+        launcher, _ = self._sealed_probe()
+        self.assertEqual(self.module.runtime_tree_digest(self.root), before)
+        upper.write_bytes(b"changed-upper\r\n")
+        changed = subprocess.run(
+            [sys.executable, "-B", str(launcher), "--sulde-launcher-probe"],
+            capture_output=True, text=True, encoding="utf-8", env=self.environment,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            check=False,
+            errors="replace",
+        )
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("runtime tree digest changed", changed.stderr)
+
+    def test_generated_sealed_probe_matches_component_prefix_tree_order(self) -> None:
+        nested = self.root / "docs" / "part" / "item.txt"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"nested\n")
+        (nested.parent.parent / "part.txt").write_bytes(b"sibling\n")
+        self._sealed_probe()
+
+    def test_generated_probe_matches_mixed_case_runtime_code_order(self) -> None:
+        (self.root / "scripts/kb/Z-sealed.py").write_bytes(b"# upper\n")
+        (self.root / "scripts/kb/a-sealed.py").write_bytes(b"# lower\n")
+        self._sealed_probe()
 
     def test_statusline_launcher_preserves_degraded_output_from_nonzero_probe(self) -> None:
         target = self.root / "scripts" / "kb" / "sulde-statusline.py"
@@ -1096,72 +1229,79 @@ class LauncherContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.module.install_launchers(self.home, self.root)
-        completed = subprocess.run(
-            [sys.executable, str(self.home / "bin" / "sulde-statusline.py")],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        completed = subprocess.run([sys.executable, str(self.home / "bin" / "sulde-statusline.py")], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), "sulde 🔴(contract paused)")
 
     def test_transitive_mcp_server_change_marks_runtime_stale(self) -> None:
-        self.module.install_launchers(self.home, self.root)
-        (self.root / "tools" / "kb-mcp" / "server.py").write_text(
-            "# damaged server\n", encoding="utf-8"
-        )
+        installed = self.module.install_launchers(self.home, self.root)
+        (self.root / "tools" / "kb-mcp" / "server.py").write_text("# damaged server\n", encoding="utf-8")
 
-        verified = self.module.verify_installation(
-            self.home,
-            expected_source_root=self.root,
-        )
+        verified = self.module.verify_installation(self.home, expected_source_root=self.root)
         self.assertFalse(verified["healthy"])
-        self.assertTrue(
-            any("runtime digest" in issue for issue in verified["issues"]),
-            verified["issues"],
-        )
+        self.assertTrue(any("runtime digest" in issue for issue in verified["issues"]), verified["issues"])
 
         launcher = self.home / "bin" / "sulde-kb-mcp"
-        probe = subprocess.run(
-            [sys.executable, str(launcher), "--sulde-launcher-probe"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        probe = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        # The host copy is stale; the selected retained code is still intact.
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        retained = Path(installed["launchers"]["sulde-kb-mcp"]["source_root"])
+        self.assertEqual(Path(json.loads(probe.stdout)["target"]), retained / "scripts/kb/kb-mcp")
+        (retained / "tools/kb-mcp/server.py").write_text("# damaged retained server\n", encoding="utf-8")
+        probe = subprocess.run([sys.executable, str(launcher), "--sulde-launcher-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         self.assertEqual(probe.returncode, 2)
         self.assertIn("runtime digest changed", probe.stderr)
+
+    @unittest.skipIf(os.name == "nt", "requires a POSIX shell")
+    def test_bootstrap_launchers_only_supports_all_posix_hosts(self) -> None:
+        bash = "/bin/bash" if sys.platform == "darwin" else shutil.which("bash")
+        self.assertIsNotNone(bash)
+        for host in ("codex", "claude", "auto"):
+            with self.subTest(host=host):
+                home = self.home / host
+                environment = {**os.environ, "SULDE_HOME": str(home),
+                    "SULDE_KB_HOME": str(home), "SULDE_LAUNCHER_HOME": str(home)}
+                if host == "auto":
+                    for key in ("CODEX_THREAD_ID", "CODEX_CI"):
+                        environment.pop(key, None)
+                    environment["CLAUDECODE"] = "1"
+                result = subprocess.run([bash, str(BOOTSTRAP), "--launchers-only", "--host", host],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=environment, timeout=30, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("SULDE LAUNCHERS: READY", result.stdout)
+                for name in ("venv", "kb.db", "memory.db"):
+                    self.assertFalse((home / name).exists(), name)
+                verified = self.module.verify_installation(home, expected_source_root=ROOT)
+                self.assertTrue(verified["healthy"], verified["issues"])
 
     @unittest.skipIf(os.name == "nt", "requires a POSIX shell")
     def test_bootstrap_launchers_only_has_no_venv_or_index_side_effect(self) -> None:
         bash = shutil.which("bash")
         self.assertIsNotNone(bash)
-        environment = os.environ.copy()
-        environment["SULDE_KB_HOME"] = str(self.home)
-        completed = subprocess.run(
-            [str(bash), str(BOOTSTRAP), "--launchers-only", "--host", "codex"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=environment,
-            timeout=30,
-            check=False,
-        )
+        environment = {**os.environ, "SULDE_KB_HOME": str(self.home)}
+        completed = subprocess.run([str(bash), str(BOOTSTRAP), "--launchers-only", "--host", "codex"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=30, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("SULDE LAUNCHERS: READY", completed.stdout)
         self.assertFalse((self.home / "venv").exists())
         self.assertFalse((self.home / "kb.db").exists())
         self.assertFalse((self.home / "memory.db").exists())
-        verified = self.module.verify_installation(
-            self.home,
-            expected_source_root=ROOT,
-        )
+        verified = self.module.verify_installation(self.home, expected_source_root=ROOT)
         self.assertTrue(verified["healthy"], verified["issues"])
+
+    def test_sulde_hygiene_launcher_executes_without_caller_pythonpath(self) -> None:
+        installed = self.module.install_launchers(self.home, ROOT, environment=self.environment)
+        self.assertIn("sulde-hygiene", installed["launchers"])
+        verified = self.module.verify_installation(self.home, expected_source_root=ROOT, environment=self.environment)
+        self.assertTrue(verified["healthy"], verified["issues"])
+        launcher = self.home / "bin" / "sulde-hygiene"
+        self.assertTrue(launcher.is_file())
+        outside_cwd = Path(self.temp.name)
+        env = {**self.environment, "PYTHONPATH": "", "PYTHONDONTWRITEBYTECODE": "1"}
+        completed = subprocess.run([sys.executable, "-B", str(launcher), "--help"], cwd=outside_cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("sulde-hygiene", completed.stdout)
 
 
 if __name__ == "__main__":

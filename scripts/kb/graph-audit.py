@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import runpy
 import sqlite3
 import subprocess
 import sys
@@ -17,17 +16,24 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+try:
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
 
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
 
 
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
 DEFAULT_SAMPLE = 20
-_truth = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tools/kb-index/memory.py"))
-source_truth = _truth["source_truth"]
-source_review_hint = _truth["source_review_hint"]
-correction_candidate = _truth["correction_candidate"]
+_truth = _load_runtime_module("tools/kb-index/memory.py", name="memory")
+source_truth = _truth.source_truth
+source_review_hint = _truth.source_review_hint
+correction_candidate = _truth.correction_candidate
 VERDICTS = ("supported", "unsupported", "uncertain")
 
 AUDIT_INSTRUCTIONS = """\
@@ -38,7 +44,7 @@ AUDIT_INSTRUCTIONS = """\
 - uncertain：原文信息不足以可靠判断、指代不清，或只能弱推断。
 - temporal_modal 独立核查时间/模态：目标、计划、提案、反事实、PLANNED/NOT_READY 不能判为当前已达成事实。
 - predicate_object 独立核查完整谓词及宾语：因果结果的关键限定不可丢失，词语重合不等于关系成立。
-- 例如 Apollo —定位为→ 顶尖教练系统，来源末尾为 PLANNED/NOT_READY，temporal_modal 必须 unsupported。
+- 例如 SyntheticApplication —定位为→ 示例检索系统，来源末尾为 PLANNED/NOT_READY，temporal_modal 必须 unsupported。
 - 例如 stale build —导致→ iOS walkthrough probe，来源为旧 app 让 probe 未携带最新 marker，宾语丢失关键谓词，predicate_object 必须 unsupported 或 uncertain。
 - verdict 只有两个独立维度都 supported 才能 supported；任一 unsupported 则 unsupported，否则 uncertain。
 - 关键词启发式只产生 inconclusive 待审提示，不代表人工裁决，也不可据此隐藏边。\n- 不使用外部知识补足证据；宁可 uncertain，不把推测判为 supported。
@@ -75,15 +81,7 @@ class Judgment:
     predicate_object: str = "uncertain"
 
 
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
-
-
-def load_edges(database: Path) -> tuple[list[Edge], list[Edge]]:
-    """Return sourced and NULL-lineage edges without mutating the database."""
+def sqlite_edge_rows(database: Path):
     if not database.is_file():
         raise AuditError(f"memory database not found: {database}")
     try:
@@ -106,6 +104,28 @@ def load_edges(database: Path) -> tuple[list[Edge], list[Edge]]:
             connection.close()
     except sqlite3.Error as error:
         raise AuditError(f"cannot read memory database: {error}") from error
+    return rows
+
+
+def graph_observer(home: Path):
+    config = home / "storage.json"
+    if not (os.environ.get("SULDE_STORAGE_CONFIG") or config.exists() or config.is_symlink()):
+        return None, None
+    try:
+        observer = _load_runtime_module("tools/kb-index/pg_observe.py", name="pg_observe")
+        return observer, observer.target_for(home)
+    except Exception as error:
+        raise AuditError(f"configured graph routing unavailable ({type(error).__name__}); no fallback") from error
+
+
+def load_edges(database: Path) -> tuple[list[Edge], list[Edge]]:
+    """Return sourced and NULL-lineage edges from the configured read-only store."""
+    try:
+        observer, target = graph_observer(database.parent)
+        rows = (observer.graph_edges(database.parent) if target is not None and target.backend == "postgres"
+                else sqlite_edge_rows(database))
+    except Exception as error:
+        raise AuditError(f"configured graph source unavailable ({type(error).__name__}); no fallback") from error
 
     edges = [
         Edge(
@@ -243,7 +263,7 @@ def judge_edge(edge: Edge, llm_cmd: str) -> Judgment:
                 temporal = max((temporal, hint["temporal_modal"]), key=rank.get)
                 predicate = max((predicate, hint["predicate_object"]), key=rank.get)
                 reason += "; " + hint["reason"]
-            if (edge.truth_source_sha256 == _truth["graph_digest"](edge.content)
+            if (edge.truth_source_sha256 == _truth.graph_digest(edge.content)
                     and edge.truth_status in {"goal", "planned", "not_ready", "counterfactual", "unsupported"}):
                 temporal = "unsupported"
             verdict = max((temporal, predicate), key=rank.get)
@@ -417,6 +437,9 @@ def main() -> int:
         selected = select_edges(sourced, None if args.all else args.sample, today)
         if args.dry_run:
             print_dry_run(len(sourced), len(selected), len(shared))
+            observer, target = graph_observer(home)
+            if target is not None:
+                print(f"storage={target.backend} store_id={target.store_id} source={target.database('memory')}")
             return 0
         judgments = [judge_edge(edge, args.llm_cmd) for edge in selected]
         mode = "all" if args.all else f"sample={args.sample}"

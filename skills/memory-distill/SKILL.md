@@ -10,18 +10,31 @@ description: 会话内记忆蒸馏——当前 Claude Code 或 Codex 宿主读�
 sulde-mem 的存取是零 LLM 的;**智能加工在这里发生**——由当前 Claude Code 或 Codex
 会话执行,产出走 CLI 确定性落库,每条可审计。不得因为另一宿主也已安装而切换提供方。
 
-## 流程(五步,全程本仓库 CLI)
+## 流程(五步,使用当前宿主与稳定 CLI)
 
 ### 1. 拉取待蒸馏窗口
 
 ```bash
-SULDE_KB_HOME="${SULDE_KB_HOME:-${SULDE_HOME:-$HOME/.sulde}/data/kb}"
+export SULDE_KB_HOME="${SULDE_KB_HOME:-${SULDE_HOME:-$HOME/.sulde}/data/kb}"
 SULDE_KB_INDEX="${SULDE_HOME:-$HOME/.sulde}/bin/kb-index"
-STATE="$SULDE_KB_HOME/distill-state.json"   # {last_id: N},不存在则从头
-"$SULDE_KB_INDEX" mem-recent -n 100  # 或按 last_id 过滤
+"$SULDE_KB_INDEX" mem-distill-status
+"$SULDE_KB_INDEX" mem-recent -n 100
 ```
 
-窗口原则:一次蒸馏 ≤100 条;超出分批,先近后远。
+窗口原则:一次手工蒸馏 ≤100 条；先按当前任务选定项目，`mem-recent` 可加 `--project`
+限定真实项目。逐条保留来源 ID 和摘要，不从“最近 N 条”推断历史已经全部处理。
+
+`mem-distill-status` 是只读诊断，不初始化队列、不调用模型、不登记图谱或重建候选。
+`uninitialized` 表示缺库或尚无持久队列，覆盖为 unknown；`unavailable` 表示存储、类型或
+部分 schema 异常，保留问题在本任务报告，不自动建库、修表或切换存储，也不锁住业务。
+旧版没有该命令时说明诊断能力缺失、覆盖 unknown，继续已授权的手工审查，不要求升级
+或重开会话才能工作。不要为查状态直接运行自动 worker：它可能发起模型调用和写入。
+
+`ready` 时以 `summary` 的持久状态为准：`scan_id` 只表示已登记扫描边界；
+`processed_id` 是处理前沿，仍须同时报告 `coverage/jobs/pending_ranges` 和
+`legacy_coverage_unknown_through`。`tracked_coverage_complete` 仅限已登记来源，
+不能证明旧历史、候选资格或正式知识入库全部完成。`distill-state.json` 是兼容投影，
+不得手写它，也不得用其中的 `last_id` 筛掉本轮未审查来源。
 
 ### 2. 阅读原文,产出结构化抽取(你的智能在这一步)
 
@@ -29,9 +42,9 @@ STATE="$SULDE_KB_HOME/distill-state.json"   # {last_id: N},不存在则从头
 
 ```json
 {
-  "entities": [{"name": "双存储宇宙", "type": "incident"}],
+  "entities": [{"name": "检索维度不一致", "type": "现象"}, {"name": "维度迁移遗漏", "type": "缺陷"}],
   "edges": [
-    {"src": "Spill错误", "rel": "root_caused_by", "dst": "维度不匹配merge", "entry_id": 2851, "confidence": 0.95}
+    {"src": "检索维度不一致", "rel": "root_caused_by", "dst": "维度迁移遗漏", "entry_id": 2851, "confidence": 0.95}
   ],
   "lessons": [
     {
@@ -54,9 +67,11 @@ STATE="$SULDE_KB_HOME/distill-state.json"   # {last_id: N},不存在则从头
 抽取纪律:
 - 实体用**中文短名词**,同一事物全窗口统一叫法(共指消解是你的职责)
 - 边必须能从原文支撑,`entry_id` 标出处;推断的边 confidence ≤0.7
-- **宁缺毋滥**:一次蒸馏 5-15 条边是健康量,不要为凑数建边
+- **宁缺毋滥**:不为凑数建边；按下述每批最多 3 条边分批
 - lessons 只收"下次会再用到"的;一次 ≤5 条。每条使用 Layer1 问题卡结构，必须含
   问题语境、症状/差异、证据状态和四类样本；样本来源区分 `observed|constructed`
+- 记忆中的 Agent 完成声明只作线索；verified 必须回读能支持该结论的实际来源。
+  缺少来源、只有自述或测试替身时明确限定或标 inconclusive，不把构造输入写成生产事故。
 
 ### 3. 图谱落库
 
@@ -68,22 +83,29 @@ STATE="$SULDE_KB_HOME/distill-state.json"   # {last_id: N},不存在则从头
 "$SULDE_KB_INDEX" mem-annotate --json '<仅图谱字段和当前宿主 extracted_by 的 JSON>'
 ```
 
-### 4. lessons 路由(人工门禁不可绕)
+### 4. lessons 路由与正式入库
 
 逐条判断:
 - 跨项目通用、够格进 KB → 走 `/sediment` 流程(判重/脱敏/成文全套)
 - 项目私有或还不成熟 → 保留在蒸馏记录里,下次复审
 
-### 5. 更新状态 + 记录
+复用已有授权和宿主权限，不另建 Sulde 审批门。候选 Markdown、图谱登记和隔离数据库
+不等于正式知识；只有正式目标的提交回执及独立 get/search 回读，才能报告已入 kb.db。
 
-```bash
-echo '{"last_id": <本次最大id>, "ts": "<ISO时间>"}' > $STATE
-```
+### 5. 记录本轮结果，不手写全局水位
 
-向用户汇报:窗口条数、入图边数、沉淀候选数与去向。
+在现有任务报告记录本轮实际审查的来源 ID/摘要、图谱回执、候选去向、正式入库回读及
+未解决项。手工抽取结果不自动结算 worker 的任务；不得把窗口最大 ID 写成已处理水位，
+也不得调用内部 finish 来伪造租约或覆盖范围。
+
+自动 worker 自己持久化来源分组→入队→租约→结果，再生成兼容投影；图谱送达、候选
+投影、知识资格和正式发布各有结果。已处理、已投影、已入正式库须分开报告。失败任务
+和 pending range 保留；缺失候选文件不代表没有工作，不通过手改 JSON 消除告警。
+
+向用户汇报实际窗口条数、入图边数、候选数与去向；全局覆盖只引用只读队列状态及范围。
 
 以 created / already_present 回执及独立回读为准；conflict 不覆盖旧来源，unknown
-不重新执行写入。保留请求摘要和问题供 reconcile-verifications 独立验证。
+不盲目重新执行写入。保留请求摘要和问题，先经正式读取入口核对实际结果。
 蒸馏本身是本任务目标时，未完成的登记不能报成功；普通业务任务中的可选里程碑增强
 失败，则先在已授权的任务报告保留候选，不阻断不依赖该结果的业务工作。
 
@@ -95,5 +117,6 @@ echo '{"last_id": <本次最大id>, "ts": "<ISO时间>"}' > $STATE
 
 ## 铁律
 
-- 抽取产物只进 memory.db(本地私有);进 KB 的唯一通道是 /sediment
+- 抽取、资格与发布分层；手工候选复用 /sediment，自动发布须使用既有目标绑定配置与
+  资格/提交/回读链。此 Skill 不自动启用它，也不把手工工作标成自动任务完成。
 - 不修改 mem_entries 原文——原文即真相,蒸馏只做增量标注

@@ -39,11 +39,23 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any
+
+
+def _load_sibling(name: str, script: str | None = None):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        loader = sys.modules.get("sulde.loader") or importlib.import_module("sulde.loader")
+        return loader.load_module(Path(__file__).resolve().with_name(script or f"{name}.py"), name=name)
 
 
 USAGE_REPORT_SCHEMA = "sulde-usage-report-v1"
@@ -59,6 +71,7 @@ _USAGE_INT_KEYS = {
     "input_tokens": "input_tokens",
     "output_tokens": "output_tokens",
     "cached_input_tokens": "cached_input_tokens",
+    "cache_read_tokens": "cached_input_tokens",
     "cache_read_input_tokens": "cached_input_tokens",
     "cache_creation_input_tokens": "cache_write_input_tokens",
     "cache_write_input_tokens": "cache_write_input_tokens",
@@ -77,6 +90,13 @@ def _canonical(value: Any) -> bytes:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Write cursor/report state atomically: tmp file, fsync, rename, fsync dir."""
+    if os.name == "nt":
+        from contextlib import closing
+        ensure_private_directory = _load_sibling("windows_secure_store", "windows_secure_store.py").ensure_private_directory
+        raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        with closing(ensure_private_directory(path.parent)) as directory:
+            directory.publish(path.name, raw, replace=True)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
@@ -137,7 +157,17 @@ def _usage_from_mapping(mapping: dict[str, Any]) -> dict[str, int] | None:
 def _recognized_usage(record: dict[str, Any], provider: str) -> str | None:
     """Classify one provider line as cumulative or per-turn usage evidence."""
     record_type = str(record.get("type") or "")
-    if provider == "claude":
+    if provider == "adapter:cli-jsonl-v1":
+        if record.get("schema") == "cli-jsonl-v1" and record_type == "usage":
+            return "cumulative" if record.get("basis") == "cumulative" else "turn" if record.get("basis") == "fragment" else None
+        return None
+    if provider in {"claude", "agy"}:
+        if provider == "agy":
+            event_name = str(record.get("event") or "")
+            if event_name == "result" and isinstance(record.get("result"), dict) and isinstance(record["result"].get("usage"), dict):
+                return "cumulative"
+            if event_name == "step_update" and isinstance(record.get("step_update"), dict) and isinstance(record["step_update"].get("usage"), dict):
+                return "turn"
         if record_type == "result" and isinstance(record.get("usage"), dict):
             return "cumulative"
         if record_type == "assistant":
@@ -176,7 +206,15 @@ def _recognized_usage(record: dict[str, Any], provider: str) -> str | None:
 
 def _usage_values(record: dict[str, Any], provider: str) -> dict[str, int] | None:
     record_type = str(record.get("type") or "")
-    if provider == "claude":
+    if provider == "adapter:cli-jsonl-v1":
+        return _usage_from_mapping(record.get("usage") or {}) if _recognized_usage(record, provider) else None
+    if provider in {"claude", "agy"}:
+        if provider == "agy":
+            event_name = str(record.get("event") or "")
+            if event_name == "result" and isinstance(record.get("result"), dict):
+                return _usage_from_mapping(record["result"].get("usage") or {})
+            if event_name == "step_update" and isinstance(record.get("step_update"), dict):
+                return _usage_from_mapping(record["step_update"].get("usage") or {})
         if record_type == "result":
             return _usage_from_mapping(record.get("usage") or {})
         if record_type == "assistant":
@@ -415,6 +453,8 @@ def scan_usage_incremental(
                 except (UnicodeError, json.JSONDecodeError):
                     continue
                 if isinstance(record, dict):
+                    if provider == "adapter:cli-jsonl-v1" and record.get("run_id") != run_id:
+                        raise UsageLedgerError("adapter usage belongs to another process namespace")
                     new_lines.append(record)
             new_offset = offset + len(tail)
     if new_offset == offset and previous_report is not None:
@@ -699,6 +739,9 @@ def aggregate_usage(reports: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def write_usage_report(report: dict[str, Any], path: Path) -> None:
+    if os.name == "nt":
+        _atomic_write_json(path, report)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",

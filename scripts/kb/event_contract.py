@@ -23,6 +23,7 @@ SNAPSHOT_SCHEMA = "sulde-observation-snapshot-v1"
 
 DOMAINS = frozenset(
     {
+        "advisory",
         "approval",
         "context",
         "execution",
@@ -38,7 +39,7 @@ DOMAINS = frozenset(
 PHASES = frozenset(
     {"started", "completed", "decision", "snapshot", "observed", "finalized"}
 )
-PROVIDERS = frozenset({"claude", "codex", "import", "system", "unknown"})
+PROVIDERS = frozenset({"claude", "codex", "agy", "import", "system", "unknown"})
 CORRELATION_KEYS = frozenset(
     {
         "continuation_id",

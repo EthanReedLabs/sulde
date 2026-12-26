@@ -58,7 +58,7 @@ def main():
     def expire(_signum, _frame):
         raise Deadline()
     previous = signal.signal(signal.SIGALRM, expire)
-    signal.setitimer(signal.ITIMER_REAL, 110)
+    signal.setitimer(signal.ITIMER_REAL, 4)
     started = time.monotonic()
     code, kind = 0, None
     module_generation, artifact_generation = "unknown", "unknown"
@@ -96,7 +96,7 @@ def main():
     # A recording failure must never become a retry or change the adapter code.
     try:
         from _hook_observer import classify, facts, identity, record
-        classified, permission = classify(code, stderr, stdout)
+        classified, permission = classify(code, stderr, stdout, advisory=hook.startswith("sulde:"))
         artifact_changed = identity(manifest) != artifact_generation
         row = facts(hook=hook, stage=stage, payload=payload, code=code, kind=kind or classified,
                     permission=permission, module=module_generation,

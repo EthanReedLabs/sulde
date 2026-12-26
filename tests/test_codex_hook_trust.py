@@ -14,10 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/release"))
 import codex_hook_trust as trust
 import install_transaction_journal as journal
-import legacy_maintenance as maintenance
 import install_codex_plugin as installer
-from tests.test_install_transaction_journal import InstallTransactionJournalTests
-from tests.test_legacy_maintenance import fixture_plan
+from tests import test_install_transaction_journal as journal_tests
 
 
 class Crash(BaseException):
@@ -75,8 +73,13 @@ class ConfigBoundary:
             raise trust.NativeRejected("native failure before write", "fixture-rejection")
         self.writes += 1
         for row in params["edits"]:
-            key = json.loads(row["keyPath"][len("hooks.state."):-len(".trusted_hash")])
-            self.values[key] = row["value"]
+            if row["keyPath"].endswith(".trusted_content_hash"):
+                key = json.loads(row["keyPath"][len("hooks.state."):-len(".trusted_content_hash")])
+                assert row["value"] is None
+                self.values[key] = self.values[key].split("/")[0]
+            else:
+                key = json.loads(row["keyPath"][len("hooks.state."):-len(".trusted_hash")])
+                self.values[key] = row["value"]
         self.version += 1
         if self.fault == "lost-response":
             self.fault = None
@@ -102,7 +105,7 @@ class HookTrustTests(unittest.TestCase):
         self.old_tree, self.launcher = self.root / "old", self.root / "launcher"
 
     def transaction(self, failpoint=None):
-        descriptor = InstallTransactionJournalTests.descriptor(self)
+        descriptor = journal_tests.InstallTransactionJournalTests.descriptor(self)
         descriptor["expected_postconditions"]["hook_trust"] = self.plan
         transaction = journal.begin_transaction(self.root / "recovery", descriptor,
             snapshot_paths=(), failpoint=failpoint)
@@ -128,20 +131,6 @@ class HookTrustTests(unittest.TestCase):
         self.assertEqual(self.boundary.values, self.plan["previous"])
         self.assertEqual(self.boundary.unrelated, "concurrent edit")
         self.assertEqual(self.boundary.writes, 2)
-
-    def test_typed_authority_old_profiles_reject_extra_trust(self):
-        plan = fixture_plan(self.root)
-        plan.update(cohort=[], schema=maintenance.LIVE_SCHEMA, hook_trust=self.plan)
-        def context():
-            raw = maintenance.canonical(plan)
-            return maintenance.operation_context(raw, hashlib.sha256(raw).hexdigest())
-        with self.assertRaises(maintenance.MaintenanceError):
-            context()
-        plan["schema"] = maintenance.TRUST_SCHEMA
-        self.assertIsInstance(context(), maintenance.TrustedLiveHandoffContext)
-        plan["hook_trust"]["artifact_tree_sha256"] = "a" * 64
-        with self.assertRaises(maintenance.MaintenanceError):
-            context()
 
     def test_stale_definition_refused_before_write_and_discovery_retained(self):
         tx = self.transaction()
@@ -384,7 +373,7 @@ class NativeHookTrustTests(HookTrustTests):
             for event in trust.EVENTS}
         (plugin / "hooks/hooks.json").write_text(json.dumps({"hooks":hook_config}), encoding="utf-8")
         for args in (["plugin", "marketplace", "add", str(market)], ["plugin", "add", trust.PLUGIN, "--json"]):
-            result = subprocess.run([cli,*args], env=environment, cwd=self.root, text=True,
+            result = subprocess.run([cli,*args], env=environment, cwd=self.root, text=True, encoding="utf-8", errors="replace",
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
         installed = Path(json.loads(result.stdout)["installedPath"])
@@ -426,6 +415,27 @@ class NativeHookTrustTests(HookTrustTests):
         with trust.NativeClient(cli,environment=environment) as client:
             self.assertEqual(trust.read_values(client,self.plan,cwd=self.root)["values"],trust.desired(self.plan))
         self.assertTrue(tx.active_path.exists())
+
+    def test_native_content_only_user_edit_is_preserved_on_rollback(self):
+        cli, environment, installed = self.native_installed()
+        if not all("/" in row["currentHash"] for row in self.plan["definitions"]):
+            self.skipTest("native CLI does not expose content-bound Hook trust")
+        tx = self.transaction()
+        factory = lambda _: trust.NativeClient(cli, environment=environment)
+        trust.apply(tx, codex=cli, cwd=self.root, plugin_root=installed, client_factory=factory)
+        key = self.plan["definitions"][0]["key"]
+        changed = "sha256:" + "e" * 64
+        with factory(cli) as client:
+            before = trust.read_values(client, self.plan, cwd=self.root)
+            client.call("config/batchWrite", {"filePath": self.plan["config_file"],
+                "expectedVersion": before["version"], "reloadUserConfig": True,
+                "edits": [{"keyPath": "hooks.state." + json.dumps(key) + ".trusted_content_hash",
+                           "mergeStrategy": "replace", "value": changed}]})
+        with self.assertRaises(trust.TrustError):
+            trust.restore(tx, codex=cli, cwd=self.root, client_factory=factory)
+        with factory(cli) as client:
+            after = trust.read_values(client, self.plan, cwd=self.root)
+        self.assertEqual(after["values"][key], before["values"][key].split("/")[0] + "/" + changed)
 
 
 if __name__ == "__main__":

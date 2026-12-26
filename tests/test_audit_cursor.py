@@ -20,7 +20,8 @@ def load_module():
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(MODULE.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -75,6 +76,33 @@ class AuditCursorTests(unittest.TestCase):
                 expected_digest=digest,
             )
             self.assertEqual(next_digest, module.cursor_digest(warm.cursor))
+
+    def test_mixed_crlf_lf_checkpoint_preserves_raw_bytes(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory_name:
+            log = Path(directory_name).resolve(strict=True) / "events.jsonl"
+            first = self.row(1)[:-1] + b"\r\n"
+            second = self.row(2)
+            third = self.row(3)[:-1] + b"\r\n"
+            log.write_bytes(first + second + third)
+            cold = module.scan_increment(log, runtime_generation=self.generation)
+            self.assertEqual(cold.raw_rows, (first[:-1], second[:-1], third[:-1]))
+            self.assertEqual(cold.cursor.last_line_start, len(first + second))
+            self.assertEqual(cold.cursor.last_line_sha256, hashlib.sha256(third[:-1]).hexdigest())
+            warm = module.scan_increment(log, runtime_generation=self.generation, cursor=cold.cursor)
+            self.assertEqual(warm.bytes_read, 0)
+            fourth = self.row(4)[:-1] + b"\r\n"
+            with log.open("ab") as handle:
+                handle.write(fourth)
+            incremental = module.scan_increment(log, runtime_generation=self.generation, cursor=warm.cursor)
+            self.assertEqual(incremental.bytes_read, len(fourth))
+            self.assertEqual(incremental.cursor.last_line_start, len(first + second + third))
+            # Replacing CR with a space preserves valid JSON and file length,
+            # but must still invalidate the exact-byte prefix commitment.
+            changed = fourth[:-2] + b" \n"
+            log.write_bytes(first + second + third + changed)
+            with self.assertRaises(module.AuditPrefixMismatch):
+                module.scan_increment(log, runtime_generation=self.generation, cursor=incremental.cursor)
 
     def test_truncate_replace_half_line_and_generation_drift_fail_closed(self) -> None:
         module = load_module()
@@ -281,10 +309,28 @@ class AuditCursorTests(unittest.TestCase):
             target = root / "cursor.json"
             module.save_cursor(target, cursor, expected_digest=None)
 
-            target.chmod(0o644)
-            with self.assertRaisesRegex(module.AuditCursorError, "0600"):
-                module.load_cursor(target)
-            target.chmod(0o600)
+            if os.name == "nt":
+                from tests.windows_acl_fixture import set_dacl
+                sid = module._windows_store.current_sid()
+                before = target.read_bytes()
+                identity = target.stat().st_ino
+                set_dacl(target, f"D:P(A;;FA;;;{sid})(A;;FR;;;WD)")
+                try:
+                    with self.assertRaisesRegex(module.AuditCursorError, "cannot be read: PermissionError") as raised:
+                        module.load_cursor(target)
+                    self.assertIn("untrusted access", str(raised.exception.__cause__))
+                    # A rejected load must not silently repair the unsafe ACL.
+                    with self.assertRaises(module.AuditCursorError):
+                        module.load_cursor(target)
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(target.stat().st_ino, identity)
+                finally:
+                    set_dacl(target, f"D:P(A;;FA;;;{sid})")
+            else:
+                target.chmod(0o644)
+                with self.assertRaisesRegex(module.AuditCursorError, "0600"):
+                    module.load_cursor(target)
+                target.chmod(0o600)
             parsed = json.loads(target.read_text(encoding="utf-8"))
             target.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
             target.chmod(0o600)
@@ -302,12 +348,16 @@ class AuditCursorTests(unittest.TestCase):
             real_parent = root / "real-parent"
             real_parent.mkdir()
             alias_parent.symlink_to(real_parent, target_is_directory=True)
-            with self.assertRaisesRegex(module.AuditCursorError, "parent must not be a symlink"):
+            with self.assertRaisesRegex(module.AuditCursorError,
+                    "persisted safely: PermissionError" if os.name == "nt" else "parent must not be a symlink") as raised:
                 module.save_cursor(
                     alias_parent / "cursor.json",
                     cursor,
                     expected_digest=None,
                 )
+            if os.name == "nt":
+                self.assertIn("reparse points", str(raised.exception.__cause__))
+                self.assertEqual(list(real_parent.iterdir()), [])
 
     def test_rename_after_cursor_publish_fails_without_displaced_success(self) -> None:
         module = load_module()
@@ -323,6 +373,26 @@ class AuditCursorTests(unittest.TestCase):
             ).cursor
             target = parent / "cursor.json"
             displaced = root / "cursors-displaced"
+            if os.name == "nt":
+                parent_identity = parent.stat().st_ino
+                real_publish = module._windows_store.Directory.publish
+
+                def publish_then_attempt_displacement(directory, *args, **kwargs):
+                    real_publish(directory, *args, **kwargs)
+                    os.rename(parent, displaced)
+
+                with mock.patch.object(module._windows_store.Directory, "publish",
+                                       publish_then_attempt_displacement):
+                    with self.assertRaisesRegex(module.AuditCursorError,
+                                                "persisted safely: PermissionError") as raised:
+                        module.save_cursor(target, cursor, expected_digest=None)
+                self.assertEqual(raised.exception.__cause__.winerror, 32)
+                self.assertEqual(parent.stat().st_ino, parent_identity)
+                self.assertFalse(displaced.exists())
+                self.assertEqual(module.cursor_digest(module.load_cursor(target)),
+                                 module.cursor_digest(cursor))
+                self.assertEqual(log.read_bytes(), self.row(1))
+                return
             real_rename = module.os.rename
 
             def publish_then_displace(source, destination, **kwargs):
@@ -354,6 +424,8 @@ class AuditCursorTests(unittest.TestCase):
             target = parent / "cursor.json"
             module.save_cursor(target, cursor, expected_digest=None)
             displaced = root / "cursors-displaced"
+            original_bytes = target.read_bytes()
+            parent_identity = parent.stat().st_ino
             real_load = module._load_cursor_at
 
             def load_then_displace(parent_descriptor, name):
@@ -364,10 +436,17 @@ class AuditCursorTests(unittest.TestCase):
 
             with (
                 mock.patch.object(module, "_load_cursor_at", side_effect=load_then_displace),
-                self.assertRaisesRegex(module.AuditCursorError, "pathname|ancestor"),
+                self.assertRaisesRegex(module.AuditCursorError,
+                    "cannot be read: PermissionError" if os.name == "nt" else "pathname|ancestor") as raised,
             ):
                 module.load_cursor(target)
 
+            if os.name == "nt":
+                self.assertEqual(raised.exception.__cause__.winerror, 32)
+                self.assertEqual(parent.stat().st_ino, parent_identity)
+                self.assertEqual(target.read_bytes(), original_bytes)
+                self.assertFalse(displaced.exists())
+                return
             self.assertFalse(target.exists())
             self.assertTrue((displaced / "cursor.json").is_file())
 
@@ -388,6 +467,26 @@ class AuditCursorTests(unittest.TestCase):
             digest = module.save_cursor(target, cursor, expected_digest=None)
             replacement = module.with_projection(cursor, {"revision": "replacement"})
             displaced = root / "authority-displaced"
+            if os.name == "nt":
+                ancestor_identity = ancestor.stat().st_ino
+                original_bytes = target.read_bytes()
+                real_windows_lock = module._windows_store.lock
+
+                def lock_then_attempt_displacement(fd, **kwargs):
+                    real_windows_lock(fd, **kwargs)
+                    os.rename(ancestor, displaced)
+
+                with mock.patch.object(module._windows_store, "lock",
+                                       side_effect=lock_then_attempt_displacement):
+                    with self.assertRaisesRegex(module.AuditCursorError,
+                                                "persisted safely: PermissionError") as raised:
+                        module.save_cursor(target, replacement, expected_digest=digest)
+                self.assertEqual(raised.exception.__cause__.winerror, 32)
+                self.assertEqual(ancestor.stat().st_ino, ancestor_identity)
+                self.assertEqual(target.read_bytes(), original_bytes)
+                self.assertFalse(displaced.exists())
+                self.assertEqual(module.cursor_digest(module.load_cursor(target)), digest)
+                return
             real_lock = module._open_private_lock
 
             def lock_then_replace(parent_descriptor, name):

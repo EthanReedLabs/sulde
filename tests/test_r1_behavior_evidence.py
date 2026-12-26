@@ -24,7 +24,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 
-import correction_intervention as ci  # noqa: E402
 import execution_judgment as ej  # noqa: E402
 import impact_prediction as ip  # noqa: E402
 import incremental_facts as facts  # noqa: E402
@@ -90,8 +89,6 @@ class R1BehaviorEvidenceTests(unittest.TestCase):
 
             state = tmp / "state"
             store = pf.prediction_store_path(state)
-            contract = tmp / "intent.json"
-            contract.write_text("{}", encoding="utf-8")
             opened = ip.open_prediction(store, {
                 "kind": "lightweight",
                 "task_id": TASK, "run_id": RUN, "session_id": "s-r1",
@@ -136,21 +133,34 @@ class R1BehaviorEvidenceTests(unittest.TestCase):
                                     env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             self.assertNotEqual(broken.returncode, 0)
 
-            # --- attempt 2: the agent receives the feedback and changes action ---
-            ci.apply_queued_corrections(contract, provider="codex", session_id="s-r1",
-                                        boundary="managed_run_monitor",
-                                        reason_code="feedback_delivered")
+            # --- attempt 2: the agent receives the feedback artifact and changes action ---
+            next_run = "run-r1behavior2222222222222"
+            pending, reason = pf.load_pending_feedback(
+                state_dir=state, task_id=TASK, contract_version="r1-behavior",
+                consuming_run_id=next_run,
+            )
+            self.assertIsNotNone(pending)
+            self.assertEqual(reason, "delivered")
+            self.assertEqual(pending["request_id"], artifact["request_id"])
+            pf.confirm_feedback_consumed(
+                state_dir=state, task_id=TASK, request_id=pending["request_id"],
+                consuming_run_id=next_run, consuming_session_id="s-r1",
+            )
+            ip.rebind_attempt(
+                store, task_id=TASK, session_id="s-r1", contract_version="r1-behavior",
+                reason="attempt 2 consumes prediction feedback", at=NOW, run_id=next_run,
+            )
             (repo / "consumer.py").write_text("import value\nprint('ok', value.VALUE)\n",
                                               encoding="utf-8")
             feedback2 = pf.record_completion_feedback(
-                state_dir=state, repo=repo, task_id=TASK, run_id=RUN,
+                state_dir=state, repo=repo, task_id=TASK, run_id=next_run,
                 session_id="s-r1", provider="codex", intent_id="i", intent_revision=1,
                 contract_version="r1-behavior", baseline_revision="baseline")
             # after the fix the touch set is back inside the prediction
             self.assertEqual(feedback2["verdict"], "as_predicted")
             # the agent records a reasoned judgment closing the feedback loop
             ej.record_judgment(tmp / "judgments.jsonl", {
-                "task_id": TASK, "run_id": RUN, "session_id": "s-r1",
+                "task_id": TASK, "run_id": next_run, "session_id": "s-r1",
                 "trigger": "verification_contradicts_prediction",
                 "key_facts": ["consumer.py import fixed after feedback"],
                 "next_action": "keep consumer.py; deliver",
@@ -165,27 +175,12 @@ class R1BehaviorEvidenceTests(unittest.TestCase):
             self.assertEqual(final.returncode, 0, final.stderr)
 
             self.assertIn("ok 2", final.stdout)
-            # and the delivered feedback is settled by the supervisor, not the agent
-            # supervisor's own settlement ledger (independent of the run):
-            # the feedback artifact binds the problem, the rerun binds the result
-            summary = "independent rerun: consumer executes, exit 0, output 'ok 2'"
-            proposed = ci.propose_correction(contract, intent_id="i", intent_revision=1,
-                                  provider="codex", session_id="s-r1",
-                                  correction="supervisor settlement for " + artifact["request_id"],
-                                  actor="agent", source="agent_monitor",
-                                  request_id="settle-" + artifact["request_id"])
-            fid = proposed["intervention_id"]
-            ci.transition_correction(contract, fid, state="queued", boundary="manual",
-                                     reason_code="delivered_to_agent_session", actor="system")
-            ci.transition_correction(contract, fid, state="applied", boundary="manual",
-                                     reason_code="feedback_delivered_via_session_continuation",
-                                     actor="system")
-            ci.transition_correction(contract, fid, state="acknowledged", boundary="turn_stop",
-                                     reason_code="executor_applied_feedback", actor="agent")
-            ci.transition_correction(contract, fid, state="verified", boundary="manual",
-                                     reason_code="independent_behavior_verified",
-                                     actor="system", verification_summary=summary,
-                                     evidence_sha256=ci._verification_evidence_digest(fid, summary))
+            closed = ip.close_prediction(store, task_id=TASK, outcome="resolved", at=NOW)
+            self.assertEqual(closed["outcome"], "resolved")
+            projection = ip.load_projection(store)["tasks"][ip.digest(TASK)]
+            self.assertEqual(projection["closed_outcome"], "resolved")
+            consumed = json.loads((state / "prediction-feedback-consumed.json").read_text(encoding="utf-8"))
+            self.assertIn(artifact["request_id"], consumed["consumed"])
 
             # R2-01: artifacts stay in the test's temp dir; formal archiving
             # is an explicit, separate step (see archive_evidence).
@@ -194,9 +189,10 @@ class R1BehaviorEvidenceTests(unittest.TestCase):
             (out_dir / "task-input.txt").write_text(task_input, encoding="utf-8")
             (out_dir / "ledger.jsonl").write_text(
                 store.read_text(encoding="utf-8"), encoding="utf-8")
-            (out_dir / "corrections.jsonl").write_text(
-                contract.with_name("intent.corrections.jsonl")
-                .read_text(encoding="utf-8"), encoding="utf-8")
+            (out_dir / "feedback-consumed.json").write_text(
+                (state / "prediction-feedback-consumed.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
             (out_dir / "final-behavior.json").write_text(json.dumps({
                 "exit_code": final.returncode, "stdout": final.stdout.strip(),
                 "verdicts": [feedback1["verdict"], feedback2["verdict"]],

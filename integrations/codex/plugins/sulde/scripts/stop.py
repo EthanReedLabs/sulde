@@ -41,7 +41,7 @@ def main() -> int:
         completed = run_runtime(
             SULDE_HOOK,
             input_text=json.dumps(_payload(), ensure_ascii=False),
-            timeout=115,
+            timeout=3,
         )
         context = completed.stdout.strip()
         if completed.stderr:
@@ -49,17 +49,9 @@ def main() -> int:
     except (OSError, subprocess.TimeoutExpired) as error:
         sys.stderr.write(f"sulde Codex stop adapter unavailable: {error}\n")
     if context:
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "Stop",
-                        "additionalContext": context,
-                    }
-                },
-                ensure_ascii=False,
-            )
-        )
+        # No context schema at native Stop; never turn advice into a block /
+        # continuation request. Older runtime output is not a delivered notice.
+        sys.stderr.write("sulde: stop_context_not_forwarded; explicit_issue_readback_required\n")
     return 0
 
 

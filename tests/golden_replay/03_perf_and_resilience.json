@@ -1,0 +1,82 @@
+{
+  "schema": "sulde-golden-fixture-v1",
+  "category": "perf_and_resilience",
+  "cases": [
+    {
+      "id": "perf_01_fts5_15kb_checkpoint",
+      "kind": "fts5_checkpoint_fastpath",
+      "description": ">= 15KB sanitized CHECKPOINT query hits real SQLite FTS5 fastpath (chunks + chunks_fts) in < 200ms.",
+      "min_query_bytes": 15360,
+      "max_elapsed_ms": 200.0,
+      "query_prefix": "CHECKPOINT: reconcile sqlite_wal_checkpoint lock contention and retry_idempotency_token ledger recovery. ",
+      "query_filler_unit": "telemetry checkpoint segment validating readonly query_only pragma and bounded fts5 bm25 candidate scoring across sanitized engineering records. ",
+      "query_filler_repeat": 115,
+      "expected_doc_id": "kb-checkpoint-fts-001",
+      "seed_chunks": [
+        {
+          "chunk_id": "kb-checkpoint-fts-001#0000",
+          "doc_id": "kb-checkpoint-fts-001",
+          "title": "SQLite WAL Checkpoint Lock Contention & Retry Idempotency",
+          "section": "Root Cause",
+          "role": "root_cause",
+          "container": "anti-patterns",
+          "platform": "cross-platform",
+          "problem_type": "consistency",
+          "evidence_status": "verified",
+          "source_path": "anti-patterns/sqlite-wal-checkpoint.md",
+          "text": "Handle sqlite_wal_checkpoint lock contention with bounded retry_idempotency_token checks and readonly immutable probes."
+        },
+        {
+          "chunk_id": "kb-noise-other-002#0000",
+          "doc_id": "kb-noise-other-002",
+          "title": "CSS Grid Layout Alignment Notes",
+          "section": "Layout",
+          "role": "general",
+          "container": "engineering-kb",
+          "platform": "web",
+          "problem_type": "layout",
+          "evidence_status": "verified",
+          "source_path": "engineering-kb/css-grid.md",
+          "text": "Use explicit column tracks and responsive breakpoints for marketing landing pages."
+        }
+      ]
+    },
+    {
+      "id": "perf_02_codex_harvest_corrupt_line",
+      "kind": "codex_harvest_resilience",
+      "description": "codex-harvest parse_file skips corrupt/truncated JSONL rows cleanly while harvesting valid session_meta + response_item entries.",
+      "rollout_filename": "rollout-2026-12-07T05-00-00-11111111-2222-3333-4444-555555555555.jsonl",
+      "lines": [
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"11111111-2222-3333-4444-555555555555\",\"cwd\":\"<REPO>/demo-service\"}}",
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-12-07T05:00:05Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix SQLite WAL lock contention and add retry idempotency regression coverage for checkout.\"}]}}",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":",
+        "[1, 2, 3]"
+      ],
+      "min_entries": 1,
+      "min_parse_errors": 2,
+      "expected_last_line": 4
+    },
+    {
+      "id": "perf_03_bare_no_b_zero_pyc",
+      "kind": "isolated_temp_zero_pyc",
+      "description": "Bare no-'-B' isolated temp checks for sulde_no_bytecode.pth (sulde-evo-audit/sulde-status argv), direct status.py --help, and post-init submodule imports produce 0 .pyc.",
+      "pth_argv_cases": [
+        "<HOME>/venv/bin/sulde-evo-audit",
+        "<HOME>/venv/bin/sulde-status"
+      ],
+      "timeout_s": 20
+    },
+    {
+      "id": "perf_04_envelope_strip_16kb",
+      "kind": "envelope_strip_perf",
+      "description": ">= 16KB Orca system envelope strips cleanly in < 50ms while preserving inner user prose byte-for-byte.",
+      "min_envelope_bytes": 16384,
+      "max_elapsed_ms": 50.0,
+      "soul_repeat_line": "SOUL context line: multi-replica topology audit, Nacos watch contract, billing ledger idempotency, observability alert parity.\n",
+      "soul_repeat_count": 70,
+      "rules_repeat_line": "Orca orchestration policy line: coordinate read-only verification without mutating live telemetry stores.\n",
+      "rules_repeat_count": 75,
+      "inner_prompt": "排查订单结算服务的并发扣减幂等性并补充回滚回归测试"
+    }
+  ]
+}

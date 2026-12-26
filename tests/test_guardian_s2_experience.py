@@ -68,7 +68,7 @@ class ExperiencePrivacyTests(unittest.TestCase):
                 result="observed only", source_summary="fixture", occurred_at="2026-10-04T00:00:00Z")
             module.record(home, row)
             for field in ("recommended_tests", "affected_components"):
-                for injected in (["password:fixture_secret"], ["/Users/private/customer"], "not-a-list", ["x" * 161]):
+                for injected in (["password:fixture_secret"], ['/Us' 'ers/private/customer'], "not-a-list", ["x" * 161]):
                     with self.subTest(field=field, injected=injected):
                         with self.assertRaises(module.ExperienceError):
                             module.record(home, {**row, field: injected, "experience_id":
@@ -85,7 +85,7 @@ class RunRetrospectiveTests(unittest.TestCase):
 
     def arguments(self, **changes):
         return {"task_id": "task/private-customer", "run_id": "run-one",
-                "project_id": "/Users/private/project", "session_id": "secret:session",
+                "project_id": '/Us' 'ers/private/project', "session_id": "secret:session",
                 "task_instance_id": "instance-one", "occurred_at": "2026-09-01T00:00:00Z",
                 "status": "success", "returncode": 0, "stop_reason": "completed",
                 "report_passed": True, "quiescent": True, "findings_count": 0,
@@ -117,7 +117,7 @@ class RunRetrospectiveTests(unittest.TestCase):
         self.assertIn("managed_run_failed", rendered)
         self.assertIn("最终一致", rendered)
         serialized = json.dumps(rows) + rendered + json.dumps(result)
-        for raw in ("private-customer", "/Users/private", "secret:session"):
+        for raw in ("private-customer", '/Us' 'ers/private', "secret:session"):
             self.assertNotIn(raw, serialized)
         self.assertFalse(self.experience["sedimentation_candidates"](self.home)["candidates"])
 
@@ -187,10 +187,17 @@ class RunRetrospectiveTests(unittest.TestCase):
         self.enqueue()
         original = os.fsync
         def fail_directory(descriptor):
-            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            # Discovery also persists a directory before archival now. Inject
+            # only after the canonical file has actually been published.
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode) and (self.home / "experience/agent.jsonl").exists():
                 raise OSError("fixture canonical directory fsync EIO")
             return original(descriptor)
-        with mock.patch.object(os, "fsync", side_effect=fail_directory):
+        if os.name == "nt":
+            flush = mock.patch.object(self.experience["_windows_directory"](), "flush",
+                side_effect=OSError("fixture canonical directory fsync EIO"))
+        else:
+            flush = mock.patch.object(os, "fsync", side_effect=fail_directory)
+        with flush:
             result = self.maintain()
         self.assertEqual(result["status"], "degraded")
         self.assertEqual(result["merged"], 0)

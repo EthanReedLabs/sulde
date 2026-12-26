@@ -23,14 +23,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GOLDEN = REPO_ROOT / "tools" / "kb-index" / "golden-mem.jsonl"
 ASSERTIONS = {"expect_substring", "expect_none", "forbid_project"}
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
 
 class ReviewError(RuntimeError):
     """A validation or write failure that leaves the review unapplied."""
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde/data/kb"
 
 
 def load_jsonl(path: Path, *, allow_missing: bool = False) -> list[dict[str, Any]]:

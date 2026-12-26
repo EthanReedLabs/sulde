@@ -11,7 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 
-import correction_intervention as ci  # noqa: E402
 import impact_prediction as ip  # noqa: E402
 import prediction_feedback as pf  # noqa: E402
 
@@ -35,8 +34,6 @@ class PredictionFeedbackTests(unittest.TestCase):
                      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
                      ["tag", "baseline"]):
             subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
-        self.contract = Path(self.tmp.name) / "intent.json"
-        self.contract.write_text("{}", encoding="utf-8")
         self.store = pf.prediction_store_path(self.state)
 
     def tearDown(self):
@@ -62,11 +59,6 @@ class PredictionFeedbackTests(unittest.TestCase):
             intent_revision=REVISION, contract_version=contract_version,
             baseline_revision=baseline,
         )
-
-    def _ledger_rows(self):
-        return [json.loads(line)
-                for line in self.contract.with_name("intent.corrections.jsonl")
-                .read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def test_missing_store_is_a_clean_skip(self):
         disclosure = self._feedback()
@@ -220,10 +212,6 @@ class PredictionFeedbackTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class IdentityAndFreshnessTests(unittest.TestCase):
     """R2-03: feedback identity, contract freshness and source drift."""
 
@@ -237,8 +225,6 @@ class IdentityAndFreshnessTests(unittest.TestCase):
                      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
                      ["tag", "baseline"]):
             subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
-        self.contract = Path(self.tmp.name) / "intent.json"
-        self.contract.write_text("{}", encoding="utf-8")
         self.store = pf.prediction_store_path(self.state)
 
     def tearDown(self):
@@ -323,10 +309,6 @@ class IdentityAndFreshnessTests(unittest.TestCase):
         self.assertEqual(entry["checks"], [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ContractVersionTests(unittest.TestCase):
     """R3-01: 缺失版本不得默认跳过校验。"""
 
@@ -340,8 +322,6 @@ class ContractVersionTests(unittest.TestCase):
                      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
                      ["tag", "baseline"]):
             subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
-        self.contract = Path(self.tmp.name) / "intent.json"
-        self.contract.write_text("{}", encoding="utf-8")
         self.store = pf.prediction_store_path(self.state)
 
     def tearDown(self):
@@ -398,8 +378,6 @@ class DriftScopeTests(unittest.TestCase):
                      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
                      ["tag", "baseline"]):
             subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
-        self.contract = Path(self.tmp.name) / "intent.json"
-        self.contract.write_text("{}", encoding="utf-8")
         self.store = pf.prediction_store_path(self.state)
         import hashlib
         self.digests = {
@@ -562,8 +540,6 @@ class ConsumptionTimingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = Path(self.tmp.name) / "state"
         self.store = pf.prediction_store_path(self.state)
-        self.contract = Path(self.tmp.name) / "intent.json"
-        self.contract.write_text("{}", encoding="utf-8")
         # 预测线程(task identity = T-fixture)
         ip.open_prediction(self.store, {
             "kind": "lightweight", "task_id": "T-fixture", "run_id": "run-gen",
@@ -576,13 +552,6 @@ class ConsumptionTimingTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
-
-    def _propose(self, request_id="req-1"):
-        proposed = ci.propose_correction(
-            self.contract, intent_id="i", intent_revision=1, provider="codex",
-            session_id="s-gen", correction="fix drift", actor="agent",
-            source="agent_monitor", request_id=request_id, queue=False)
-        return proposed["intervention_id"]
 
     def _write_artifact(self):
         projection = ip.load_projection(self.store)
@@ -601,7 +570,6 @@ class ConsumptionTimingTests(unittest.TestCase):
 
     def test_1_launch_failure_keeps_artifact_recoverable(self):
         """场景 1:启动失败(未 spawn/未发送)→ 工件保留,可恢复。"""
-        self._propose()
         # 模拟:预检通过但进程从未启动 → 无 confirm、无 registry、工件在
         artifact = self._write_artifact()
         self.assertTrue(artifact.exists())
@@ -613,14 +581,6 @@ class ConsumptionTimingTests(unittest.TestCase):
 
     def test_2_registry_written_artifact_cleanup_interrupted_no_double_delivery(self):
         """场景 3:registry 已落盘、工件未清理时中断 → 恢复不重复消费。"""
-        fid = self._propose()
-        ci.transition_correction(self.contract, fid, state="queued",
-                                 boundary="managed_run_monitor",
-                                 reason_code="delivered", actor="system")
-        ci.transition_correction(self.contract, fid, state="applied",
-                                 boundary="managed_run_monitor",
-                                 reason_code="feedback_delivered_via_managed_boundary",
-                                 actor="system")
         # 模拟中断:confirm 已写 registry,工件未删
         artifact = self._write_artifact()
         self.assertTrue(artifact.exists())
@@ -672,7 +632,6 @@ class ConsumptionTimingTests(unittest.TestCase):
 
     def test_5_wrong_contract_and_self_source_not_in_input(self):
         """场景 6:错合同 / 非法来源 attempt 不进入执行输入。"""
-        self._propose()
         # 错合同(attempt 合同 ≠ 绑定合同)
         import impact_prediction as ipmod
         ipmod.rebind_attempt(self.store, task_id="T-fixture", session_id="s-new",
@@ -696,3 +655,7 @@ class ConsumptionTimingTests(unittest.TestCase):
             state_dir=state, task_id="t", contract_version="c1")
         self.assertIsNone(feedback)
         self.assertEqual(list(state.iterdir()), [])  # 零新建
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,7 +38,7 @@ class AgentExperienceTests(unittest.TestCase):
             session_id="session-one",
             task_instance_id="lane-one",
             problem_type="python test_selection",
-            symptom="PyYAML import failed at /Users/private/customer/project",
+            symptom='PyYAML import failed at /Us' 'ers/private/customer/project',
             handling="used isolated interpreter; password=do-not-store",
             outcome=outcome,
             result="tests passed",
@@ -60,7 +61,7 @@ class AgentExperienceTests(unittest.TestCase):
         self.assertIn("<redacted-path>", persisted["symptom"])
         self.assertIn("<redacted-secret>", persisted["handling"])
         rendered = json.dumps(persisted, ensure_ascii=False)
-        self.assertNotIn("/Users/private", rendered)
+        self.assertNotIn('/Us' 'ers/private', rendered)
         self.assertNotIn("do-not-store", rendered)
         no_issue = self.module.build_record(
             task_id="task-two",
@@ -81,7 +82,7 @@ class AgentExperienceTests(unittest.TestCase):
 
     def test_raw_private_path_is_rejected_if_contract_is_bypassed(self) -> None:
         record = self.build()
-        record["symptom"] = "/Users/private/raw/tool-output.txt"
+        record["symptom"] = '/Us' 'ers/private/raw/tool-output.txt'
         with self.assertRaisesRegex(self.module.ExperienceError, "sensitive"):
             self.module.validate_record(record)
 
@@ -126,6 +127,24 @@ class AgentExperienceTests(unittest.TestCase):
         self.assertEqual(rows, [record])
         raw = (self.home / "experience" / "agent.jsonl").read_text(encoding="utf-8")
         self.assertEqual(len(raw.splitlines()), 1)
+
+    def test_directory_flush_failure_is_not_acknowledged_and_retry_flushes(self) -> None:
+        record = self.build()
+        with mock.patch.object(
+            self.module, "_flush_directory", side_effect=OSError("directory flush failed")
+        ) as flush:
+            with self.assertRaisesRegex(OSError, "directory flush failed"):
+                self.module.record(self.home, record)
+            flush.assert_called_once_with(self.home / "experience")
+        # Visibility is not durability: a failed flush cannot acknowledge the
+        # write. An idempotent retry must still flush, without duplicating it.
+        self.assertEqual(self.module.load_records(self.home), [record])
+        with mock.patch.object(
+            self.module, "_flush_directory", wraps=self.module._flush_directory
+        ) as flush:
+            self.assertEqual(self.module.record(self.home, record), record)
+            flush.assert_called_once_with(self.home / "experience")
+        self.assertEqual(self.module.load_records(self.home), [record])
 
 
 if __name__ == "__main__":

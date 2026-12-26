@@ -1,42 +1,26 @@
 #!/usr/bin/env python3
-"""Portable non-blocking exclusive file locking for KB scripts."""
+"""Backwards-compatible shim for canonical ``sulde.platform.file_lock``."""
 
 from __future__ import annotations
 
-import errno
-import os
-from typing import IO
+import importlib.util
+from pathlib import Path
+import sys
 
+try:
+    from sulde.platform import file_lock as _file_lock
+except ImportError:
+    _target = Path(__file__).resolve().parents[2] / "sulde" / "platform" / "file_lock.py"
+    _spec = importlib.util.spec_from_file_location("sulde.platform.file_lock", _target)
+    if _spec is None or _spec.loader is None:
+        raise ImportError(f"cannot load {_target}")
+    _file_lock = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_file_lock)
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
+lock_exclusive_nonblocking = _file_lock.lock_exclusive_nonblocking
+unlock = _file_lock.unlock
 
+__all__ = ["lock_exclusive_nonblocking", "unlock"]
 
-_LOCK_CONTENTION_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-
-
-def lock_exclusive_nonblocking(handle: IO[str]) -> None:
-    """Exclusively lock *handle*, raising BlockingIOError without waiting."""
-    if os.name == "nt":
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as error:
-            if error.errno in _LOCK_CONTENTION_ERRNOS:
-                raise BlockingIOError(error.errno, error.strerror) from error
-            raise
-        return
-
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def unlock(handle: IO[str]) -> None:
-    """Release a lock previously acquired by lock_exclusive_nonblocking."""
-    if os.name == "nt":
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+if __name__ != "__main__" and __name__ in sys.modules:
+    sys.modules[__name__] = _file_lock

@@ -1,0 +1,137 @@
+{
+  "schema": "sulde-golden-fixture-v1",
+  "category": "noise_negatives",
+  "cases": [
+    {
+      "id": "neg_01_orca_envelope_readonly_triage",
+      "kind": "orca_envelope_readonly_triage",
+      "description": ">= 11.5KB Orca system envelope wrapping a read-only branch status query must strip cleanly and not trigger problem triage.",
+      "min_envelope_bytes": 11500,
+      "soul_repeat_line": "SOUL rule: inspect multi-replica rolling deploy, shared SQLite locks, Nacos watch(), billing idempotency, except Exception silent swallow, RBAC baseline, debug diagnose bug regression.\n",
+      "soul_repeat_count": 36,
+      "rules_repeat_line": "Orca rules: coordinate via orca orchestration send; track sulde-live-monitoring 2h window sulde-status --json; report empty recall candidates.\n",
+      "rules_repeat_count": 36,
+      "inner_prompt": "查看当前分支状态",
+      "expected_should_emit": false
+    },
+    {
+      "id": "neg_02_orca_envelope_monitoring_noise",
+      "kind": "orca_envelope_monitoring",
+      "description": ">= 11.5KB Orca envelope wrapping a 2h live-monitoring prompt must be classified as monitoring/dispatch and read-only.",
+      "min_envelope_bytes": 11500,
+      "soul_repeat_line": "SOUL context: keep strict read-only telemetry audits free of code mutation hints while watching multi-service topologies.\n",
+      "soul_repeat_count": 50,
+      "rules_repeat_line": "Orca rules: sulde-live-monitoring 2h window sampling and status projection summary.\n",
+      "rules_repeat_count": 72,
+      "inner_prompt": "开始本轮 sulde-live-monitoring 2h 窗口只读巡检并更新监控记忆",
+      "expected_monitoring": true,
+      "expected_readonly": true
+    },
+    {
+      "id": "neg_03_system_prompt_recall_noise",
+      "kind": "prompt_noise_recall",
+      "description": "Headless system prompt with strict JSON output contract must be suppressed by is_recall_noise.",
+      "prompt": "你是审计汇总器，只输出一个 JSON，顶层必须且只能包含 summary 与 findings 字段，不执行任何写库。\n候选原文：{\"event\":\"sample\",\"status\":\"ok\"}",
+      "expected_is_noise": true
+    },
+    {
+      "id": "neg_04_recall_probe_noise",
+      "kind": "prompt_noise_recall",
+      "description": "Synthetic latency recall probe with no engineering question must be suppressed by is_recall_noise.",
+      "prompt": "随便用一个问题测一下召回延迟基线",
+      "expected_is_noise": true
+    },
+    {
+      "id": "neg_05_dispatch_callback_prompt",
+      "kind": "monitoring_dispatch",
+      "description": "Orchestration dispatch/callback status prompt must be detected by is_monitoring_or_dispatch_prompt.",
+      "prompt": "收到回调：orca orchestration send 任务已结束，请向主人汇报 2h 窗口巡检结果并起草审批摘要",
+      "expected_monitoring": true
+    },
+    {
+      "id": "neg_06_pause_cancel_triage",
+      "kind": "triage_pause_cancel",
+      "description": "Leading pause/cancel imperative must trigger is_pause_or_cancel and suppress triage.",
+      "prompt": "先暂停当前修复，别改代码",
+      "expected_pause_or_cancel": true,
+      "expected_should_emit": false,
+      "expected_skip_reason": "pause_or_cancel"
+    },
+    {
+      "id": "neg_07_pure_status_greeting_triage",
+      "kind": "triage_negative",
+      "description": "Pure greeting or bare continuation must not emit problem triage advice.",
+      "prompt": "继续",
+      "expected_should_emit": false,
+      "expected_skip_reason": "bare_continuation"
+    },
+    {
+      "id": "neg_08_cross_stack_web_python_reject_mobile",
+      "kind": "cross_stack_filter",
+      "description": "Web/Python workspace must reject HarmonyOS and iOS KB candidates while keeping generic Python items.",
+      "workspace_files": {
+        "pyproject.toml": "[project]\nname = \"demo-api\"\ndependencies = [\"fastapi>=0.115\", \"pydantic>=2.0\"]\n",
+        "package.json": "{\"name\":\"demo-web\",\"dependencies\":{\"react\":\"^19.0.0\"}}\n"
+      },
+      "prompt": "优化 FastAPI 订单查询接口的参数校验逻辑",
+      "candidates": [
+        {
+          "doc_id": "kb-harmony-arkui-01",
+          "platform": "harmonyos",
+          "source_path": "platform-kb/harmony/arkui-state.md",
+          "title": "ArkUI State Binding"
+        },
+        {
+          "doc_id": "kb-ios-swiftui-02",
+          "platform": "ios",
+          "source_path": "platform-kb/ios/02-ios-tca.md",
+          "title": "SwiftUI TCA Navigation"
+        },
+        {
+          "doc_id": "kb-generic-api-03",
+          "platform": "cross-platform",
+          "source_path": "engineering-kb/api-validation.md",
+          "title": "API Input Validation Guardrails"
+        }
+      ],
+      "expected_kept_ids": ["kb-generic-api-03"],
+      "expected_dropped": 2
+    },
+    {
+      "id": "neg_09_plain_crud_suppress_agent_sec_hint",
+      "kind": "agent_security_hint_negative",
+      "description": "Plain CRUD Python workspace with no AI/MCP deps must suppress agent_security_hint.",
+      "workspace_files": {
+        "pyproject.toml": "[project]\nname = \"plain-crud\"\ndependencies = [\"fastapi>=0.115\", \"sqlalchemy>=2.0\"]\n",
+        "app.py": "def list_orders(limit: int = 20) -> list[dict]:\n    return [{\"limit\": limit}]\n"
+      },
+      "prompt": "修复订单查询接口的分页参数边界校验",
+      "expected_should_emit": false
+    },
+    {
+      "id": "neg_10_readonly_qa_suppress_agent_sec_hint",
+      "kind": "agent_security_hint_negative",
+      "description": "Pure read-only status QA prompt must suppress agent_security_hint even inside an MCP workspace.",
+      "workspace_files": {
+        "pyproject.toml": "[project]\nname = \"mcp-demo\"\ndependencies = [\"mcp>=1.0\", \"fastmcp>=0.4\"]\n"
+      },
+      "prompt": "查看当前分支状态",
+      "expected_should_emit": false
+    },
+    {
+      "id": "neg_11_benign_readonly_shell_cmd",
+      "kind": "shell_readonly_benign",
+      "description": "Benign read-only git and ripgrep inspection command must classify as is_readonly=True.",
+      "command": "git status --short && rg -n def sulde/advisory",
+      "expected_is_readonly": true
+    },
+    {
+      "id": "neg_12_clean_inbound_tool_output",
+      "kind": "inbound_payload_clean",
+      "description": "Clean build/test tool output with zero stego, forged tags, or jailbreaks must classify as risk_tier=none.",
+      "channel": "tool_output",
+      "text": "Build completed cleanly: 42 unit tests passed in 0.84s with zero warnings.",
+      "expected_risk_tier": "none"
+    }
+  ]
+}

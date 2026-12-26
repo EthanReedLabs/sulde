@@ -1,87 +1,38 @@
 {
-  "description": "Sulde v0.8.0 workspace intent supervision plus opt-in mobile engineering enforcement, Python-based for cross-OS support. Intent shadow state is workspace-scoped; project gates use .sulde-config.yaml.",
+  "description": "Sulde advisory tool supervision; host owns execution permissions.",
   "hooks": {
-    "Notification": [
+    "PreToolUse": [
       {
+        "matcher": ".*",
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" notification.py",
-            "shell": "bash",
-            "type": "command"
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" pre_tool_use.py",
+            "timeout": 8
           }
         ]
       }
     ],
     "PostToolUse": [
       {
+        "matcher": ".*",
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" post_tool_use.py",
-            "shell": "bash",
-            "type": "command"
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" post_tool_use.py",
+            "timeout": 8
           }
-        ],
-        "matcher": ".*"
+        ]
       }
     ],
     "PostToolUseFailure": [
       {
+        "matcher": ".*",
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" post_tool_use.py",
-            "shell": "bash",
-            "type": "command"
-          }
-        ],
-        "matcher": ".*"
-      }
-    ],
-    "PreCompact": [
-      {
-        "hooks": [
-          {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" pre_compact.py",
-            "shell": "bash",
-            "type": "command"
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "hooks": [
-          {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" pre_tool_use.py",
-            "shell": "bash",
-            "type": "command"
-          }
-        ],
-        "matcher": ".*"
-      }
-    ],
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" canon_inject.py",
-            "shell": "bash",
-            "type": "command"
-          },
-          {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" session_start.py",
-            "shell": "bash",
-            "type": "command"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" stop.py",
-            "shell": "bash",
-            "type": "command"
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" post_tool_use.py",
+            "timeout": 8
           }
         ]
       }
@@ -90,9 +41,58 @@
       {
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" user_prompt_submit.py",
-            "shell": "bash",
-            "type": "command"
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" user_prompt_submit.py",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" canon_inject.py",
+            "timeout": 8
+          },
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" session_start.py",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" pre_compact.py",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" notification.py",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/hooks/run_hook.py\" stop.py",
+            "timeout": 8
           }
         ]
       }

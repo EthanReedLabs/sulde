@@ -57,21 +57,6 @@ def main() -> int:
 
         workspace = os.getcwd()
         session_id = str(payload.get("session_id") or "")
-        if session_id:
-            try:
-                from intent_guardian_parts.session_workspace import load_session_workspace
-
-                mapping_home = Path(
-                    os.environ.get("SULDE_KB_HOME")
-                    or Path.home() / ".sulde" / "data" / "kb"
-                ).expanduser()
-                mapping = load_session_workspace(
-                    mapping_home, "codex", session_id
-                )
-            except (ImportError, OSError, UnicodeError, ValueError, RuntimeError):
-                mapping = None
-            if isinstance(mapping, dict) and mapping.get("workspace_root"):
-                workspace = str(mapping["workspace_root"])
 
         record_hook_failure(
             provider="codex",

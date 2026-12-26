@@ -28,6 +28,15 @@ resolve_venv_python() {
     return 1
   fi
 }
+to_native_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  elif [ -d "$1" ]; then
+    (CDPATH= cd -- "$1" && { pwd -W 2>/dev/null || pwd; })
+  else
+    printf '%s\n' "$1"
+  fi
+}
 VENV_PYTHON=""  # 由 resolve_venv_python 在 venv 创建后解析
 DRY_RUN=false
 LAUNCHERS_ONLY=false
@@ -38,7 +47,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h)
       if [ "$#" -eq 1 ]; then
-        echo "usage: bootstrap.sh [--dry-run] [--launchers-only] [--repair-generated-bytecode] [--host claude|codex|auto]"
+        echo "usage: bootstrap.sh [--dry-run] [--launchers-only] [--repair-generated-bytecode] [--host claude|codex|agy|auto]"
         exit 0
       fi
       exit 2 ;;
@@ -52,7 +61,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --host=*) HOST_PROVIDER=${1#*=} ;;
     *)
-      echo "usage: bootstrap.sh [--dry-run] [--launchers-only] [--repair-generated-bytecode] [--host claude|codex|auto]" >&2
+      echo "usage: bootstrap.sh [--dry-run] [--launchers-only] [--repair-generated-bytecode] [--host claude|codex|agy|auto]" >&2
       exit 2
       ;;
   esac
@@ -65,29 +74,34 @@ if [ "$REPAIR_GENERATED_BYTECODE" = true ] && [ "$LAUNCHERS_ONLY" != true ]; the
 fi
 
 case "$HOST_PROVIDER" in
-  claude|codex) ;;
+  claude|codex|agy) ;;
   auto)
     case "$SCRIPT_DIR" in
       */.codex/*) HOST_PROVIDER=codex ;;
       */.claude/*) HOST_PROVIDER=claude ;;
+      */.gemini/*) HOST_PROVIDER=agy ;;
       *)
-        if [ -n "${CODEX_THREAD_ID:-}${CODEX_CI:-}" ] && [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ]; then
+        if [ -n "${CODEX_THREAD_ID:-}${CODEX_CI:-}" ] && [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
           HOST_PROVIDER=codex
-        elif [ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ] && [ -z "${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]; then
+        elif [ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ] && [ -z "${CODEX_THREAD_ID:-}${CODEX_CI:-}${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
           HOST_PROVIDER=claude
-        elif command -v claude >/dev/null 2>&1 && ! command -v codex >/dev/null 2>&1; then
+        elif [ -n "${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_CONVERSATION_ID:-}" ] && [ -z "${CODEX_THREAD_ID:-}${CODEX_CI:-}${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_SESSION_ID:-}" ]; then
+          HOST_PROVIDER=agy
+        elif command -v claude >/dev/null 2>&1 && ! command -v codex >/dev/null 2>&1 && ! command -v agy >/dev/null 2>&1; then
           HOST_PROVIDER=claude
-        elif command -v codex >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1; then
+        elif command -v codex >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1 && ! command -v agy >/dev/null 2>&1; then
           HOST_PROVIDER=codex
+        elif command -v agy >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1 && ! command -v codex >/dev/null 2>&1; then
+          HOST_PROVIDER=agy
         else
-          echo "bootstrap failed: auto host is ambiguous; pass --host claude or --host codex" >&2
+          echo "bootstrap failed: auto host is ambiguous; pass --host claude, --host codex, or --host agy" >&2
           exit 2
         fi
         ;;
     esac
     ;;
   *)
-    echo "bootstrap failed: host must be claude, codex, or auto" >&2
+    echo "bootstrap failed: host must be claude, codex, agy, or auto" >&2
     exit 2
     ;;
 esac
@@ -98,7 +112,7 @@ if [ "$DRY_RUN" = true ]; then
 Sulde launcher refresh plan
 KB home: $KB_HOME
 Host provider: $HOST_PROVIDER
-1. Regenerate six host-neutral launchers under $LAUNCHER_HOME/bin
+1. Regenerate host-neutral launchers under $LAUNCHER_HOME/bin
 2. Record launcher spec, entrypoint, runtime and generated-file digests
 3. Verify every launcher resolves the current runtime before reporting ready
 4. Preserve a scheduler seal only when deployment, owner, generation and runner bytes all still match
@@ -119,7 +133,7 @@ Host provider: $HOST_PROVIDER
 5. Build first index if missing: SULDE_KB_HOME=$KB_HOME scripts/kb/kb-index build
 6. Create session memory database if missing: SULDE_KB_HOME=$KB_HOME scripts/kb/kb-index mem-init
 7. Create host-neutral stable launchers for Claude Code and Codex caches
-8. Merge Sulde statusLine into Claude Code settings only when --host claude is selected
+8. Merge Sulde statusLine into Claude Code settings and check the configured command only when --host claude is selected
 No pip install, model download, index build, launcher, or host settings write executed in dry-run mode.
 EOF
   exit 0
@@ -133,10 +147,6 @@ fi
 SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && { pwd -W 2>/dev/null || pwd; })
 if [ "$LAUNCHERS_ONLY" = true ]; then
   mkdir -p "$KB_HOME"
-  SCHEDULER_SEAL_ARGS=()
-  if [ "$HOST_PROVIDER" = codex ]; then
-    SCHEDULER_SEAL_ARGS=(--require-scheduler-seal)
-  fi
   if [ "$REPAIR_GENERATED_BYTECODE" = true ]; then
     if ! python3 "$SCRIPT_DIR/launcher_contract.py" repair-bytecode \
       --source-root "$SOURCE_ROOT"
@@ -145,17 +155,57 @@ if [ "$LAUNCHERS_ONLY" = true ]; then
       exit 1
     fi
   fi
-  if ! python3 "$SCRIPT_DIR/launcher_contract.py" install \
+  # Positional arguments also support macOS Bash 3.2 with nounset enabled;
+  # expanding an empty array there raises an unbound-variable error.
+  set -- python3 "$SCRIPT_DIR/launcher_contract.py" install \
     --home "$LAUNCHER_HOME" --data-home "$KB_HOME" --interpreter-home "$KB_HOME" \
-    --source-root "$SOURCE_ROOT" "${SCHEDULER_SEAL_ARGS[@]}"
+    --source-root "$SOURCE_ROOT"
+  if [ "$HOST_PROVIDER" = codex ]; then
+    set -- "$@" --require-scheduler-seal
+  fi
+  if ! "$@"
   then
     echo "bootstrap failed: stable launcher refresh did not verify." >&2
     exit 1
   fi
+  LAUNCHERS_STATUSLINE_NOTE=""
+  if [ "$HOST_PROVIDER" = claude ] && LAUNCHERS_VENV_PYTHON=$(resolve_venv_python); then
+    WIN_SCRIPT_DIR=$(to_native_path "$SCRIPT_DIR")
+    WIN_KB_HOME=$(to_native_path "$KB_HOME")
+    WIN_CONFIGURATOR="$WIN_SCRIPT_DIR/configure-statusline.py"
+    INSPECT_JSON=$("$LAUNCHERS_VENV_PYTHON" "$WIN_CONFIGURATOR" --inspect --json --observer-isolated --kb-home "$WIN_KB_HOME" 2>/dev/null || true)
+    STATUSLINE_STATE=$(printf '%s' "$INSPECT_JSON" | "$LAUNCHERS_VENV_PYTHON" -c 'import json,sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+    print(data.get("status", "") if isinstance(data, dict) else "")
+except ValueError:
+    print("")
+' 2>/dev/null || true)
+    if [ "$STATUSLINE_STATE" = "stale_sulde_path" ]; then
+      if "$LAUNCHERS_VENV_PYTHON" "$WIN_CONFIGURATOR" --install --kb-home "$WIN_KB_HOME"; then
+        if "$LAUNCHERS_VENV_PYTHON" "$WIN_CONFIGURATOR" --check --kb-home "$WIN_KB_HOME"; then
+          LAUNCHERS_STATUSLINE_NOTE="已迁移至当前稳定启动器"
+        else
+          LAUNCHERS_STATUSLINE_NOTE="statusLine 已更新但自检未通过，已保留修改前备份"
+          echo "warning: statusLine 已更新但自检未通过，已保留修改前备份" >&2
+        fi
+      else
+        LAUNCHERS_STATUSLINE_NOTE="迁移失败（现有配置已保留）"
+        echo "warning: statusLine 自动迁移失败（现有配置已保留）" >&2
+      fi
+    elif [ "$STATUSLINE_STATE" = "custom_preserved" ]; then
+      LAUNCHERS_STATUSLINE_NOTE="保留现有非 Sulde 自定义配置"
+      echo "warning: 检测到非 Sulde 自定义 statusLine，已保留未覆盖" >&2
+    fi
+  fi
   echo "Sulde launcher refresh complete: $LAUNCHER_HOME/bin"
   echo "  host provider:     $HOST_PROVIDER"
+  if [ -n "$LAUNCHERS_STATUSLINE_NOTE" ]; then
+    echo "  statusLine:        $LAUNCHERS_STATUSLINE_NOTE"
+  fi
   echo "  model dispatch:    $LAUNCHER_HOME/bin/model-dispatch"
   echo "  intent guardian:   $LAUNCHER_HOME/bin/intent-guardian"
+  echo "  sulde-hygiene:     $LAUNCHER_HOME/bin/sulde-hygiene"
   exit 0
 fi
 
@@ -243,13 +293,16 @@ fi
 STATUSLINE_CONFIGURED=false
 STATUSLINE_CONFIG_REASON=""
 if [ "$HOST_PROVIDER" = claude ]; then
-  if "$VENV_PYTHON" "$SCRIPT_DIR/configure-statusline.py" --install --kb-home "$KB_HOME"; then
+  if "$VENV_PYTHON" "$SCRIPT_DIR/configure-statusline.py" --install --kb-home "$KB_HOME" &&
+     "$VENV_PYTHON" "$SCRIPT_DIR/configure-statusline.py" --check --kb-home "$KB_HOME"; then
     STATUSLINE_CONFIGURED=true
   else
     configure_exit=$?
     STATUSLINE_CONFIG_REASON="配置器退出码 ${configure_exit}（现有非 Sulde 配置会被保留）"
     echo "warning: statusLine 自动接线失败: $STATUSLINE_CONFIG_REASON" >&2
   fi
+elif [ "$HOST_PROVIDER" = agy ]; then
+  STATUSLINE_CONFIG_REASON="Antigravity (agy) 宿主不使用 Claude Code settings.json"
 else
   STATUSLINE_CONFIG_REASON="Codex 宿主不使用 Claude Code settings.json"
 fi
@@ -266,6 +319,8 @@ fi
 echo "  kb-index:          $LAUNCHER_HOME/bin/kb-index"
 echo "  KB MCP:            $LAUNCHER_HOME/bin/sulde-kb-mcp"
 echo "  mem-sync:          $LAUNCHER_HOME/bin/mem-sync"
+echo "  agy-harvest:       $VENV_PYTHON $SCRIPT_DIR/agy-harvest.py"
 echo "  model dispatch:     $LAUNCHER_HOME/bin/model-dispatch"
 echo "  intent guardian:   $LAUNCHER_HOME/bin/intent-guardian"
+echo "  sulde-hygiene:     $LAUNCHER_HOME/bin/sulde-hygiene"
 echo "  全局纪律接线:      $VENV_PYTHON $SCRIPT_DIR/configure-global.py --install --target $HOST_PROVIDER"

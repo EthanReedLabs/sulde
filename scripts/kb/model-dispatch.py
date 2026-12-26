@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
+from pathlib import Path
 import sys
 
 from runtime_provider import (
@@ -14,6 +17,21 @@ from runtime_provider import (
     model_dispatch_plan,
     render_dispatch_instructions,
 )
+
+
+def _load_dispatch_toggle():
+    local = Path(__file__).resolve().parents[2] / "sulde" / "advisory" / "dispatch_toggle.py"
+    if local.is_file():
+        mod = sys.modules.get("_sulde_model_dispatch_toggle")
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("_sulde_model_dispatch_toggle", local)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+        if mod is not None:
+            return mod
+    return importlib.import_module("sulde.advisory.dispatch_toggle")
 
 
 def configure_utf8_stdio() -> None:
@@ -26,7 +44,7 @@ def configure_utf8_stdio() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("claude", "codex"), required=True)
+    parser.add_argument("--provider", choices=("claude", "codex", "agy"), required=True)
     parser.add_argument("--tier", choices=CAPABILITY_TIERS, required=True)
     parser.add_argument("--current-model")
     parser.add_argument("--current-tier", choices=CAPABILITY_TIERS)
@@ -43,6 +61,20 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     configure_utf8_stdio()
     args = parse_args()
+    dt = _load_dispatch_toggle()
+    decision = dt.resolve_task_dispatch(host=args.provider, cwd=Path.cwd())
+    if not decision["enabled"]:
+        if args.format == "json":
+            print(json.dumps(dt.disabled_payload(decision), ensure_ascii=False, sort_keys=True))
+        else:
+            print(
+                f"SULDE MODEL DISPATCH: FAIL: task_dispatch_disabled "
+                f"(layer={decision['layer']}, source={decision['source']}, "
+                f"host={decision['host']}, reason={decision['reason']}); "
+                f"re-enable: {dt.re_enable_hint(decision)}",
+                file=sys.stderr,
+            )
+        return 2
     try:
         plan = model_dispatch_plan(
             args.provider,

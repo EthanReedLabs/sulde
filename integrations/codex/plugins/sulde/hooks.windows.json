@@ -7,8 +7,8 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" pre-tool-use",
-            "timeout": 120,
-            "statusMessage": "Checking the active Sulde intent contract..."
+            "timeout": 8,
+            "statusMessage": "Recording Sulde risk advice..."
           }
         ]
       }
@@ -20,8 +20,8 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" permission-request",
-            "timeout": 120,
-            "statusMessage": "Binding the readable Sulde decision to this approval..."
+            "timeout": 8,
+            "statusMessage": "Native host permission request..."
           }
         ]
       }
@@ -33,7 +33,7 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" post-tool-use",
-            "timeout": 120
+            "timeout": 8
           }
         ]
       }
@@ -44,7 +44,7 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" stop",
-            "timeout": 120
+            "timeout": 8
           }
         ]
       }
@@ -56,7 +56,7 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" session-start",
-            "timeout": 120,
+            "timeout": 8,
             "statusMessage": "Checking Sulde knowledge and memory..."
           }
         ]
@@ -68,7 +68,7 @@
           {
             "type": "command",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${PLUGIN_ROOT}/scripts/run-hook.ps1\" user-prompt-submit",
-            "timeout": 120,
+            "timeout": 8,
             "statusMessage": "Searching Sulde knowledge and memory..."
           }
         ]

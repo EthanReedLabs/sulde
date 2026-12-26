@@ -10,10 +10,12 @@ inputs, merges by durable memory identities, and retires only the legacy
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import sqlite3
@@ -56,14 +58,50 @@ def _safe_database(path: Path, *, label: str) -> Path:
         metadata = candidate.stat(follow_symlinks=False)
     except OSError as error:
         raise MemoryReconcileError(f"{label} is unavailable: {candidate}") from error
-    owner = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
     if (
         candidate.is_symlink()
         or not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != owner
         or metadata.st_nlink != 1
     ):
         raise MemoryReconcileError(f"{label} is not one owner-controlled regular file")
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        import windows_secure_store as native
+
+        try:
+            # Match the POSIX owner/type/link policy; this is not a private
+            # authority journal. Do not invent a stricter DACL requirement or
+            # repair an archive's existing permissions during read-only planning.
+            with closing(native.Directory(candidate.parent, private=False)) as parent:
+                descriptor = parent.open(candidate.name, os.O_RDONLY, private=False)
+                try:
+                    opened = os.fstat(descriptor)
+                    if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+                        raise PermissionError("database pathname identity changed")
+                    owner, security = native.P(), native.P()
+                    error = native._security(
+                        msvcrt.get_osfhandle(descriptor), 1, 1,
+                        ctypes.byref(owner), None, None, None, ctypes.byref(security),
+                    )
+                    if error:
+                        raise ctypes.WinError(error)
+                    try:
+                        if not owner or native._sid_text(owner) != native.current_sid():
+                            raise PermissionError("database owner is not the effective user")
+                    finally:
+                        native._free(security)
+                    parent.validate_leaf(descriptor, candidate.name, private=False)
+                finally:
+                    os.close(descriptor)
+        except OSError as error:
+            raise MemoryReconcileError(
+                f"{label} is not one owner-controlled regular file: {error}"
+            ) from error
+    else:
+        owner = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+        if metadata.st_uid != owner:
+            raise MemoryReconcileError(f"{label} is not one owner-controlled regular file")
     return candidate
 
 
@@ -448,8 +486,22 @@ def main() -> int:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--archive-root", type=Path)
+    parser.add_argument("--legacy-sqlite", action="store_true", help="operate only on the explicitly declared legacy SQLite files")
     args = parser.parse_args()
     try:
+        try:
+            try:
+                from sulde.storage import resolve as _resolve_storage
+            except ImportError:
+                import sulde_paths as _bootstrap  # noqa: F401
+                from sulde.storage import resolve as _resolve_storage
+            target = _resolve_storage()
+        except Exception as error:
+            print(json.dumps({"status": "storage_unavailable", "error_code": type(error).__name__, "sqlite_fallback": False}))
+            return 2
+        if target.backend == "postgres" and not args.legacy_sqlite:
+            print(json.dumps({"status": "unsupported_for_backend", "backend": "postgres", "consumer": "memory_home_reconcile", "sqlite_fallback": False}))
+            return 2
         if args.command == "plan":
             result = plan(args.source, args.destination)
         else:
@@ -463,6 +515,8 @@ def main() -> int:
     except (MemoryReconcileError, OSError, sqlite3.Error, ValueError) as error:
         print(json.dumps({"ready": False, "error": str(error)}, ensure_ascii=False))
         return 2
+    if target.backend == "postgres":
+        result = {**result, "scope": "explicit_legacy_sqlite_files_only", "active_postgres_changed": False}
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 

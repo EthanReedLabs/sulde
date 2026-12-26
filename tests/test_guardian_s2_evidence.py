@@ -22,6 +22,12 @@ class StrictEvidenceTests(unittest.TestCase):
         self.identity = {"workspace_sha256": "a" * 64, "risk": "small", "tests": ["tests.fixture"],
                          "runner_sha256": "b" * 64}
         self.key = self.module._digest(self.identity)
+        # The print-only runner fixture has no third-party inputs. Its real
+        # child and interpreter preflight remain active; ambient dependency
+        # closure is independently exercised by test_dependency_content_reuse.
+        self.closed_dependencies = {"status": "complete", "policy": "print-only-runner-fixture-v1",
+                                    "sha256": self.module._digest([]), "files": 0,
+                                    "directory_entries": 0, "bytes": 0}
 
     def record(self, name="normal", **changes):
         log = self.root / (name + ".log")
@@ -122,6 +128,7 @@ class StrictEvidenceTests(unittest.TestCase):
         m = self.module
         with mock.patch.object(m, "evidence_root", return_value=self.root / "records"), \
              mock.patch.object(m, "RUNNER", runner), mock.patch.object(m, "clean_source_bytecode", return_value={}), \
+             mock.patch.object(m, "_dependency_contents", return_value=self.closed_dependencies), \
              mock.patch.object(m, "_workspace_digest", return_value="a" * 64):
             code, normal = m.run_plan(selected)
             self.assertEqual(code, 0)
@@ -138,11 +145,11 @@ class StrictEvidenceTests(unittest.TestCase):
     def test_recall_has_explicit_thirty_day_bound_and_can_only_add_tests(self):
         m = self.module
         hints = {"strategy": {"recommended_tests": ["tests.test_test_evidence"], "experience_ids": []}}
+        recall_mock = mock.Mock(return_value=hints)
         with mock.patch.dict(m.os.environ, {"SULDE_KB_HOME": str(self.root)}), \
-             mock.patch.object(m.runpy, "run_path", return_value={"recall": mock.Mock(return_value=hints)}) as loader:
+             mock.patch("sulde.loader.load_module", return_value=mock.Mock(recall=recall_mock)):
             m.experience_test_hints(["scripts/kb/self-repair.py"])
-            recall = loader.return_value["recall"]
-            self.assertEqual(recall.call_args.kwargs["ttl_seconds"], 30 * 86400)
+            self.assertEqual(recall_mock.call_args.kwargs["ttl_seconds"], 30 * 86400)
         with mock.patch.object(m, "experience_test_hints", return_value=hints), \
              mock.patch.object(m, "changed_paths", return_value=["scripts/kb/self-repair.py"]), \
              mock.patch.object(m, "_git", return_value="a" * 40):
@@ -162,7 +169,7 @@ class StrictEvidenceTests(unittest.TestCase):
         for name in ("old name.py", "unstaged 中文.py"):
             (repository / "scripts" / name).write_text("pass\n", encoding="utf-8")
         git("add", ".")
-        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
             "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
         git("mv", "scripts/old name.py", "scripts/new name.py")
         (repository / "scripts/unstaged 中文.py").write_text("pass\npass\n", encoding="utf-8")
@@ -173,7 +180,7 @@ class StrictEvidenceTests(unittest.TestCase):
                              "scripts/unstaged 中文.py", "scripts/untracked 中文.py"})
             self.assertEqual(self.module.classify(changed), "refactor")
             git("add", ".")
-            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
                 "-c", "commit.gpgsign=false", "commit", "-m", "fixture changes")
             self.assertEqual(self.module.changed_paths("HEAD~1"), changed)
 
@@ -188,6 +195,7 @@ class StrictEvidenceTests(unittest.TestCase):
                 with mock.patch.object(m, "evidence_root", return_value=root), \
                      mock.patch.object(m, "RUNNER", runner), \
                      mock.patch.object(m, "clean_source_bytecode", return_value={}), \
+                     mock.patch.object(m, "_dependency_contents", return_value=self.closed_dependencies), \
                      mock.patch.object(m, "_workspace_digest", return_value="a" * 64):
                     code, normal = m.run_plan(selected, reuse=False)
                     self.assertEqual(code, 0)
@@ -210,9 +218,27 @@ class StrictEvidenceTests(unittest.TestCase):
                                 m.run_plan(selected, reuse=False)
                     else:
                         error = OSError("launch") if failure == "launch" else KeyboardInterrupt()
-                        with mock.patch.object(m.subprocess, "run", side_effect=error):
-                            with self.assertRaises(type(error)):
-                                m.run_plan(selected, reuse=False)
+                        run = m.subprocess.run
+                        runner_calls = []
+                        # Fault the actual execution boundary; the same
+                        # subprocess module also serves the real preflight.
+                        def fail_fixture_runner(argv, *args, **kwargs):
+                            if list(argv[:3]) == [m.sys.executable, "-B", str(runner)]:
+                                runner_calls.append(tuple(argv))
+                                raise error
+                            return run(argv, *args, **kwargs)
+                        with mock.patch.object(m.subprocess, "run", side_effect=fail_fixture_runner):
+                            if failure == "launch":
+                                code, attempt = m.run_plan(selected, reuse=False)
+                                self.assertNotEqual(code, 0)
+                                self.assertEqual(attempt["status"], "inconclusive")
+                                self.assertEqual(attempt["execution_error"], "runner_start_failed")
+                                self.assertTrue(attempt["partial"])
+                                self.assertEqual(attempt["execution_summary"]["not_run"], 1)
+                            else:
+                                with self.assertRaises(KeyboardInterrupt):
+                                    m.run_plan(selected, reuse=False)
+                        self.assertEqual(len(runner_calls), 1)
                     self.assertIsNone(m.reusable_record(root, normal["evidence_key"], current=m._now()))
 
     def test_actual_plan_cli_uses_local_home_and_cannot_reduce_risk(self):
@@ -223,7 +249,7 @@ class StrictEvidenceTests(unittest.TestCase):
         environment = {**self.module.os.environ, "SULDE_KB_HOME": str(self.root),
                        "SULDE_TEST_EVIDENCE_HOME": str(self.root / "evidence")}
         for arguments in (("init",), ("add", "."),
-                          ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                          ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
                            "-c", "commit.gpgsign=false", "commit", "-m", "local fixture")):
             subprocess.run(["git", "-C", str(repository), *arguments], check=True,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -267,19 +293,71 @@ class StrictEvidenceTests(unittest.TestCase):
 
 
 class InstallerCollectionTests(unittest.TestCase):
+    def test_later_registered_transition_requires_a_continuous_digest_chain(self):
+        source_path = evidence_fixtures.ROOT / "tests/test_codex_plugin_install.py"
+        history_path = evidence_fixtures.ROOT / "tests/fixtures/guardian_s2_installer_ast_evolution.json"
+        source = source_path.read_text(encoding="utf-8")
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+        tree = ast.parse(source)
+        owner = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "CodexPluginInstallTests")
+        method = next(n for n in owner.body if isinstance(n, ast.FunctionDef)
+                      and n.name == "test_installer_imports_shared_codex_cli_authority")
+        digest = lambda node: hashlib.sha256(ast.dump(node).encode("utf-8")).hexdigest()
+        before = digest(method)
+        method.body.append(ast.Pass())
+        transition = {"kind": "method", "owner": owner.name, "name": method.name,
+                      "before_sha256": before, "after_sha256": digest(method),
+                      "commit": "fixture", "reason": "registered later change"}
+        changed = ast.unparse(ast.fix_missing_locations(tree))
+        original_read = Path.read_text
+        for mode in ("continuous", "broken", "duplicate"):
+            with self.subTest(mode=mode):
+                following = json.loads(json.dumps(history))
+                following["changes"].append(dict(transition))
+                if mode == "broken":
+                    following["changes"][-1]["before_sha256"] = "0" * 64
+                elif mode == "duplicate":
+                    following["changes"].append(dict(transition))
+                def read(path, *args, **kwargs):
+                    if path == source_path:
+                        return changed
+                    if path == history_path:
+                        return json.dumps(following)
+                    return original_read(path, *args, **kwargs)
+                with mock.patch.object(Path, "read_text", read):
+                    check = self.test_fixture_extraction_preserves_all_original_bodies_and_skip_conditions
+                    if mode == "continuous":
+                        check()
+                    else:
+                        with self.assertRaises(AssertionError):
+                            check()
+
     def test_unregistered_fixture_body_and_skip_drift_still_fail(self):
         path = evidence_fixtures.ROOT / "tests/test_codex_plugin_install.py"
         original_read = Path.read_text
         source = path.read_text(encoding="utf-8")
-        for mutation in ("method", "helper", "skip"):
+        for mutation in ("method", "helper", "assertion_helper", "new_helper", "new_method", "helper_order", "skip"):
             with self.subTest(mutation=mutation):
                 tree = ast.parse(source)
                 classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
                 if mutation == "skip":
                     classes["CodexPluginInstallTests"].decorator_list = []
+                elif mutation == "helper_order":
+                    fixture = classes["CodexPluginInstallFixture"]
+                    helper = next(n for n in fixture.body if isinstance(n, ast.FunctionDef)
+                                  and n.name == "current_installation")
+                    fixture.body.remove(helper)
+                    fixture.body.append(helper)
                 else:
-                    owner = classes["CodexPluginInstallFixture" if mutation == "helper" else "CodexPluginInstallTests"]
-                    method = next(n for n in owner.body if isinstance(n, ast.FunctionDef))
+                    owner = classes["CodexPluginInstallFixture" if mutation in {"helper", "new_helper"} else "CodexPluginInstallTests"]
+                    registered = {"new_helper": "current_installation", "new_method":
+                                  "test_installed_inventory_recomputes_after_cache_restore_without_state_write"}
+                    method = next(n for n in owner.body if isinstance(n, ast.FunctionDef)
+                                  and (n.name == registered[mutation] if mutation in registered
+                                       else n.name.startswith("test_") if mutation == "method"
+                                       else n.name == "assert_session_refresh_diagnostics" if mutation == "assertion_helper"
+                                       else True))
                     method.body.append(ast.Pass())
                 changed = ast.unparse(ast.fix_missing_locations(tree))
                 def read(candidate, *args, **kwargs):
@@ -304,7 +382,8 @@ class InstallerCollectionTests(unittest.TestCase):
         expected_methods, expected_helpers = dict(old_methods), dict(frozen["helpers"])
         seen = set()
         for change in evolution["changes"]:
-            identity = (change["kind"], change["owner"], change["name"])
+            identity = (change["kind"], change["owner"], change["name"],
+                        change["before_sha256"], change["after_sha256"])
             self.assertNotIn(identity, seen)
             seen.add(identity)
             self.assertTrue(change["commit"] and change["reason"])
@@ -317,13 +396,49 @@ class InstallerCollectionTests(unittest.TestCase):
                 target, key = expected_methods, (change["owner"], change["name"])
             self.assertIn(key, target)
             self.assertEqual(target[key], change["before_sha256"])
+            if "new_name" in change:
+                self.assertEqual(change["kind"], "method")
+                del target[key]
+                key = (change["owner"], change["new_name"])
+                self.assertNotIn(key, target)
             target[key] = change["after_sha256"]
         new_methods = {(c.name, n.name): digest(n) for c in new_classes.values()
                        for n in c.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
         self.assertEqual(len(old_methods), 62)
+        added_methods = set()
+        for method in evolution.get("additional_methods", []):
+            key = method["owner"], method["name"]
+            self.assertIn(method["owner"], old_classes)
+            self.assertTrue(method["name"].startswith("test_"))
+            self.assertNotIn(key, expected_methods)
+            self.assertTrue(method["commit"] and method["reason"])
+            self.assertRegex(method["sha256"], r"^[0-9a-f]{64}$")
+            added_methods.add(key)
+            expected_methods[key] = method["sha256"]
         self.assertEqual(expected_methods, new_methods)
+        expected_helper_order = list(frozen["helper_order"])
+        added_helpers = {}
+        for helper in evolution["additional_helpers"]:
+            self.assertTrue(helper["commit"] and helper["reason"])
+            self.assertRegex(helper["sha256"], r"^[0-9a-f]{64}$")
+            if helper["owner"] == "CodexPluginInstallFixture":
+                self.assertNotIn(helper["name"], expected_helpers)
+                self.assertIn(helper["after_helper"], expected_helper_order)
+                expected_helper_order.insert(expected_helper_order.index(helper["after_helper"]) + 1, helper["name"])
+                expected_helpers[helper["name"]] = helper["sha256"]
+                continue
+            key = helper["owner"], helper["name"]
+            self.assertNotIn(key, added_helpers)
+            self.assertIn(helper["owner"], old_classes)
+            self.assertFalse(helper["name"].startswith("test_"))
+            added_helpers[key] = helper["sha256"]
+        self.assertEqual(added_helpers, {
+            (cls.name, node.name): digest(node) for cls in new_classes.values()
+            if cls.name in {owner for owner, _name in added_helpers} for node in cls.body
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("test_")
+        })
         fixture = new_classes["CodexPluginInstallFixture"]
-        self.assertEqual(frozen["helper_order"], [n.name for n in fixture.body if isinstance(n, ast.FunctionDef)])
+        self.assertEqual(expected_helper_order, [n.name for n in fixture.body if isinstance(n, ast.FunctionDef)])
         self.assertEqual(expected_helpers, {n.name: digest(n) for n in fixture.body if isinstance(n, ast.FunctionDef)})
         self.assertEqual(fixture.bases, [])
         old_skip = frozen["skip"]
@@ -332,9 +447,11 @@ class InstallerCollectionTests(unittest.TestCase):
         from tests import test_codex_plugin_install as module
         suite = unittest.defaultTestLoader.loadTestsFromModule(module)
         cases = [case for group in suite for case in group]
-        self.assertEqual(len(cases), 62)
-        self.assertEqual(len({case.id() for case in cases}), 62)
-        base_names = {name for owner, name in old_methods if owner == "CodexPluginInstallTests"}
+        expected_ids = {f"{module.__name__}.{owner}.{name}" for owner, name in expected_methods}
+        self.assertEqual({case.id() for case in cases}, expected_ids)
+        self.assertEqual(len(cases), len(expected_ids))
+        base_names = {name for owner, name in expected_methods
+                      if owner == "CodexPluginInstallTests" and (owner, name) not in added_methods}
         removed = {(owner, name): ("CodexPluginInstallTests", name)
                    for owner in old_classes if owner != "CodexPluginInstallTests" for name in base_names}
         self.assertEqual(len(removed), 108)

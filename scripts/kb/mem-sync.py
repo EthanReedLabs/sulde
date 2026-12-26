@@ -10,7 +10,6 @@ import importlib.util
 import json
 import os
 import re
-import runpy
 import shutil
 import sqlite3
 import stat
@@ -20,17 +19,23 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Iterable
 
+try:
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import SuldePathError, kb_home, sync_repository_path
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+    from sulde.storage import routing as _storage_routing
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_runtime_module as _load_runtime_module
+    from sulde.paths import SuldePathError, kb_home, sync_repository_path
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+    from sulde.storage import routing as _storage_routing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_paths = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("sulde_paths.py"))))
-canonical_kb_home = _paths.kb_home
-sync_repository_path = _paths.sync_repository_path
-SuldePathError = _paths.SuldePathError
-_HOOK_LIB = REPO_ROOT / "hooks" / "lib"
-kb_cli = SimpleNamespace(**runpy.run_path(str(_HOOK_LIB / "kb_cli.py")))
+canonical_kb_home = kb_home
+kb_cli = _load_runtime_module("hooks/lib/kb_cli.py", name="kb_cli")
 CONFIG_NAME = "mem-sync.json"
 STATE_NAME = "mem-sync-state.json"
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -40,18 +45,12 @@ KEY_FILE_ENV = "SULDE_MEM_SYNC_KEY_FILE"
 LEGACY_HOME_ENV = "SULDE_MEM_SYNC_LEGACY_HOME"
 MIGRATION_NAME = "mem-sync-legacy-migration.json"
 EXPORT_JOURNAL_NAME = "mem-sync-export-transaction.json"
-SYNC_LOCK_NAME = "sulde-mem-sync.lock"
+SYNC_LOCK_NAME = "sulde-memory-sync.lock"
 SCHEDULED_EXIT_TEMPORARY_FAILURE = 75
 # The envelope must outlast a real opposite-phase run (seconds, not
 # milliseconds): 6 attempts back off 2+4+8+16+32 = 62s in total.
 SCHEDULED_MAX_ATTEMPTS = 6
 SCHEDULED_BACKOFF_SECONDS = 2.0
-
-_file_lock = SimpleNamespace(
-    **runpy.run_path(str(Path(__file__).resolve().with_name("file_lock.py")))
-)
-lock_exclusive_nonblocking = _file_lock.lock_exclusive_nonblocking
-unlock = _file_lock.unlock
 
 
 class SyncError(RuntimeError):
@@ -66,8 +65,11 @@ class TransientSyncError(SyncError):
     """A retryable lock, network, or remote Git failure."""
 
 
-def kb_home() -> Path:
-    return canonical_kb_home()
+def selected_storage():
+    try:
+        return _storage_routing.resolve(home=kb_home())
+    except Exception as error:
+        raise SyncError(f"selected storage unavailable ({type(error).__name__}); no SQLite fallback") from None
 
 
 def utc_now() -> str:
@@ -161,7 +163,7 @@ def _migration_artifact_sha256(path: Path) -> str:
 def _validated_migration_receipt(destination: Path) -> dict[str, Any]:
     receipt_path = destination / MIGRATION_NAME
     receipt = load_json(receipt_path, required=True, default=None)
-    if not isinstance(receipt, dict) or receipt.get("schema") != "sulde-mem-sync-migration-v1":
+    if not isinstance(receipt, dict) or receipt.get("schema") != "sulde-memory-sync-migration-v1":
         raise SyncError("mem-sync migration receipt is invalid")
     if receipt.get("destination") != str(destination.resolve(strict=False)):
         raise SyncError("mem-sync migration destination binding changed")
@@ -231,7 +233,7 @@ def migrate_legacy(source: Path | None = None) -> dict[str, Any]:
             for path in targets
         }
         receipt = {
-            "schema": "sulde-mem-sync-migration-v1",
+            "schema": "sulde-memory-sync-migration-v1",
             "source": str(source_root),
             "destination": str(destination),
             "source_preserved": True,
@@ -265,7 +267,7 @@ def rollback_legacy_migration() -> dict[str, Any]:
             path.unlink()
     (destination / MIGRATION_NAME).unlink()
     return {
-        "schema": "sulde-mem-sync-migration-rollback-v1",
+        "schema": "sulde-memory-sync-migration-rollback-v1",
         "source": receipt["source"],
         "destination": receipt["destination"],
         "source_preserved": True,
@@ -427,6 +429,8 @@ def scheduled_retry(args: argparse.Namespace, operation):
 
 
 def require_db() -> Path:
+    if selected_storage().backend == "postgres":
+        raise SyncError("unsupported_for_backend: mem-sync requires SQLite; no fallback")
     path = kb_home() / "memory.db"
     if not path.is_file():
         raise SyncError(f"memory database does not exist: {path}")
@@ -543,12 +547,10 @@ def decrypt_payload(cipher: Any | None, record: dict[str, Any], path: Path) -> s
 
 
 def memory_module():
-    sys.path.insert(0, str(REPO_ROOT / "tools" / "kb-index"))
     try:
-        import memory  # type: ignore  # pylint: disable=import-error,import-outside-toplevel
+        return _load_runtime_module("tools/kb-index/memory.py", name="memory")
     except ImportError as error:
         raise SyncError(f"cannot load memory module: {error}") from error
-    return memory
 
 
 def append_jsonl(path: Path, records: Iterable[dict[str, Any]]) -> int:
@@ -825,7 +827,7 @@ def _write_export_journal(
     atomic_json(
         _export_journal_path(),
         {
-            "schema": "sulde-mem-sync-export-transaction-v1",
+            "schema": "sulde-memory-sync-export-transaction-v1",
             "repo": str(repo),
             "start_head": start_head,
             "artifacts": artifacts,
@@ -850,7 +852,7 @@ def _recover_export_transaction(repo: Path) -> bool:
     journal = load_json(path, required=True, default=None)
     if (
         not isinstance(journal, dict)
-        or journal.get("schema") != "sulde-mem-sync-export-transaction-v1"
+        or journal.get("schema") != "sulde-memory-sync-export-transaction-v1"
         or journal.get("repo") != str(repo)
         or not GIT_OID_RE.fullmatch(str(journal.get("start_head", "")))
         or not isinstance(journal.get("artifacts"), dict)
@@ -1343,6 +1345,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     try:
+        target = selected_storage()
+        if target.backend == "postgres":
+            inactive = not config_path().is_file() or not read_config()["sync_projects"]
+            if inactive and args.command in {"export", "import", "status"} and not getattr(args, "project", None):
+                print(json.dumps({"status": "skipped", "reason": "not_configured_or_disabled", "backend": "postgres", "consumer": "mem-sync"}))
+                return 0
+            print(json.dumps({"status": "unsupported_for_backend", "backend": "postgres", "consumer": "mem-sync",
+                              "operation": args.command, "sqlite_fallback": False}))
+            return 2
         if args.command == "enable":
             return command_enable(args)
         if args.command == "disable":

@@ -335,6 +335,7 @@ def open_retry(
     request_sha256: str,
     slug: str,
     from_run_id: str,
+    max_outer_attempts: int = 5,
 ) -> dict[str, Any]:
     """Register or resolve one STABLE retry-operation identity (R3-04).
 
@@ -345,6 +346,8 @@ def open_retry(
     itself failed, timed out, or newer attempts exist.  A genuinely new
     attempt requires a new retry operation identity.
     """
+    if isinstance(max_outer_attempts, bool) or not isinstance(max_outer_attempts, int) or max_outer_attempts < 1:
+        raise DispatchRegistryError(f"max_outer_attempts must be >= 1: {max_outer_attempts!r}")
     if REQUEST_ID_RE.fullmatch(retry_op_id) is None:
         raise DispatchRegistryError(
             f"retry operation id is invalid: {retry_op_id!r}"
@@ -407,6 +410,10 @@ def open_retry(
             f"{from_run_id!r} != {segment['run_id']!r}"
         )
     next_attempt = int(segment["attempt"]) + 1
+    if next_attempt > max_outer_attempts:
+        raise DispatchRegistryError(
+            f"outer retry ceiling exceeded for {request_id}: attempt {next_attempt} > max_outer_attempts={max_outer_attempts}"
+        )
     _append_row(
         path,
         {

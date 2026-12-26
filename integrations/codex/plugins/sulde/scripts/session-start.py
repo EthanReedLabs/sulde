@@ -13,7 +13,13 @@ import re
 import subprocess
 from pathlib import Path
 
-from _adapter_common import configure_utf8_stdio, run_runtime, runtime_root
+from _adapter_common import (
+    configure_utf8_stdio,
+    confirmation_guidance,
+    normalize_codex_session,
+    run_runtime,
+    runtime_root,
+)
 
 
 configure_utf8_stdio()
@@ -41,7 +47,10 @@ def _payload() -> dict[str, object]:
     try:
         raw_payload = sys.stdin.read()
         payload = json.loads(raw_payload) if raw_payload.strip() else {}
-        return payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return {}
+        normalize_codex_session(payload)
+        return payload
     except (UnicodeError, json.JSONDecodeError):
         return {}
 
@@ -68,58 +77,19 @@ def _prewarm_memory() -> None:
         return
 
 
-def _continuation(payload: dict[str, object]) -> str:
-    try:
-        sys.path.insert(0, str(KB_LIB))
-        from intent_guardian import continuation_context, kb_home
-
-        cwd = payload.get("cwd")
-        session_id = payload.get("session_id") or payload.get("sessionId")
-        return continuation_context(
-            kb_home(),
-            Path(cwd if isinstance(cwd, str) else os.getcwd()),
-            provider="codex",
-            session_id=str(session_id or os.environ.get("CODEX_THREAD_ID") or ""),
-        )
-    except Exception:
-        return ""
-
-
-def _decision_request(payload: dict[str, object]) -> str:
-    try:
-        sys.path.insert(0, str(KB_LIB))
-        from intent_guardian import decision_request_context, kb_home
-
-        cwd = payload.get("cwd")
-        session_id = payload.get("session_id") or payload.get("sessionId")
-        return decision_request_context(
-            kb_home(),
-            Path(cwd if isinstance(cwd, str) else os.getcwd()),
-            provider="codex",
-            session_id=str(session_id or os.environ.get("CODEX_THREAD_ID") or ""),
-        )
-    except Exception:
-        return ""
-
-
 def _observe(payload: dict[str, object]) -> None:
     try:
         sys.path.insert(0, str(KB_LIB))
-        from host_capabilities import record_hook_observation
+        from guardian_advisory import observe
 
-        record_hook_observation(
-            payload,
-            provider="codex",
-            hook_event="SessionStart",
-        )
+        observe({**payload, "client": "codex"}, "SessionStart")
     except Exception:
         # Readiness telemetry is deliberately non-authorizing and must not
         # break SessionStart context injection.
         return
 
 
-def main() -> int:
-    payload = _payload()
+def _optional_context(payload) -> str:
     _observe(payload)
     _prewarm_memory()
     try:
@@ -147,25 +117,34 @@ def main() -> int:
     except OSError:
         pass
 
-    continuation = _continuation(payload)
-    if continuation:
-        context = f"{context}\n\n{continuation}"
-
-    decision_request = _decision_request(payload)
-    if decision_request:
-        context = f"{context}\n\n{decision_request}"
-
     brief = _brief(payload)
     if brief:
         context = f"{context}\n\n{brief}"
 
-    output = {
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": context,
-        }
-    }
-    print(json.dumps(output, ensure_ascii=False))
+    return context
+
+
+def main() -> int:
+    payload = _payload()
+    if sys.argv[1:] == ["--optional-context"]:
+        print(_optional_context(payload))
+        return 0
+    context = confirmation_guidance("SessionStart", payload)
+    try:
+        # Separate optional worker: a timeout/crash cannot consume the guidance.
+        completed = subprocess.run([sys.executable, "-B", __file__, "--optional-context"],
+            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=2, env={**os.environ, "SULDE_CODEX_IN_PROCESS_HOOK": "0"})
+        if completed.stderr:
+            sys.stderr.write(completed.stderr)
+        if completed.returncode == 0:
+            context += "\n" + completed.stdout[:max(0, 8192 - len(context) - 1)]
+        else:
+            print("sulde: optional_session_context_unavailable", file=sys.stderr)
+    except Exception:
+        print("sulde: optional_session_context_unavailable", file=sys.stderr)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                      "additionalContext": context}}, ensure_ascii=False))
     return 0
 
 

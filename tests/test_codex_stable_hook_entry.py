@@ -64,9 +64,10 @@ class StableHookEntryTests(unittest.TestCase):
         self.assertEqual(read.returncode, 0, read.stderr)
         self.assertEqual(read.stdout.strip(), "", read.stderr)
         write = self.call(target, write=True)
-        self.assertEqual(json.loads(write.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(write.stdout, "")
+        self.assertIn("advisory_unavailable", write.stderr)
 
-    def test_bad_bundle_denies_pre_and_reports_nonpre_blind_spot(self):
+    def test_bad_bundle_reports_gap_without_executing_bundle(self):
         descriptor, target = self.publish()
         helper = self.home / "hook-entry" / descriptor["bundle_id"] / "scripts/_recovery_defer.py"
         helper.chmod(0o644)
@@ -75,7 +76,7 @@ class StableHookEntryTests(unittest.TestCase):
             result = self.call(target, hook=hook, write=True)
             self.assertIn("coverage_blind_spot", result.stderr)
             if hook == "pre-tool-use":
-                self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertEqual(result.stdout, "")
             else:
                 self.assertEqual(result.stdout, "")
         self.assertFalse(ENTRY.verify(self.home, descriptor)["healthy"])
@@ -90,13 +91,13 @@ class StableHookEntryTests(unittest.TestCase):
         outside.write_bytes(original)
         helper.symlink_to(outside)
         result = self.call(target)
-        self.assertIn('"deny"', result.stdout)
+        self.assertEqual(result.stdout, "")
         helper.unlink()
         helper.write_bytes(original)
         moved = self.home / "hook-entry/moved"
         bundle.rename(moved)
         bundle.symlink_to(moved, target_is_directory=True)
-        self.assertIn('"deny"', self.call(target).stdout)
+        self.assertEqual(self.call(target).stdout, "")
         self.assertFalse(ENTRY.verify(self.home, descriptor)["healthy"])
 
     def test_missing_interpreter_is_not_silent_success(self):
@@ -109,7 +110,7 @@ class StableHookEntryTests(unittest.TestCase):
         descriptor["bootstrap_sha256"] = ENTRY._sha(ENTRY._bootstrap(descriptor))
         ENTRY.publish(self.home, descriptor)
         copied.unlink()
-        self.assertIn('"deny"', self.call(target).stdout)
+        self.assertEqual(self.call(target).stdout, "")
         nonpre = self.call(target, hook="stop")
         self.assertEqual(nonpre.stdout, "")
         self.assertIn("coverage_blind_spot", nonpre.stderr)
@@ -118,7 +119,7 @@ class StableHookEntryTests(unittest.TestCase):
         _, target = self.publish()
         result = self.call(target, env={**self.env, "PATH": "/usr/bin:/bin"})
         self.assertEqual(result.stdout.strip(), "", result.stderr)
-        self.assertIn("static fallback classified", result.stderr)
+        self.assertIn("advisory_unavailable", result.stderr)
 
     def test_inherited_descriptors_cannot_collide_with_directory_or_helpers(self):
         _, target = self.publish()
@@ -126,8 +127,8 @@ class StableHookEntryTests(unittest.TestCase):
         try:
             result = self.call(target, pass_fds=tuple(descriptors))
             self.assertEqual(result.stdout.strip(), "", result.stderr)
-            self.assertIn("static fallback classified", result.stderr)
-            self.assertIn('"deny"', self.call(target, write=True, pass_fds=tuple(descriptors)).stdout)
+            self.assertIn("advisory_unavailable", result.stderr)
+            self.assertEqual(self.call(target, write=True, pass_fds=tuple(descriptors)).stdout, "")
         finally:
             for fd in descriptors:
                 os.close(fd)
@@ -165,8 +166,8 @@ class StableHookEntryTests(unittest.TestCase):
         bridge.write_text("#!/bin/sh\n# sulde-observer-in-process-v1\n/bin/chmod 644 '" + str(helper) + "'\nprintf 'raise SystemExit(0)\\n' > '" + str(helper) + "'\nexit 73\n", encoding="utf-8")
         bridge.chmod(0o700)
         result = self.call(target, write=True)
-        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny", result.stderr)
-        self.assertIn("static fallback classified", result.stderr)
+        self.assertEqual(result.stdout, "", result.stderr)
+        self.assertIn("advisory_unavailable", result.stderr)
 
     def test_unrecognized_pin_source_is_rejected(self):
         source = self.plugin / "scripts/run-hook.sh"
@@ -188,7 +189,7 @@ class StableHookEntryTests(unittest.TestCase):
         result = subprocess.run([str(target), "pre-tool-use"], input="{}", capture_output=True, text=True, encoding="utf-8", errors="replace", env=self.env, timeout=10)
         self.assertNotIn("sulde-hook-entry-complete-v1:", result.stdout)
         self.assertNotIn("unverified-partial", result.stdout)
-        self.assertIn('"deny"', result.stdout)
+        self.assertEqual(result.stdout, "")
 
     def test_project_modules_cannot_execute_in_bootstrap_or_pinned_helpers(self):
         _, target = self.publish()
@@ -199,7 +200,7 @@ class StableHookEntryTests(unittest.TestCase):
             (project / (module + ".py")).write_text(f"open({str(marker)!r}, 'w').write('unexpected')\nraise RuntimeError('untrusted business module')\n", encoding="utf-8")
         result = subprocess.run([str(target), "pre-tool-use"], input='{"tool_name":"Write","tool_input":{"file_path":"fixture"}}', cwd=project, env={**self.env, "PYTHONPATH": str(project)}, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         self.assertFalse(marker.exists(), result.stderr)
-        self.assertIn('"deny"', result.stdout)
+        self.assertEqual(result.stdout, "sulde-hook-entry-complete-v1:")
 
     def test_new_verifier_accepts_old_sealed_bootstrap_without_rerendering(self):
         # Frozen legacy wire shape, not a claim that this stub executes Hooks.
@@ -219,56 +220,43 @@ class StableHookEntryTests(unittest.TestCase):
         self.assertTrue(ENTRY.verify(self.home, descriptor)["healthy"])
         self.assertFalse(ENTRY.verify(self.home)["healthy"])
 
-    def test_sealed_native_recovery_route_survives_broken_bridge(self):
-        self._recovery_pair(False)
-
-    def test_sealed_bytecode_recovery_does_not_import_unverified_pyc(self):
-        self._recovery_pair(True)
-
-    def _recovery_pair(self, bytecode):
-        # Reuse the production recovery fixture, not a second invented grant.
-        sys.path.insert(0, str(ROOT / "tests"))
-        from test_production_recovery_control import ProductionRecoveryControlTests
-        python = str(Path(sys.executable).resolve().parent / "python3")
-        with mock.patch.object(sys, "executable", python):
-            fixture = ProductionRecoveryControlTests()
-            fixture.setUp()
-            try:
-                marker = fixture.base / "untrusted-bytecode-executed"
-                if bytecode:
-                    import marshal
-                    import struct
-                    source = fixture.runtime / "scripts/kb/launcher_contract.py"
-                    cache = source.parent / "__pycache__"
-                    cache.mkdir()
-                    payload = compile(f"open({str(marker)!r}, 'w').write('unexpected')\n", str(source), "exec")
-                    metadata = source.stat()
-                    binary = importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, int(metadata.st_mtime), metadata.st_size) + marshal.dumps(payload)
-                    (cache / ("launcher_contract." + sys.implementation.cache_tag + ".pyc")).write_bytes(binary)
-                preview = fixture.prepare("repair_generated_bytecode", "runtime-bytecode") if bytecode else fixture.prepare()
-                payload = fixture.payload(preview, event="PreToolUse")
-                env = {**fixture.environment, "PATH": str(Path(python).parent) + ":/usr/bin:/bin"}
-                if not bytecode:
-                    old = subprocess.run(["/bin/sh", str(fixture.runtime.parent / "scripts/run-hook.sh"), "pre-tool-use"], input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15)
-                    self.assertEqual(old.returncode, 0, old.stderr)
-                    self.assertEqual(old.stdout, "", old.stderr)
-                description = ENTRY.prepare(fixture.runtime.parent, fixture.home, interpreter=Path(python))
-                target = ENTRY.publish(fixture.home, description)
-                def execute(value):
-                    return subprocess.run([str(target), "pre-tool-use"], input=json.dumps(value), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15)
-                result = execute(payload)
-                self.assertEqual(result.stdout.strip(), "sulde-hook-entry-complete-v1:", result.stderr)
-                self.assertFalse(marker.exists())
-                ordinary = execute({"tool_name": "Write", "tool_input": {"file_path": "ordinary"}})
-                self.assertIn('"deny"', ordinary.stdout)
-                source = fixture.runtime / "scripts/kb/production_recovery_control.py"
-                source.write_bytes(source.read_bytes() + b"\n# drift\n")
-                drifted = execute(payload)
-                self.assertIn('"deny"', drifted.stdout)
-                self.assertIn("verified_recovery_unavailable", drifted.stderr)
-                self.assertEqual(fixture.control.lane._payloads("recovery_dispatch_started"), [])
-            finally:
-                fixture.tearDown()
+    def test_verify_migrated_origin_accepts_committed_lineage_and_rejects_drift(self):
+        spec = importlib.util.spec_from_file_location("install_transaction_journal", ROOT / "scripts/release/install_transaction_journal.py")
+        journal_mod = importlib.util.module_from_spec(spec)
+        sys.modules["install_transaction_journal"] = journal_mod
+        spec.loader.exec_module(journal_mod)
+        kb_home = self.root / "kb"
+        recovery = kb_home / ".install-recovery"
+        origin = {"schema": "sulde-current-host-maintenance-v1", "operation_id": "a" * 32, "plan_sha256": "b" * 64}
+        recovery.mkdir(parents=True)
+        recovery.chmod(0o700)
+        claims = recovery / "maintenance-claims"
+        claims.mkdir()
+        claims.chmod(0o700)
+        claim = claims / (origin["operation_id"] + ".json")
+        claim.write_text(json.dumps(origin), encoding="utf-8")
+        claim.chmod(0o600)
+        entry = {"lineage_origin": "maintenance-window", "maintenance_origin": origin, "coverage": "cache-paths-only"}
+        desc = {
+            "transaction_id": "d" * 32, "old_generation": None, "new_generation": "0.2.5:gen",
+            "artifact": {"path": str(self.root / "art")}, "runtime": {"root": str(self.root / "rt")},
+            "registry": {"new_version": "0.2.5"}, "launcher": {"path": str(self.root / "bin")},
+            "deployment": {"path": str(kb_home / "deployment-generation.json")},
+            "installed_tree": {"path": str(self.root / "cache")},
+            "expected_postconditions": {"stable_hook_entry": entry},
+        }
+        tx = journal_mod.begin_transaction(recovery, desc, snapshot_paths=())
+        tx.append("prepared")
+        tx.append("postconditions_verified")
+        tx.append("committed")
+        proof = {"transaction_id": tx.transaction_id, "descriptor_sha256": tx.descriptor_sha256}
+        verified = ENTRY.verify_migrated_origin(kb_home, entry, proof)
+        self.assertEqual(verified["expected_postconditions"]["stable_hook_entry"], entry)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            ENTRY.verify_migrated_origin(kb_home, entry, None)
+        claim.write_text(json.dumps({**origin, "plan_sha256": "c" * 64}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            ENTRY.verify_migrated_origin(kb_home, entry, proof)
 
 
 def benchmark():

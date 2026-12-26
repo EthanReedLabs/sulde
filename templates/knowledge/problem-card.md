@@ -5,6 +5,7 @@
 
 ## 任务与意图
 
+- **项目**：<来源项目短标识或领域代号；上浮到 Layer2 前必须脱敏>
 - **问题类型**：bug-fix / regression / performance / intent-drift /
   skill-mcp-misuse / host-inconsistency / workflow / platform-fact /
   design-decision / other

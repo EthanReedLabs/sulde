@@ -1,0 +1,188 @@
+name: KB Quality
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".gitattributes"
+      - "spec/**"
+      - ".github/workflows/kb-quality.yml"
+      - ".claude-plugin/**"
+      - "hooks/**"
+      - "integrations/codex/**"
+      - "skills/**"
+      - "commands/**"
+      - "templates/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "knowledge/**"
+      - "scripts/release/**"
+      - "tools/**"
+      - "scripts/kb/**"
+      - "sulde/**"
+      - "pyproject.toml"
+      - "tests/**"
+  pull_request:
+    paths:
+      - ".gitattributes"
+      - "spec/**"
+      - ".github/workflows/kb-quality.yml"
+      - ".claude-plugin/**"
+      - "hooks/**"
+      - "integrations/codex/**"
+      - "skills/**"
+      - "commands/**"
+      - "templates/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "knowledge/**"
+      - "scripts/release/**"
+      - "tools/**"
+      - "scripts/kb/**"
+      - "sulde/**"
+      - "pyproject.toml"
+      - "tests/**"
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: hooks/requirements.txt
+      - name: Install hook runtime dependencies
+        run: python3 -m pip install -r hooks/requirements.txt
+      - name: Cache fastembed model
+        uses: actions/cache@v4
+        with:
+          path: /tmp/fastembed_cache
+          key: ${{ runner.os }}-fastembed-bge-small-zh-v1.5
+      - name: Test KB index helpers
+        run: python3 scripts/kb/run-isolated-tests.py
+      - name: Verify generated corpus files
+        run: |
+          python3 scripts/kb/build-corpus-manifest.py --check
+          python3 scripts/kb/build-index-md.py --check
+      - name: Run Sulde anti-bloat hygiene gate
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m sulde.hygiene.cli check --root . --ratchet --dead-modules --repo --doc-reality
+      - name: Stage release artifacts
+        run: |
+          python3 scripts/release/stage_plugin.py --target claude --output "${{ runner.temp }}/claude"
+          python3 scripts/release/stage_plugin.py --target codex --platform posix --output "${{ runner.temp }}/codex"
+      - name: Smoke staged Codex launchers
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/codex-kb
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          printf '%s\n' '{}' | bash "${{ runner.temp }}/codex/plugins/sulde/scripts/run-hook.sh" session-start | python3 -c "import json,sys; json.load(sys.stdin)"
+          printf '%s\n' '{"prompt":"CI launcher smoke"}' | bash "${{ runner.temp }}/codex/plugins/sulde/scripts/run-hook.sh" user-prompt-submit | python3 -c "import json,sys; json.load(sys.stdin)"
+      - name: Bootstrap staged KB environment
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/kb
+        run: bash "${{ runner.temp }}/claude/scripts/kb/bootstrap.sh"
+      - name: Validate staged hooks and templates
+        env:
+          SULDE_PLUGIN_UNDER_TEST: ${{ runner.temp }}/claude
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python3 tests/p1_hook_dryrun.py
+          python3 tests/p2_template_dryrun.py
+      - name: Validate and evaluate KB
+        env:
+          SULDE_KB_HOME: ${{ runner.temp }}/kb
+        run: |
+          python3 scripts/kb/lint-frontmatter.py
+          python3 tests/kb-golden-eval.py --min-rate 0.8
+
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install hook runtime dependencies for installer fixtures
+        shell: pwsh
+        run: python -m pip install -r hooks/requirements.txt
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          python scripts/release/stage_plugin.py --target claude --output "${{ runner.temp }}\claude"
+          python scripts/release/stage_plugin.py --target codex --platform windows --output "${{ runner.temp }}\codex"
+      - name: Smoke staged Codex launchers
+        shell: pwsh
+        env:
+          SULDE_KB_HOME: "${{ runner.temp }}/codex-kb"
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          '{}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${{ runner.temp }}\codex\plugins\sulde\scripts\run-hook.ps1" session-start | python -c "import json,sys; json.load(sys.stdin)"
+          '{"prompt":"CI launcher smoke"}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${{ runner.temp }}\codex\plugins\sulde\scripts\run-hook.ps1" user-prompt-submit | python -c "import json,sys; json.load(sys.stdin)"
+      - name: Verify native PowerShell hook transport with fake business adapters
+        shell: pwsh
+        run: python -B -m unittest -v tests.test_windows_hook_transport.WindowsHookPowerShellTests
+      - name: Verify package dependencies and native source encoding
+        shell: pwsh
+        run: |
+          python -B scripts/kb/run-isolated-tests.py tests.test_platform_runtime tests.test_platform_write_paths tests.test_process_lifecycle tests.test_platform_process_entry tests.test_platform_artifact_contract tests.test_windows_reuse_io tests.test_windows_task_protocol
+      - name: Run Windows smoke
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          SULDE_PLUGIN_UNDER_TEST: "${{ runner.temp }}/claude"
+        run: |
+          python scripts/kb/run-isolated-tests.py
+          python tests/p1_hook_dryrun.py
+          python tests/p2_template_dryrun.py
+
+  macos-runtime-contract:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify macOS runtime, installer, and host-state contracts in isolation
+        run: |
+          python3 scripts/kb/run-isolated-tests.py \
+            tests/test_platform_runtime.py \
+            tests/test_platform_write_paths.py \
+            tests/test_process_lifecycle.py \
+            tests/test_platform_process_entry.py \
+            tests/test_isolated_test_runner.py \
+            tests/test_dual_runtime_contract.py \
+            tests/test_codex_plugin_install.py \
+            tests/test_windows_codex_transport.py \
+            tests/test_windows_generation_fence.py \
+            tests/test_windows_hook_transport.py \
+            tests/test_windows_staging.py \
+            tests/test_windows_install_flow.py \
+            tests.test_codex_config_preservation.ConfigurationSnapshotTests \
+            tests/test_install_transaction_journal.py \
+            tests/test_windows_test_isolation.py \
+            tests/test_windows_scheduler_contract.py \
+            tests/test_windows_scheduler_transaction.py \
+            tests/test_windows_scheduler_native.py \
+            tests/test_windows_scheduler_flow.py \
+            tests/test_windows_scheduler_installer.py \
+            tests/test_windows_scheduler_admission.py \
+            tests/test_windows_task_protocol.py \
+            tests/test_windows_secure_store.py \
+            tests/test_windows_evidence_store.py \
+            tests/test_stage_plugin.py \
+            tests/test_host_capabilities.py \
+            tests/test_life_cycle.py \
+            tests/test_user_prompt_control_plane.py

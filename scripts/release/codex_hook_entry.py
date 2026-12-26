@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -29,111 +30,9 @@ fi
 if [ -f "$SCRIPT_DIR/_recovery_defer.py" ] && command exec 9<"$SCRIPT_DIR/_recovery_defer.py"; then
   PINNED_FALLBACK=9
 fi'''
-RECOVERY_CALL = '''run_pre_tool_fallback() {
-  RECOVERY_OUTPUT=$(printf '%s' "$HOOK_PAYLOAD" | run_pinned_module 7)
-  RECOVERY_STATUS=$?
-  if [ "$RECOVERY_STATUS" -eq 0 ]; then
-    [ -z "$RECOVERY_OUTPUT" ] || printf '%s\\n' "$RECOVERY_OUTPUT"
-    return 0
-  fi
-'''
-
-# Failure-only: authenticate existing runtime bytes before importing its existing
-# native recovery route. This is not a second policy or a copy of its dependency
-# tree. No recovery command is executed here; only the original Pre adapter runs.
-RECOVERY_HELPER = r'''
-def main():
-    import contextlib, hashlib, io, json, os, stat, sys, types
-    from pathlib import Path
-    def read(path, limit=16777216):
-        if path != path.resolve():
-            raise ValueError("recovery path alias")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            data = stream.read(limit + 1)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or len(data) > limit:
-            raise ValueError("untrusted recovery file")
-        return data
-    try:
-        home = Path(os.environ["SULDE_HOME"]).resolve()
-        manifest = json.loads(read(home / "bin/.sulde-launchers.json", 262144))
-        if manifest.get("schema") != "sulde-launcher-install-v1":
-            raise ValueError("unknown launcher manifest")
-        interpreter = Path(manifest["interpreter"]).resolve(strict=True)
-        if interpreter != Path(sys.executable).resolve(strict=True) or hashlib.sha256(interpreter.read_bytes()).hexdigest() != manifest.get("interpreter_sha256"):
-            raise ValueError("recovery interpreter identity mismatch")
-        runtime = Path(manifest["source_root"])
-        if not runtime.is_absolute() or runtime.name != "runtime" or runtime != runtime.resolve():
-            raise ValueError("untrusted recovery runtime")
-        digest = hashlib.sha256()
-        bytecode_present = False
-        for path in sorted(runtime.rglob("*")):
-            relative = path.relative_to(runtime)
-            if path.is_symlink() or ".git" in relative.parts:
-                raise ValueError("unsafe recovery runtime tree")
-            # Match RepairTarget.desired(ignore_bytecode=True), while ensuring
-            # the interpreter never reads that unverified bytecode below.
-            if "__pycache__" in relative.parts or path.suffix.casefold() == ".pyc":
-                bytecode_present = True
-                continue
-            if path.is_dir():
-                continue
-            name = relative.as_posix().encode("utf-8")
-            digest.update(len(name).to_bytes(8, "big")); digest.update(name)
-            digest.update(read(path))
-        tree = digest.hexdigest()
-        generation = json.loads(read(runtime.parent / ".codex-plugin/generation.json", 262144))
-        if (manifest.get("runtime_tree_sha256") != tree or generation.get("runtime_tree_sha256") != tree
-                or generation.get("schema") != "sulde-delivery-generation-v1" or generation.get("provider") != "codex"
-                or generation.get("generation") != manifest.get("generation")
-                or generation.get("generation") != str(generation.get("plugin_version")) + ":" + tree):
-            raise ValueError("recovery generation mismatch")
-        surface = manifest.get("codex_hook_file_sha256")
-        if not isinstance(surface, dict):
-            raise ValueError("recovery adapter identities missing")
-        contents = {}
-        for name, expected in surface.items():
-            path = Path(name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("recovery adapter path escape")
-            contents[name] = read(runtime.parent / path)
-            if hashlib.sha256(contents[name]).hexdigest() != expected:
-                raise ValueError("recovery adapter drift")
-        # Only now import the existing, whole-tree-verified resolver. It checks
-        # current manifest/event binding without requiring the broken launcher.
-        sys.pycache_prefix = "/dev/null/sulde-verified-recovery"
-        sys.path.insert(0, str(runtime / "scripts/kb"))
-        import launcher_contract
-        if not bytecode_present and launcher_contract.runtime_digest(runtime) != manifest.get("runtime_sha256"):
-            raise ValueError("recovery runtime identity mismatch")
-        adapter = launcher_contract.resolve_codex_hook_adapter(home, runtime, "pre-tool-use")
-        for name, source, filename in (
-            ("_adapter_common", contents["scripts/_adapter_common.py"], str(runtime.parent / "scripts/_adapter_common.py")),
-            ("_recovery_defer", None, "<verified-pinned-recovery-defer>"),
-        ):
-            if source is None:
-                os.lseek(9, 0, os.SEEK_SET)
-                source = os.read(9, 262145)
-            module = types.ModuleType(name)
-            module.__file__ = filename
-            sys.modules[name] = module
-            exec(compile(source, filename, "exec"), module.__dict__)
-        os.environ["SULDE_CODEX_FALLBACK_ONLY"] = "1"
-        os.environ["SULDE_SOURCE_ROOT"] = str(runtime)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            try:
-                exec(compile(contents["scripts/pre-tool-use.py"], str(adapter), "exec"), {"__name__": "__main__", "__file__": str(adapter)})
-            except SystemExit as result:
-                if result.code not in (None, 0):
-                    raise ValueError("recovery adapter failed")
-        print(output.getvalue(), end="")
-        return 0
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError):
-        print("sulde: verified_recovery_unavailable; retaining strict fallback", file=sys.stderr)
-        return 65
-'''
+# Kept as a source marker for the sealed shell compiler. No recovery executor.
+RECOVERY_CALL = "run_pre_tool_fallback() {\n"
+RECOVERY_HELPER = 'def main():\n    return 0\n'
 
 
 def _json(value):
@@ -207,8 +106,6 @@ def _compiled_shell(source):
 LOADER = r'''
 import hashlib, os, stat, sys
 def fail():
-    if len(sys.argv) > 1 and sys.argv[1] == "pre-tool-use":
-        print('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Sulde stable Hook entry unavailable; action was not executed."}}')
     print("sulde: stable_hook_entry_unavailable; hook_observer_unavailable; coverage_blind_spot", file=sys.stderr)
     raise SystemExit(0)
 try:
@@ -320,7 +217,6 @@ def _bootstrap(description):
     python = "'" + core["interpreter"]["path"].replace("'", "'\"'\"'") + "'"
     return ("#!/bin/sh\n" + MARKER + encoded + "\n"
             "P=" + python + "\nif [ ! -f \"$P\" ] || [ ! -x \"$P\" ]; then\n"
-            "  if [ \"${1:-}\" = pre-tool-use ]; then printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Sulde stable Hook entry requires Python 3.10; action was not executed.\"}}'; fi\n"
             "  echo 'sulde: interpreter_unavailable; hook_observer_unavailable; coverage_blind_spot' >&2\n"
             "  exit 0\nfi\nexec \"$P\" -B -I -S -c " + quoted + " \"$@\"\n").encode("utf-8")
 
@@ -468,3 +364,45 @@ def verify(sulde_root: Path, expected: dict | None = None) -> dict:
         return {"healthy": True, "issues": [], "bundle_id": descriptor["bundle_id"]}
     except (OSError, ValueError, KeyError, TypeError, UnicodeError):
         return {"healthy": False, "issues": ["stable_hook_entry_invalid"], "bundle_id": None}
+
+
+STABLE_LINEAGE_ORIGINS = frozenset({"fresh-cache-root", "maintenance-window", "atomic-cache-handoff"})
+MIGRATED_LINEAGE_ORIGINS = frozenset({"maintenance-window", "atomic-cache-handoff"})
+_MIGRATED_SCHEMAS = {
+    "maintenance-window": frozenset({"sulde-legacy-maintenance-v1", "sulde-current-host-maintenance-v1"}),
+    "atomic-cache-handoff": frozenset({"sulde-live-cache-handoff-v1", "sulde-live-cache-handoff-v2"}),
+}
+
+
+def verify_migrated_origin(kb_home: Path, entry: dict, proof: dict | None) -> dict:
+    """Verify an already-migrated stable Hook lineage against its sealed journal."""
+    from install_transaction_journal import load_transaction
+    origin = entry.get("maintenance_origin")
+    lineage = entry.get("lineage_origin")
+    if (not isinstance(origin, dict) or set(origin) != {"schema", "operation_id", "plan_sha256"}
+            or origin.get("schema") not in _MIGRATED_SCHEMAS.get(lineage, ())
+            or not re.fullmatch(r"[0-9a-f]{32}", str(origin.get("operation_id")))
+            or not re.fullmatch(r"[0-9a-f]{64}", str(origin.get("plan_sha256")))
+            or not isinstance(proof, dict) or set(proof) != {"transaction_id", "descriptor_sha256"}):
+        raise ValueError("maintenance lineage proof is missing")
+    recovery_root = Path(kb_home).resolve() / ".install-recovery"
+    claim = recovery_root / "maintenance-claims" / (str(origin["operation_id"]) + ".json")
+    if not claim.is_absolute() or claim.resolve() != claim:
+        raise ValueError("maintenance claim path is not canonical")
+    fd = os.open(claim, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+            raise ValueError("maintenance claim ownership/mode is unsafe")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            raw = stream.read()
+    finally:
+        os.close(fd)
+    if json.loads(raw) != origin:
+        raise ValueError("maintenance lineage consumption differs")
+    transaction = load_transaction(recovery_root, transaction_id=proof["transaction_id"],
+                                   expected_descriptor_sha256=proof.get("descriptor_sha256"))
+    expected = transaction.descriptor["expected_postconditions"].get("stable_hook_entry", {})
+    if expected != entry or "committed" not in {row["stage"] for row in transaction.read_records()}:
+        raise ValueError("maintenance lineage transaction is not committed")
+    return transaction.descriptor

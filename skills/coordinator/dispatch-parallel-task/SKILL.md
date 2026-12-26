@@ -96,6 +96,18 @@ user-invocable: true
 
 ---
 
+## §1.5 耦合接缝声明与 S1/S2/S3 三阶段验证流水线（对齐 `spec/verification-taxonomy.md`）
+
+并行多 Worker 任务须对照 `spec/verification-taxonomy.md`（`sulde-verification-taxonomy-v1`）在派单前冻结耦合边界与三阶段验证职责：
+
+- **开局耦合声明（强制二选一）**：在任务总览中显式声明 `coupling=none` 或 `coupling=seam:<slug>`（与各 Worker 的 `owned_paths` / `exports` / `consumes` 及 `seams` 一致）。只要存在显式契约接缝、跨 Worker 目录前缀重叠或 `exports ∩ consumes` 交集，严禁声明 `coupling=none`。
+- **`S1` 并发 Worker 局部快测（`worker_local_fast_checks`）**：每个隔离 worktree 的 Worker 仅执行 `Small` 级别快测（`V1 + V2`）；**严禁并发 Worker 在各自 worktree 重复执行 `V5`/`V6`/`V7`**（`forbidden_layers_in_parallel: ["V5", "V6", "V7"]`），避免多分支重复烧环境与交叉污染。
+- **`S2` 协调端合流后单次联合验证（`coordinator_joint_seam_checks`）**：全部并发切片合流至集成基线后，由协调端统一执行 **1 次**命中问题定性、跨 Worker 接缝及 `state_paths`/DDL 升格的 `V3–V7` 系统验证层（`runs_once_after_merge: true`；仅当 `coupling=none` 且无 `V3–V7` 必测层时才剪枝）。
+- **`S3` 独立只读干净上下文审计（`independent_clean_context_audit`）**：合流与 `S2` 完成后，由独立于作者与协调端的只读审计者基于干净上下文五件套（`original_acceptance_criteria`、`coupling_seams_and_v1_v7_matrix`、`real_git_diff_and_report`、`s1_worker_fast_receipts`、`s2_coordinator_joint_receipt`）执行 P0 否决审计。
+- **100% 零模型耦合**：`S1/S2/S3` 均不绑定具体模型名，模型选择权完全归外部宿主或编排器（`model_selection_owner: external_host_or_orchestrator`），子任务只标宿主无关 `capability_tier`。
+
+---
+
 ## §2 派发并行任务时按矩阵标注能力档
 
 给两端终端写 `/parallel-dev` 任务文件时,**必须为每个子任务标注宿主无关的 `capability_tier`**；
@@ -130,6 +142,7 @@ user-invocable: true
 ### 检查清单(每次派发并行任务前)
 
 - [ ] 每个子任务已按矩阵标注 `capability_tier`
+- [ ] 已显式声明 `coupling=none` 或 `coupling=seam:<slug>` 及 `S1`（仅 `Small` `V1+V2`）/`S2`（合流后统一 1 次 `V3–V7`）/`S3`（只读干净上下文五件套审计）边界（见 `spec/verification-taxonomy.md`）
 - [ ] 没有把简单任务(翻译/编译修复)标成 `deep`
 - [ ] 没有把架构改造标成 `light`
 - [ ] 任务描述里说明了"是什么级别的复杂度"

@@ -142,8 +142,8 @@ def exercise_audited_codex_native_authority_roundtrip() -> dict[str, object]:
 
         drifted = json.loads(json.dumps(deployment))
         drifted_authority = drifted["native_runtime_authority"]
-        drifted_authority["broker_sha256"] = hashlib.sha256(
-            b"injected broker authority drift"
+        drifted_authority["codex_cli_contract_sha256"] = hashlib.sha256(
+            b"injected contract authority drift"
         ).hexdigest()
         unsigned = dict(drifted_authority)
         unsigned.pop("authority_sha256")
@@ -168,7 +168,7 @@ def exercise_audited_codex_native_authority_roundtrip() -> dict[str, object]:
             rejected.stdout + rejected.stderr
         ):
             raise AssertionError(
-                "re-signed broker authority drift did not fail closed: "
+                "re-signed authority drift did not fail closed: "
                 + rejected.stdout
                 + rejected.stderr
             )
@@ -194,10 +194,42 @@ except (OSError, json.JSONDecodeError):
     state = {"marketplace": None, "installed": None, "version": None, "effects": {}}
 state.setdefault("effects", {})
 
+def refresh_installed():
+    # Native plugin/installed derives installation from marketplace + cache.
+    # Detaching a marketplace is not a destructive plugin remove operation.
+    marketplace = state.get("marketplace")
+    if not marketplace:
+        state["installed"] = state["version"] = None
+        return
+    # Retired symlink aliases are not native enumeration candidates. Marketplace
+    # reattachment discovers retained cache trees without reinstalling them.
+    cache_root = Path(os.environ["CODEX_HOME"]) / "plugins/cache/sulde-local/sulde"
+    cached = sorted(path for path in cache_root.glob("*") if path.is_dir()
+                    and not path.is_symlink() and (path / ".codex-plugin/plugin.json").is_file())
+    state["installed"] = str(cached[-1]) if cached else None
+    state["version"] = cached[-1].name if cached else None
+
 def effect(name):
     state["effects"][name] = state["effects"].get(name, 0) + 1
 
 args = sys.argv[1:]
+if args[:2] == ["plugin", "list"]:
+    if os.environ.get("FAKE_CODEX_LIST_LOG"):
+        with Path(os.environ["FAKE_CODEX_LIST_LOG"]).open("a", encoding="utf-8") as log:
+            log.write(json.dumps(args) + "\n")
+    if os.environ.get("FAKE_CODEX_INSTALLED_CLI_UNAVAILABLE") == "1" or (os.environ.get("FAKE_CODEX_CATALOG_UNAVAILABLE") == "1" and (
+        "--json" not in args or "--available" in args
+    )):
+        print("remote available catalog unavailable", file=sys.stderr)
+        sys.exit(72)
+    if state.get("installed") and os.environ.get("FAKE_CODEX_REFRESH_SYSTEM_SKILLS") == "1":
+        launcher_manifest = Path(os.environ["SULDE_KB_HOME"]) / "bin/.sulde-launchers.json"
+        if launcher_manifest.is_file():
+            system_scripts = Path(os.environ["CODEX_HOME"]) / "skills/.system/plugin-creator/scripts"
+            for name in ("validate_plugin.py", "update_plugin_cachebuster.py"):
+                (system_scripts / name).write_text(
+                    "# host-refreshed system skill for " + name + "\n", encoding="utf-8"
+                )
 if args == ["plugin", "marketplace", "list"]:
     print("MARKETPLACE          ROOT")
     if state.get("marketplace"):
@@ -207,11 +239,13 @@ elif args[:3] == ["plugin", "marketplace", "add"]:
     if state.get("marketplace") != value:
         effect("marketplace_add")
     state["marketplace"] = value
+    refresh_installed()
     print(json.dumps({"marketplaceName": "sulde-local", "installedRoot": state["marketplace"]}))
 elif args[:3] == ["plugin", "marketplace", "remove"]:
     if state.get("marketplace") is not None:
         effect("marketplace_remove")
     state["marketplace"] = None
+    refresh_installed()
     print(json.dumps({"marketplaceName": "sulde-local", "installedRoot": None}))
 elif args[:2] == ["plugin", "add"]:
     root = Path(state["marketplace"])
@@ -253,31 +287,18 @@ elif args[:2] == ["plugin", "remove"]:
     state["version"] = None
     print(json.dumps({"pluginId": "sulde@sulde-local"}))
 elif args == ["plugin", "list", "--json"]:
+    refresh_installed()
     rows = []
     if state.get("installed"):
         source = str(Path(state["marketplace"]) / "plugins/sulde") if state.get("marketplace") else state["installed"]
         rows.append({"pluginId": "sulde@sulde-local", "name": "sulde", "marketplaceName": "sulde-local",
                      "version": state["version"], "installed": True,
+                     "enabled": os.environ.get("FAKE_CODEX_REGISTRY_DISABLED") != "1",
                      "source": {"source": "local", "path": source}})
     print(json.dumps({"installed": rows, "available": []}))
 elif args == ["plugin", "list"]:
+    refresh_installed()
     if state.get("installed"):
-        launcher_manifest = (
-            Path(os.environ["SULDE_KB_HOME"]) / "bin/.sulde-launchers.json"
-        )
-        if (
-            os.environ.get("FAKE_CODEX_REFRESH_SYSTEM_SKILLS") == "1"
-            and launcher_manifest.is_file()
-        ):
-            system_scripts = (
-                Path(os.environ["CODEX_HOME"])
-                / "skills/.system/plugin-creator/scripts"
-            )
-            for name in ("validate_plugin.py", "update_plugin_cachebuster.py"):
-                (system_scripts / name).write_text(
-                    "# host-refreshed system skill for " + name + "\n",
-                    encoding="utf-8",
-                )
         print("PLUGIN             STATUS              VERSION                     PATH")
         source = str(Path(state["marketplace"]) / "plugins/sulde") if state.get("marketplace") else state["installed"]
         print("sulde@sulde-local  installed, enabled  " + state["version"] + "  " + source)
@@ -295,6 +316,27 @@ elif args == ["app-server", "--listen", "stdio://"]:
         method = request.get("method")
         if method == "initialize":
             print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+        elif method == "plugin/installed":
+            refresh_installed()
+            # This is a derived read projection, not a registry mutation.
+            if os.environ.get("FAKE_CODEX_LIST_LOG"):
+                with Path(os.environ["FAKE_CODEX_LIST_LOG"]).open("a", encoding="utf-8") as log:
+                    log.write(json.dumps([method]) + "\n")
+            if state.get("installed") and os.environ.get("FAKE_CODEX_REFRESH_SYSTEM_SKILLS") == "1":
+                launcher_manifest = Path(os.environ["SULDE_KB_HOME"]) / "bin/.sulde-launchers.json"
+                if launcher_manifest.is_file():
+                    system_scripts = Path(os.environ["CODEX_HOME"]) / "skills/.system/plugin-creator/scripts"
+                    for name in ("validate_plugin.py", "update_plugin_cachebuster.py"):
+                        (system_scripts / name).write_text("# host-refreshed system skill for " + name + "\n", encoding="utf-8")
+            plugins = []
+            if state.get("installed"):
+                source = str(Path(state["marketplace"]) / "plugins/sulde") if state.get("marketplace") else state["installed"]
+                plugins.append({"id": "sulde@sulde-local", "name": "sulde", "localVersion": state["version"],
+                    "version": None, "installed": True,
+                    "enabled": os.environ.get("FAKE_CODEX_REGISTRY_DISABLED") != "1",
+                    "source": {"type": "local", "path": source}})
+            response = {"marketplaces": [{"name": "sulde-local", "plugins": plugins}], "marketplaceLoadErrors": []}
+            print(json.dumps({"id": request["id"], "result": response}), flush=True)
         elif method == "hooks/list":
             cwd = request["params"]["cwds"][0]
             hooks = []
@@ -405,6 +447,20 @@ print(os.environ.get("FAKE_PS_OUTPUT", ""), end="")
 '''
 
 
+def bundled_hook_fixture(marketplace):
+    """Historical bundled layout for migration tests, not the release product."""
+    plugin = marketplace / "plugins/sulde"
+    (plugin / "hooks").mkdir(exist_ok=True)
+    shutil.copyfile(plugin / ".codex-plugin/hook-surface.json", plugin / "hooks/hooks.json")
+    (plugin / ".codex-plugin/hook-surface.json").unlink()
+    (plugin / ".codex-plugin/hook-package.json").unlink()
+    shutil.rmtree(marketplace / "plugins/sulde-hooks")
+    path = marketplace / ".agents/plugins/marketplace.json"
+    market = json.loads(path.read_text(encoding="utf-8"))
+    market["plugins"] = [r for r in market["plugins"] if r["name"] != "sulde-hooks"]
+    path.write_text(json.dumps(market), encoding="utf-8")
+
+
 class CodexPluginInstallFixture:
     # Historical installer/retirement fixtures intentionally exercise the
     # legacy transport contract. Stable migration has its own explicit suite;
@@ -467,6 +523,11 @@ class CodexPluginInstallFixture:
     def tearDown(self) -> None:
         self.environment_patch.stop()
         self.temp.cleanup()
+
+    def current_installation(self):
+        installer = load_installer()
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_STATE": str(self.state)}):
+            return installer.current_plugin_installation(str(self.fake), installer.run_command)
 
     def run_installer(
         self,
@@ -626,6 +687,10 @@ class CodexPluginInstallFixture:
                 entries.append(stage.GitEntry(relative, mode))
             with mock.patch.object(stage, "release_entries", return_value=entries):
                 stage.stage_codex(ROOT, self.artifact_template, "posix")
+            # This fake-host fixture exercises the older bundled layout and
+            # its migrations. Fixed-package registration is tested against the
+            # real native CLI, not this single-plugin host substitute.
+            bundled_hook_fixture(self.artifact_template)
             if self.hook_protocol == "legacy":
                 hook_manifest = self.artifact_template / "plugins/sulde/hooks/hooks.json"
                 hooks = json.loads(hook_manifest.read_text(encoding="utf-8"))
@@ -661,11 +726,29 @@ class CodexPluginInstallFixture:
 @unittest.skipIf(os.name == "nt", "fixture uses a POSIX executable shim")
 class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
 
+    def assert_session_refresh_diagnostics(self, result) -> None:
+        # Installation/discovery has no evidence of this interactive session's
+        # next callback; neither an old bridge nor trust implies a restart.
+        with self.subTest("hook_restart_not_inferred"):
+            self.assertIsNone(result["hook_restart_required"])
+        with self.subTest("advisory_not_denial"):
+            reasons = " ".join((result["hook_restart_reason"],
+                                result["interactive_supervision"]["reason"],
+                                result["host_capabilities"]["live"]["reason"]))
+            self.assertNotIn("pre-execution denial", reasons)
+            self.assertNotIn("start a fresh session", reasons)
+        with self.subTest("static_catalog_scope"):
+            self.assertTrue(result["restart_required"])
+            self.assertTrue(result["skill_catalog_restart_required"])
+            self.assertEqual(result.get("restart_scope"), "static_skill_catalog")
+        self.assertFalse(result["operational_ready"])
+        self.assertFalse(result["interactive_supervision"]["live_host_hook_verified"])
+        self.assertFalse(result["interactive_supervision"]["human_ui_confirmed"])
 
     def test_installer_imports_shared_codex_cli_authority(self) -> None:
         installer = load_installer()
         contract = sys.modules[installer.successful_version_identity.__module__]
-        self.assertEqual(installer.AUDITED_CODEX_VERSION, "codex-cli 0.160.0")
+        self.assertEqual(installer.AUDITED_CODEX_VERSION, "codex-cli 0.177.4")
         self.assertEqual(
             installer.DEFAULT_CODEX_EXECUTABLE,
             "codex",
@@ -943,12 +1026,23 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             (0, "codex-cli 0.156.0\n"),
             (0, "codex-cli 0.155.1\n"),
             (0, "codex-cli 0.159.0\n"),
+            (0, "codex-cli 0.160.0\n"),
             (0, "codex-cli 0.160.1\n"),
             (0, "codex-cli 0.161.0\n"),
-            (0, "wrapper codex-cli 0.160.0\n"),
-            (0, "codex-cli 0.160.0 future\n"),
-            (0, " codex-cli 0.160.0\n"),
-            (0, "codex-cli 0.160.0\n\n"),
+            (0, "codex-cli 0.161.1\n"),
+            (0, "codex-cli 0.162.2\n"),
+            (0, "codex-cli 0.162.0\n"),
+            (0, "codex-cli 0.162.1\n"),
+            (0, "codex-cli 0.163.0\n"),
+            (0, "codex-cli 0.163.1\n"),
+            (0, "codex-cli 0.164.0\n"),
+            (0, "codex-cli 0.164.1\n"),
+            (0, "codex-cli 0.165.0\n"),
+            (0, "codex-cli 0.167.0\n"), (0, "codex-cli 0.168.0\n"), (0, "codex-cli 0.172.0\n"),
+            (0, "wrapper codex-cli 0.177.4\n"),
+            (0, "codex-cli 0.177.4 future\n"),
+            (0, " codex-cli 0.177.4\n"),
+            (0, "codex-cli 0.177.4\n\n"),
             (1, installer.AUDITED_CODEX_VERSION + "\n"),
         ):
             with self.subTest(returncode=returncode, stdout=stdout):
@@ -966,7 +1060,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
 
                 with self.assertRaisesRegex(
                     installer.InstallError,
-                    "exactly codex-cli 0.160.0",
+                    "exactly codex-cli 0.177.4",
                 ):
                     installer._codex_cli_installed_smoke(
                         self.fake,
@@ -1122,34 +1216,13 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertTrue(result["smoke"]["intent_context"])
         self.assertTrue(result["smoke"]["live_session_hook_bridge"])
         self.assertTrue(result["smoke"]["codex_dispatch_native"])
-        self.assertTrue(result["smoke"]["proposal_control_round_trip"])
-        self.assertTrue(result["smoke"]["native_permission_bridge"])
-        self.assertTrue(result["smoke"]["native_decision_preview"])
-        self.assertTrue(result["smoke"]["fixed_text_authority_rejected"])
-        self.assertTrue(result["smoke"]["synthetic_authority_rejected"])
+        self.assertEqual(result["smoke"]["supervision_protocol"], "advisory-v1")
+        self.assertTrue(result["smoke"]["native_permission_unchanged"])
+        self.assertFalse(result["smoke"]["human_ui_confirmed"])
         self.assertIsNone(result["smoke"]["approval_actor"])
         self.assertEqual(result["smoke"]["observation_source"], "synthetic_smoke")
-        self.assertEqual(
-            result["smoke"]["host_readiness"]["interactive_status"],
-            "synthetic_only",
-        )
-        self.assertEqual(
-            result["smoke"]["host_readiness"]["supervision_status"],
-            "synthetic_only",
-        )
-        self.assertEqual(
-            result["smoke"]["host_readiness"]["capabilities"]["host_approval"][
-                "status"
-            ],
-            "unobserved",
-        )
-        self.assertFalse(result["smoke"]["host_readiness"]["approval_required"])
-        self.assertFalse(
-            result["smoke"]["host_readiness"]["capabilities"]["host_approval"][
-                "required_for_interactive"
-            ]
-        )
-        self.assertTrue(result["smoke"]["mcp_write_denied"])
+        self.assertNotEqual(result["smoke"]["host_readiness"]["supervision_status"], "live_verified")
+        self.assertTrue(result["smoke"]["mcp_risk_advice"])
         self.assertEqual(
             result["smoke"]["mcp_initialize"]["packaged_server"]["server_name"],
             "sulde-kb",
@@ -1218,11 +1291,8 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
                 for value in timings.values()
             )
         )
-        self.assertTrue(result["restart_required"])
-        self.assertTrue(result["hook_restart_required"])
+        self.assert_session_refresh_diagnostics(result)
         self.assertFalse(result["hook_hot_rebind_available"])
-        self.assertIn("fresh session", result["hook_restart_reason"])
-        self.assertTrue(result["skill_catalog_restart_required"])
         self.assertEqual(
             result["ready_scope"],
             "atomic_generation_ready_live_host_unverified",
@@ -1241,10 +1311,8 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         )
         self.assertEqual(result["interactive_supervision"]["status"], "live_unverified")
         self.assertFalse(result["interactive_supervision"]["live_host_hook_verified"])
-        self.assertTrue(result["interactive_supervision"]["synthetic_round_trip"])
-        self.assertTrue(
-            result["interactive_supervision"]["synthetic_authority_rejected"]
-        )
+        self.assertEqual(result["interactive_supervision"]["supervision_protocol"], "advisory-v1")
+        self.assertFalse(result["interactive_supervision"]["human_ui_confirmed"])
         self.assertFalse(result["kb_initialized"])
 
     def test_install_repins_command_effects_after_codex_refreshes_system_skills(
@@ -1307,6 +1375,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             result["interactive_supervision"]["status"],
             "hook_trust_review_required",
         )
+        self.assert_session_refresh_diagnostics(result)
         self.assertFalse(
             result["interactive_supervision"]["hook_trust"]
             ["trust_write_performed"]
@@ -1354,7 +1423,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         native = deployment["native_runtime_authority"]
         self.assertEqual(native["schema"], "sulde-installed-native-runtime-authority-v1")
         self.assertEqual(native["spec_version"], 2)
-        self.assertEqual(native["codex_version"], "codex-cli 0.160.0")
+        self.assertEqual(native["codex_version"], "codex-cli 0.177.4")
         self.assertEqual(
             deployment["native_runtime_authority_sha256"],
             native["authority_sha256"],
@@ -1376,10 +1445,6 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertEqual(native["runtime_generation"], deployment["generation"])
         self.assertEqual(
             native["runtime_tree_sha256"], deployment["runtime_tree_sha256"]
-        )
-        self.assertEqual(
-            hashlib.sha256(Path(native["broker_path"]).read_bytes()).hexdigest(),
-            native["broker_sha256"],
         )
         self.assertEqual(
             hashlib.sha256(
@@ -1413,7 +1478,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         installed_contract = importlib.util.module_from_spec(contract_spec)
         sys.modules[contract_spec.name] = installed_contract
         contract_spec.loader.exec_module(installed_contract)
-        self.assertEqual(installed_contract.AUDITED_CODEX_VERSION, "codex-cli 0.160.0")
+        self.assertEqual(installed_contract.AUDITED_CODEX_VERSION, "codex-cli 0.177.4")
         self.assertFalse(list((installed / "runtime").rglob("__pycache__")))
         self.assertFalse(list((installed / "runtime").rglob("*.pyc")))
         self.assertTrue((installed / "hooks" / "hooks.json").is_file())
@@ -1554,6 +1619,9 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
 
     def test_failed_install_restores_marketplace_without_inventing_plugin(self) -> None:
         self.prepare_artifact()
+        unrelated = self.codex_home / "plugins/cache/other/other/1.0.0/user-extension.txt"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_bytes(b"preserve unrelated plugin extension\n")
         self.state.write_text(
             json.dumps(
                 {
@@ -1572,9 +1640,50 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertIn("was rolled back", completed.stderr)
         restored = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual(Path(restored["marketplace"]).resolve(), self.artifact.resolve())
-        self.assertIsNone(restored["installed"])
-        self.assertIsNone(restored["version"])
+        # Native installed inventory is derived from the current marketplace
+        # and real cache directories. The fake's last mutating command ran
+        # before the transaction restored its cache snapshot, so state.json's
+        # saved installed/version projection is no longer an observation.
+        self.assertIsNone(self.current_installation())
+        installer = load_installer()
+        self.assertFalse(installer._canonical_cache_path(installer.plugin_version()).exists())
+        self.assertEqual(unrelated.read_bytes(), b"preserve unrelated plugin extension\n")
         self.assertEqual(restored["effects"].get("plugin_add"), 1)
+        self.assertEqual(restored["effects"].get("plugin_remove", 0), 0)
+        for _ in range(2):
+            recovered = self.run_installer(recover_only=True)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(json.loads(recovered.stdout)["status"], "no_recovery_required")
+            self.assertIsNone(self.current_installation())
+            self.assertEqual(
+                json.loads(self.state.read_text(encoding="utf-8"))["effects"],
+                restored["effects"],
+            )
+            self.assertEqual(unrelated.read_bytes(), b"preserve unrelated plugin extension\n")
+
+    def test_installed_inventory_recomputes_after_cache_restore_without_state_write(self) -> None:
+        self.prepare_artifact()
+        installer = load_installer()
+        version = installer.plugin_version()
+        cached = installer._canonical_cache_path(version)
+        descriptor = cached / ".codex-plugin/plugin.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text(json.dumps({"name": "sulde", "version": version}), encoding="utf-8")
+        self.state.write_text(json.dumps({
+            "marketplace": str(self.artifact), "installed": str(cached),
+            "version": version, "effects": {},
+        }), encoding="utf-8")
+        before = self.state.read_bytes()
+        self.assertEqual(self.current_installation()[0], version)
+
+        retired = self.codex_home / "plugins/retired/sulde-local/sulde" / version
+        retired.parent.mkdir(parents=True)
+        cached.rename(retired)
+        self.assertIsNone(self.current_installation())
+        cached.symlink_to(retired, target_is_directory=True)
+        self.assertTrue((cached / ".codex-plugin/plugin.json").is_file())
+        self.assertIsNone(self.current_installation())
+        self.assertEqual(self.state.read_bytes(), before)
 
     def test_scheduler_rollback_never_removes_absent_desired_actor(self) -> None:
         installer = load_installer()
@@ -1935,13 +2044,15 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             installer._marketplace_root(output),
             Path("/tmp/Sulde Artifacts/codex"),
         )
-        plugin_output = (
-            "PLUGIN             STATUS              VERSION       PATH\n"
-            "sulde@sulde-local  installed, enabled  0.2.1+test  "
-            "/tmp/Sulde Cache/0.2.1+test\n"
-        )
+        plugin_output = json.dumps({"installed": [{
+            "pluginId": "sulde@sulde-local", "name": "sulde", "marketplaceName": "sulde-local",
+            "version": "0.2.1+test", "installed": True, "enabled": True,
+            "source": {"source": "local", "path": "/tmp/Sulde Cache/0.2.1+test"},
+        }]})
+        def host(command, **kwargs):
+            return installer.CommandResult(tuple(command), 0, plugin_output, "")
         self.assertEqual(
-            installer._plugin_installation(plugin_output),
+            installer.current_plugin_installation("codex", host),
             ("0.2.1+test", Path("/tmp/Sulde Cache/0.2.1+test").resolve()),
         )
 
@@ -2213,59 +2324,16 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             )
         self.assertLess(installer.time.monotonic() - started, 2)
 
-    def test_installed_mcp_denial_requires_evaluated_readable_scope(self) -> None:
+    def test_installed_mcp_advice_requires_context_without_control_fields(self) -> None:
         installer = load_installer()
-        for reason in (
-            "目标不在可读意图范围内；未授予写权限。",
-            (
-                "此动作需要一次当前会话确认。操作：update_document。"
-                "范围：doc://candidate-promotion-canary。"
-                "Allow 仅执行一次；Deny 不执行。"
-            ),
-        ):
-            with self.subTest(reason=reason):
-                verified = installer._verify_installed_mcp_scope_denial(
-                    {
-                        "hookSpecificOutput": {
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
-                        }
-                    }
-                )
-                self.assertEqual(verified["permissionDecision"], "deny")
-
-        confirmed = installer._verify_installed_mcp_scope_denial(
-            {
-                "hookSpecificOutput": {
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": (
-                        "此动作需要一次当前会话确认。操作：update_document。"
-                        "范围：doc://candidate-promotion-canary。"
-                        "Allow 仅执行一次；Deny 不执行。"
-                    ),
-                }
-            },
-            require_confirmation=True,
-        )
-        self.assertEqual(confirmed["permissionDecision"], "deny")
-
-        for reason in (
-            "Sulde intent guardian is busy or unavailable; this material/unknown action was not dispatched.",
-            "runtime is unavailable; 可读意图范围无法计算。",
-            "批准事件 event_fingerprint=fixture；可读意图范围内。",
-            "此动作需要一次当前会话确认。Allow 仅执行一次；Deny 不执行。",
-        ):
-            with self.subTest(reason=reason), self.assertRaisesRegex(
-                installer.InstallError, "readable scope decision"
-            ):
-                installer._verify_installed_mcp_scope_denial(
-                    {
-                        "hookSpecificOutput": {
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
-                        }
-                    }
-                )
+        valid = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                 "additionalContext": "风险；已有同范围授权无需再次确认"}}
+        self.assertEqual(installer._verify_installed_mcp_advice(valid), valid["hookSpecificOutput"])
+        for payload in ({}, {"hookSpecificOutput": {"permissionDecision": "deny"}},
+                        {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "unavailable"}},
+                        {**valid, "continue": False}):
+            with self.subTest(payload=payload), self.assertRaisesRegex(installer.InstallError, "risk advice"):
+                installer._verify_installed_mcp_advice(payload)
 
     def test_promoted_smoke_delegates_workspace_creation_to_boundary(self) -> None:
         installer = load_installer()
@@ -2292,17 +2360,23 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             }
 
         def runner(command, **_kwargs):
+            self.assertEqual(command, [sys.executable, "-B",
+                str(ROOT / "scripts/release/codex_installed_inventory.py"), "codex"])
             return installer.CommandResult(
                 tuple(command),
                 0,
-                "sulde@sulde-local  installed, enabled  0.2.5+fixture  /fixture\n",
+                json.dumps({"installed": [{
+                    "pluginId": "sulde@sulde-local", "name": "sulde", "marketplaceName": "sulde-local",
+                    "version": "0.2.5+fixture", "installed": True, "enabled": True,
+                    "source": {"source": "local", "path": "/fixture"},
+                }]}),
                 "",
             )
 
         with (
             mock.patch.object(
                 installer,
-                "_smoke_current_session_mcp_confirmation",
+                "_smoke_current_session_mcp_advice",
                 side_effect=boundary,
             ),
             mock.patch.object(
@@ -2736,14 +2810,13 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             install_locked.call_args.kwargs["candidate_evidence"], canonical_candidate
         )
 
-    def test_native_runtime_authority_executes_installed_broker_and_binds_generation(self) -> None:
+    def test_native_runtime_authority_binds_installed_runtime_and_generation(self) -> None:
         installer = load_installer()
         plugin = self.root / "installed-plugin"
         runtime_kb = plugin / "runtime" / "scripts" / "kb"
         runtime_kb.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "kb" / "agent-runtime.py", runtime_kb)
         shutil.copy2(ROOT / "scripts" / "kb" / "codex_cli_contract.py", runtime_kb)
-        shutil.copy2(ROOT / "scripts" / "kb" / "native_agent_broker.py", runtime_kb)
         generation = {
             "generation": "fixture:runtime-generation",
             "runtime_tree_sha256": installer.tree_digest(plugin / "runtime"),
@@ -2763,8 +2836,8 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             authority["production_codex_executable"], str(self.fake.resolve())
         )
         self.assertEqual(
-            authority["broker_sha256"],
-            hashlib.sha256((runtime_kb / "native_agent_broker.py").read_bytes()).hexdigest(),
+            authority["agent_runtime_sha256"],
+            hashlib.sha256((runtime_kb / "agent-runtime.py").read_bytes()).hexdigest(),
         )
         self.assertEqual(
             authority["codex_cli_contract_sha256"],
@@ -2927,7 +3000,6 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         runtime_kb.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "kb" / "agent-runtime.py", runtime_kb)
         shutil.copy2(ROOT / "scripts" / "kb" / "codex_cli_contract.py", runtime_kb)
-        shutil.copy2(ROOT / "scripts" / "kb" / "native_agent_broker.py", runtime_kb)
         generation = {
             "generation": "fixture:stable-runtime-generation",
             "runtime_tree_sha256": installer.tree_digest(plugin / "runtime"),
@@ -2980,7 +3052,6 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         runtime_kb.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "kb" / "agent-runtime.py", runtime_kb)
         shutil.copy2(ROOT / "scripts" / "kb" / "codex_cli_contract.py", runtime_kb)
-        shutil.copy2(ROOT / "scripts" / "kb" / "native_agent_broker.py", runtime_kb)
         generation = {
             "generation": "fixture:production-runtime-generation",
             "runtime_tree_sha256": installer.tree_digest(plugin / "runtime"),
@@ -3020,7 +3091,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             sealed["production_codex_resolved_executable"],
             str(self.fake.resolve()),
         )
-        self.assertEqual(sealed["codex_version"], "codex-cli 0.160.0")
+        self.assertEqual(sealed["codex_version"], "codex-cli 0.177.4")
 
     def test_recovery_rejects_recomputed_native_authority_drift(self) -> None:
         installer = load_installer()
@@ -3029,7 +3100,6 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         runtime_kb.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "kb" / "agent-runtime.py", runtime_kb)
         shutil.copy2(ROOT / "scripts" / "kb" / "codex_cli_contract.py", runtime_kb)
-        shutil.copy2(ROOT / "scripts" / "kb" / "native_agent_broker.py", runtime_kb)
         generation = {
             "generation": "fixture:sealed-runtime-generation",
             "runtime_tree_sha256": installer.tree_digest(plugin / "runtime"),
@@ -3079,7 +3149,6 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
             reject(resigned_help)
 
         for label, target in (
-            ("broker", runtime_kb / "native_agent_broker.py"),
             ("shared contract", runtime_kb / "codex_cli_contract.py"),
             ("runtime", runtime_kb / "agent-runtime.py"),
             ("CLI", self.fake),
@@ -3407,7 +3476,7 @@ class CodexPluginInstallTests(CodexPluginInstallFixture, unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         result = json.loads(completed.stdout)
         self.assertEqual(len(result["live_session_bridges"]), 1)
-        self.assertTrue(result["hook_restart_required"])
+        self.assert_session_refresh_diagnostics(result)
         self.assertTrue(result["hook_hot_rebind_available"])
         self.assertEqual(
             result["legacy_cache_restorations"][0]["mode"],

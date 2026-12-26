@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from unittest import mock
 
 
@@ -162,74 +163,82 @@ class WindowsAgentAssetsTests(unittest.TestCase):
         self.assertTrue(WINDOWS_INSTALLER.is_file())
         self.assertTrue(WINDOWS_TASK.is_file())
 
-    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
-    def test_installer_dry_run_is_non_mutating(self) -> None:
+    def dry_run_fixture(self, root, *, task_names=()):
+        from tests.windows_task_fixture import RunnerFixture
+        fixture = RunnerFixture(root, neutral=True)
+        venv.EnvBuilder(with_pip=False).create(fixture.kb / "venv")
+        # Keep real parsing, runtime verification and action construction. The
+        # task service is a fixture, with every mutation entrypoint forbidden.
+        harness = root / "dry-run-fixture.ps1"
+        inventory_json = json.dumps([
+            {"TaskName": name, "TaskPath": "\\"} for name in task_names
+        ]).replace("'", "''")
+        harness.write_text(
+            "param([string]$Installer,[string]$RuntimeRoot,[string]$Provider)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "function Get-ScheduledTask { foreach ($fixtureTask in "
+            f"(ConvertFrom-Json '{inventory_json}')) {{ $fixtureTask }} }}\n"
+            "function Register-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Unregister-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Set-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Enable-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Disable-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Start-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "function Stop-ScheduledTask { throw 'unexpected task mutation' }\n"
+            "& $Installer -DryRun -RuntimeRoot $RuntimeRoot -Provider $Provider -AcceptDailyLlmInvocation\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        for name in ("CODEX_THREAD_ID", "CODEX_CI", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+                     "CLAUDE_SESSION_ID", "SULDE_CODEX_EXE", "SULDE_CLAUDE_EXE"):
+            env.pop(name, None)
+        # A pwsh parent can export its own module roots to Windows PowerShell.
+        # Let this disposable child construct its native built-in module path.
+        for name in tuple(env):
+            if name.upper() == "PSMODULEPATH":
+                env.pop(name)
+        env.update(SULDE_HOME=str(fixture.launcher_home), SULDE_KB_HOME=str(fixture.kb),
+                   SULDE_LAUNCHER_HOME=str(fixture.launcher_home),
+                   SULDE_CODEX_EXE=str(fixture.executable), PYTHONDONTWRITEBYTECODE="1")
+        return fixture, harness, env
+
+    def run_dry_run(self, fixture, harness, env, *, provider="Codex"):
         powershell = shutil.which("powershell.exe")
         self.assertIsNotNone(powershell, "powershell.exe not found")
-        task_names = ("Sulde-Codex-Harvest", "Sulde-Daily-Distill")
-        before = {
-            name: subprocess.run(
-                ["schtasks.exe", "/Query", "/TN", name],
-                capture_output=True,
-                check=False,
-            ).returncode
-            for name in task_names
-        }
+        before = {path.relative_to(fixture.root): path.read_bytes()
+                  for path in fixture.root.rglob("*") if path.is_file()}
+        completed = subprocess.run(
+            [str(powershell), "-NoProfile", "-File", str(harness),
+             "-Installer", str(WINDOWS_INSTALLER), "-RuntimeRoot", str(fixture.runtime),
+             "-Provider", provider],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=30, check=False,
+        )
+        after = {path.relative_to(fixture.root): path.read_bytes()
+                 for path in fixture.root.rglob("*") if path.is_file()}
+        self.assertEqual(after, before, "DryRun changed fixture files")
+        self.assertFalse(fixture.counter.exists(), "DryRun launched a business/provider child")
+        return completed
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
+    def test_installer_dry_run_is_non_mutating(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            home = Path(temp_dir) / "kb"
-            python = home / "venv" / "Scripts" / "python.exe"
-            pythonw = python.with_name("pythonw.exe")
-            python.parent.mkdir(parents=True)
-            shutil.copy2(sys.executable, python)
-            shutil.copy2(sys.executable, pythonw)
-            env = os.environ.copy()
-            env["SULDE_KB_HOME"] = str(home)
-            env["SULDE_PLUGIN_ROOT"] = str(ROOT)
-            completed = subprocess.run(
-                [
-                    str(powershell),
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(WINDOWS_INSTALLER),
-                    "-DryRun",
-                    "-AcceptDailyClaudeInvocation",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=30,
-                check=False,
-            )
+            fixture, harness, env = self.dry_run_fixture(Path(temp_dir).resolve())
+            completed = self.run_dry_run(fixture, harness, env)
+            pythonw = fixture.kb / "venv/Scripts/pythonw.exe"
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn(f"Task Python: {pythonw}", completed.stdout)
         self.assertIn(f"Harvest action executable: {pythonw}", completed.stdout)
         self.assertIn(f"Distill action executable: {pythonw}", completed.stdout)
-        for name in task_names:
+        self.assertIn("DRY-RUN complete", completed.stdout)
+        for name in ("Sulde-Codex-Harvest", "Sulde-Daily-Distill", "Sulde-Memory-Embed"):
             self.assertIn(name, completed.stdout)
-            after = subprocess.run(
-                ["schtasks.exe", "/Query", "/TN", name],
-                capture_output=True,
-                check=False,
-            ).returncode
-            self.assertEqual(after, before[name], name)
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
     def test_installer_prefers_current_native_binary_over_stale_exe(self) -> None:
-        powershell = shutil.which("powershell.exe")
-        self.assertIsNotNone(powershell, "powershell.exe not found")
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            home = root / "kb"
-            python = home / "venv" / "Scripts" / "python.exe"
-            pythonw = python.with_name("pythonw.exe")
-            python.parent.mkdir(parents=True)
-            shutil.copy2(sys.executable, python)
-            shutil.copy2(sys.executable, pythonw)
-
+            root = Path(temp_dir).resolve()
+            fixture, harness, env = self.dry_run_fixture(root)
             wrapper_bin = root / "current"
             stale_bin = root / "stale"
             wrapper_bin.mkdir()
@@ -254,40 +263,60 @@ class WindowsAgentAssetsTests(unittest.TestCase):
             shutil.copy2(sys.executable, native_codex)
             shutil.copy2(sys.executable, stale_bin / "codex.exe")
 
-            env = os.environ.copy()
-            env.update(
-                {
-                    "PATH": os.pathsep.join(
-                        (str(wrapper_bin), str(stale_bin), env.get("PATH", ""))
-                    ),
-                    "SULDE_KB_HOME": str(home),
-                    "SULDE_PLUGIN_ROOT": str(ROOT),
-                }
-            )
-            completed = subprocess.run(
-                [
-                    str(powershell),
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(WINDOWS_INSTALLER),
-                    "-DryRun",
-                    "-Provider",
-                    "Codex",
-                    "-AcceptDailyLlmInvocation",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=30,
-                check=False,
-            )
+            env.pop("SULDE_CODEX_EXE")
+            env["PATH"] = os.pathsep.join((str(wrapper_bin), str(stale_bin), env.get("PATH", "")))
+            completed = self.run_dry_run(fixture, harness, env)
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn(f"Runtime provider: codex ({native_codex})", completed.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
+    def test_auto_provider_ambiguity_remains_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture, harness, env = self.dry_run_fixture(Path(temp_dir).resolve())
+            env["SULDE_CLAUDE_EXE"] = str(fixture.executable)
+            completed = self.run_dry_run(fixture, harness, env, provider="Auto")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("Auto provider is ambiguous", completed.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
+    def test_installer_rejects_nonzero_windowless_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture, harness, env = self.dry_run_fixture(Path(temp_dir).resolve())
+            # This is a disposable child, not the installed verifier. Force a
+            # nonzero native exit even with valid-looking JSON on stdout.
+            (fixture.runtime / "scripts/kb/windows-task.py").write_text(
+                "import sys\nprint('{}')\nsys.exit(7)\n", encoding="utf-8"
+            )
+            completed = self.run_dry_run(fixture, harness, env)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("Immutable Windows runtime verification failed", completed.stderr)
+        self.assertNotIn("DRY-RUN complete", completed.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
+    def test_installer_dry_run_accepts_known_task_inventories(self) -> None:
+        for names in (("Sulde-Codex-Harvest",),
+                      ("Sulde-Codex-Harvest", "Sulde-Daily-Distill")):
+            with self.subTest(task_names=names), tempfile.TemporaryDirectory() as temp_dir:
+                fixture, harness, env = self.dry_run_fixture(
+                    Path(temp_dir).resolve(), task_names=names
+                )
+                completed = self.run_dry_run(fixture, harness, env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("DRY-RUN complete", completed.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell")
+    def test_installer_still_rejects_unknown_and_duplicate_tasks(self) -> None:
+        for names in (("Sulde-Unrecognized-Owner",),
+                      ("Sulde-Codex-Harvest", "Sulde-Codex-Harvest")):
+            with self.subTest(task_names=names), tempfile.TemporaryDirectory() as temp_dir:
+                fixture, harness, env = self.dry_run_fixture(
+                    Path(temp_dir).resolve(), task_names=names
+                )
+                completed = self.run_dry_run(fixture, harness, env)
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("unknown Sulde task blocks reconciliation", completed.stderr)
+            self.assertNotIn("DRY-RUN complete", completed.stdout)
 
 
 class WindowsTaskRunnerTests(unittest.TestCase):
@@ -300,7 +329,10 @@ class WindowsTaskRunnerTests(unittest.TestCase):
 
         def run_boundary(command, **_kwargs):
             calls.append(command)
-            if Path(command[1]).name == "mem-secret-scan.py":
+            self.assertEqual(command[1], "-B")
+            self.assertEqual(_kwargs["creationflags"], 0x08000000 if os.name == "nt" else 0)
+            self.assertEqual(_kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+            if Path(command[2]).name == "mem-secret-scan.py":
                 return subprocess.CompletedProcess(command, 0, '{"clean":true}', "")
             return subprocess.CompletedProcess(command, 0, "distilled", "")
 
@@ -308,13 +340,14 @@ class WindowsTaskRunnerTests(unittest.TestCase):
             home = Path(temp_dir)
             with mock.patch.object(self.module, "KB_HOME", home), \
                  mock.patch.object(self.module, "resolve_runtime", return_value=ROOT), \
+                 mock.patch.object(self.module, "_task_admission", side_effect=lambda _: contextlib.nullcontext()), \
                  mock.patch.object(self.module.subprocess, "run", run_boundary), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = self.module.run_job("distill", "codex", Path(sys.executable))
 
         self.assertEqual(result, 0)
-        self.assertEqual(Path(calls[0][1]).name, "mem-secret-scan.py")
-        self.assertEqual(Path(calls[1][1]).name, "auto-distill.py")
+        self.assertEqual(Path(calls[0][2]).name, "mem-secret-scan.py")
+        self.assertEqual(Path(calls[1][2]).name, "auto-distill.py")
         self.assertNotIn("--llm-cmd", calls[1])
 
     def test_distill_blocks_when_secret_scan_finds_matches(self) -> None:
@@ -333,9 +366,10 @@ class WindowsTaskRunnerTests(unittest.TestCase):
             home = Path(temp_dir)
             with mock.patch.object(self.module, "KB_HOME", home), \
                  mock.patch.object(self.module, "resolve_runtime", return_value=ROOT), \
+                 mock.patch.object(self.module, "_task_admission", side_effect=lambda _: contextlib.nullcontext()), \
                  mock.patch.object(self.module.subprocess, "run", run_boundary):
                 with self.assertRaisesRegex(RuntimeError, "secret scan blocked"):
-                    self.module.run_job("distill", "claude", Path(sys.executable))
+                    self.module.run_job("distill", "codex", Path(sys.executable))
 
         self.assertEqual(len(calls), 1)
 
@@ -346,10 +380,11 @@ class WindowsTaskRunnerTests(unittest.TestCase):
             home = Path(temp_dir)
             with mock.patch.object(self.module, "KB_HOME", home), \
                  mock.patch.object(self.module, "resolve_runtime", return_value=ROOT), \
+                 mock.patch.object(self.module, "_task_admission", side_effect=lambda _: contextlib.nullcontext()), \
                  mock.patch.object(self.module.subprocess, "run", return_value=completed), \
                  mock.patch.object(self.module.sys, "stdout", None), \
                  mock.patch.object(self.module.sys, "stderr", None):
-                result = self.module.run_job("harvest")
+                result = self.module.run_job("harvest", "codex", Path(sys.executable))
 
             stdout_log = (home / "harvest.stdout.log").read_text(encoding="utf-8")
             stderr_log = (home / "harvest.stderr.log").read_text(encoding="utf-8")

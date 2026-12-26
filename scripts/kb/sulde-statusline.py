@@ -11,14 +11,12 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from pathlib import Path
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
 from sulde_status_snapshot import read_snapshot
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def configure_utf8_stdio() -> None:

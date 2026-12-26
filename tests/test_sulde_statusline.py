@@ -39,9 +39,24 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.home = Path(self.temporary.name) / "kb"
+        self.home.mkdir()
+        self.generation = "fixture:" + "a" * 64
+        descriptor = self.home / "deployment-generation.json"
+        descriptor.write_text(json.dumps({"schema": "sulde-installed-deployment-generation-v1",
+            "schema_version": 1, "status": "generation_verified", "generation": self.generation,
+            "runtime_tree_sha256": "a" * 64}), encoding="utf-8")
+        descriptor.chmod(0o600)
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def publish_snapshot(self, *, line, healthy, now=None):
+        return SNAPSHOT.write_snapshot(self.home, line=line, healthy=healthy, now=now,
+            publisher_generation=self.generation, life={
+                "global_status": "degraded", "background_status": "ready",
+                "interactive_status": "unobserved", "source_scope": "scheduler",
+                "generated_at": (now or datetime.now(timezone.utc)).isoformat(), "generation": self.generation,
+                "background_reasons": [], "source_reasons": {}})
 
     def test_status_publisher_runs_once_when_a_new_generation_is_loaded(self) -> None:
         template = ROOT / "templates/launchagents/com.sulde.status-notify.plist"
@@ -164,8 +179,7 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         line = "sulde \033[32m●\033[0m kb:290 mem:1.2k"
         self.assertTrue(
-            SNAPSHOT.write_snapshot(
-                self.home,
+            self.publish_snapshot(
                 line=line,
                 healthy=True,
                 now=now,
@@ -186,8 +200,7 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
 
         future = now + timedelta(hours=1)
         self.assertTrue(
-            SNAPSHOT.write_snapshot(
-                self.home,
+            self.publish_snapshot(
                 line=line,
                 healthy=True,
                 now=future,
@@ -312,7 +325,7 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
     def test_statusline_main_never_calls_full_collector(self) -> None:
         line = "sulde \033[32m●\033[0m kb:fixture"
         self.assertTrue(
-            SNAPSHOT.write_snapshot(self.home, line=line, healthy=True)
+            self.publish_snapshot(line=line, healthy=True)
         )
         with (
             mock.patch.object(STATUS, "kb_home", return_value=self.home),
@@ -333,11 +346,15 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
         adapter_source = ROOT / "integrations" / "codex" / "plugins" / "sulde" / "scripts"
         for name in ("session-start.py", "_adapter_common.py"):
             shutil.copy2(adapter_source / name, scripts / name)
-        for name in ("sulde-statusline.py", "sulde_status_snapshot.py"):
+        for name in ("sulde-statusline.py", "sulde_status_snapshot.py", "sulde_paths.py"):
             shutil.copy2(KB_SCRIPTS / name, runtime_scripts / name)
+        runtime_sulde = plugin / "runtime" / "sulde"
+        runtime_sulde.mkdir(parents=True)
+        for name in ("__init__.py", "paths.py"):
+            shutil.copy2(ROOT / "sulde" / name, runtime_sulde / name)
         (plugin / "runtime" / "CANON.md").write_text("fixture canon\n", encoding="utf-8")
         line = "sulde \033[32m●\033[0m kb:fixture"
-        self.assertTrue(SNAPSHOT.write_snapshot(self.home, line=line, healthy=True))
+        self.assertTrue(self.publish_snapshot(line=line, healthy=True))
         # A large unrelated historical source proves startup does not scale
         # with event-log volume.  The minimal runtime intentionally contains no
         # full collector at all.
@@ -367,75 +384,17 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
         self.assertEqual(list(plugin.rglob("*.pyc")), [])
         self.assertEqual(list(plugin.rglob("__pycache__")), [])
 
-    def test_task_failure_and_launcher_drift_show_recovery_available(self) -> None:
-        status = self.prompt_wait_status(
-            stale_prompts=0, reasons=["task_lane_bound"]
-        )
-        recovery_status = {
-            "status": "ready",
-            "lane_available": True,
-            "typed_route_available": True,
-            "human_confirmation": "live_verified",
-            "repair_execution": "verified",
-            "recovery_verified": True,
-            "hook_generation_status": "current",
-            "skill_catalog_restart_required": False,
-        }
-        status["recovery_readiness"] = recovery_status
-        status["operational_readiness"]["recovery_readiness"] = recovery_status
-        rendered = STATUS.statusline(status)
-        self.assertIn("任务未就绪", rendered)
-        self.assertIn("恢复可用", rendered)
-        status["launcher_contract_healthy"] = False
-        rendered = STATUS.statusline(status)
-        self.assertIn("接线漂移", rendered)
-        self.assertIn("恢复可用", rendered)
-
+    def test_launcher_drift_and_interactive_fault_are_red(self) -> None:
         status = self.prompt_wait_status(
             stale_prompts=0, reasons=["artifact_generation_ready"]
         )
-        status["recovery_readiness"] = recovery_status
         rendered = STATUS.statusline(status)
+        self.assertIn("\033[31m●\033[0m", rendered)
         self.assertIn("交互未就绪:artifact_generation_ready", rendered)
-        self.assertIn("恢复可用", rendered)
-
-    def test_absent_or_unobserved_recovery_never_shows_available(self) -> None:
-        status = self.prompt_wait_status(
-            stale_prompts=0, reasons=["task_lane_bound"]
-        )
+        status["launcher_contract_healthy"] = False
         rendered = STATUS.statusline(status)
-        self.assertIn("任务未就绪:task_lane_bound", rendered)
-        self.assertNotIn("恢复可用", rendered)
-
-        status["recovery_readiness"] = {
-            "status": "unobserved",
-            "lane_available": None,
-            "typed_route_available": None,
-            "reasons": ["recovery_truth_unobserved"],
-        }
-        rendered = STATUS.statusline(status)
-        self.assertIn("任务未就绪:task_lane_bound", rendered)
-        self.assertNotIn("恢复可用", rendered)
-
-        status["recovery_readiness"] = {"status": "ready"}
-        rendered = STATUS.statusline(status)
-        self.assertNotIn("恢复可用", rendered)
-
-    def test_statusline_distinguishes_hook_and_skill_generations(self) -> None:
-        status = self.prompt_wait_status(
-            stale_prompts=0, reasons=["task_lane_bound"]
-        )
-        recovery_status = {
-            "status": "ready",
-            "lane_available": True,
-            "typed_route_available": True,
-            "hook_generation_status": "old",
-            "skill_catalog_restart_required": True,
-        }
-        status["recovery_readiness"] = recovery_status
-        rendered = STATUS.statusline(status)
-        self.assertIn("Hook旧", rendered)
-        self.assertIn("Skill重启", rendered)
+        self.assertIn("\033[31m●\033[0m", rendered)
+        self.assertIn("接线漂移", rendered)
 
     def test_stale_snapshot_is_marked_without_running_current_doctor(self) -> None:
         with (
@@ -458,6 +417,221 @@ class SuldeStatuslineSnapshotTests(unittest.TestCase):
             result = STATUS.main()
         self.assertEqual(result, 1)
         printer.assert_called_once_with("sulde fixture 快照过期")
+
+    def test_unobserved_life_projection_distinguishes_missing_and_invalid_from_legacy(self) -> None:
+        now = datetime.now(timezone.utc)
+        missing_life = SNAPSHOT.unobserved_life_projection(
+            self.home,
+            operational={"reasons": ["scheduler_process_ready"]},
+            scheduler={"reasons": ["windows_task_disabled"]},
+        )
+        self.assertEqual(missing_life["background_status"], "unknown")
+        self.assertEqual(missing_life["background_reasons"], ["life_state_missing"])
+        self.assertEqual(missing_life["source_reasons"]["scheduler"], ["windows_task_disabled"])
+        self.assertIsNone(missing_life["generation"])
+        self.assertTrue(
+            SNAPSHOT.write_snapshot(
+                self.home,
+                line="sulde \033[33m●\033[0m 后台视图·调度降级:windows_task_disabled",
+                healthy=False,
+                life=missing_life,
+                publisher_generation=self.generation,
+                now=now,
+            )
+        )
+        observed = SNAPSHOT.read_snapshot(self.home, now=now)
+        self.assertEqual(observed["snapshot_status"], "fresh")
+        self.assertFalse(observed["healthy"])
+        self.assertEqual(observed["life"]["background_reasons"], ["life_state_missing"])
+        self.assertNotIn("legacy_snapshot_without_life_scope", observed["life"]["background_reasons"])
+        self.assertIn("life_generation_unobserved", observed["generation"]["reasons"])
+
+        life_file = self.home / "life" / "state.json"
+        life_file.parent.mkdir(parents=True, exist_ok=True)
+        life_file.write_text("{corrupt", encoding="utf-8")
+        invalid_life = SNAPSHOT.unobserved_life_projection(self.home)
+        self.assertEqual(invalid_life["background_reasons"], ["life_state_invalid"])
+
+        self.assertTrue(
+            SNAPSHOT.write_snapshot(
+                self.home,
+                line="sulde \033[33m●\033[0m legacy",
+                healthy=False,
+                life=None,
+                now=now,
+            )
+        )
+        legacy = SNAPSHOT.read_snapshot(self.home, now=now)
+        self.assertEqual(legacy["life"]["background_reasons"], ["legacy_snapshot_without_life_scope"])
+
+    def test_sulde_status_prioritizes_runtime_root_over_shadowing_pythonpath(self) -> None:
+        shadow = Path(self.temporary.name) / "shadow-site"
+        fake_pkg = shadow / "sulde"
+        fake_pkg.mkdir(parents=True)
+        (fake_pkg / "__init__.py").write_text("SHADOW_SENTINEL = True\n", encoding="utf-8")
+        (fake_pkg / "loader.py").write_text(
+            'raise RuntimeError("shadowed sulde.loader imported")\n', encoding="utf-8"
+        )
+        (fake_pkg / "paths.py").write_text(
+            'raise RuntimeError("shadowed sulde.paths imported")\n', encoding="utf-8"
+        )
+        line = "sulde \033[32m●\033[0m kb:shadow-guard"
+        self.assertTrue(self.publish_snapshot(line=line, healthy=True))
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(shadow), str(ROOT)]),
+            "SULDE_KB_HOME": str(self.home),
+            "SULDE_HOME": str(Path(self.temporary.name) / "isolated-sulde"),
+            "SULDE_TEST_MODE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        status_script = KB_SCRIPTS / "sulde-status.py"
+        cli = subprocess.run(
+            [sys.executable, "-B", str(status_script), "--statusline"],
+            cwd=shadow,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr + cli.stdout)
+        self.assertEqual(cli.stdout.strip(), line)
+        self.assertNotIn("shadowed sulde.", cli.stderr)
+
+        probe_code = (
+            "import importlib.util, json, sys; from pathlib import Path; "
+            "spec = importlib.util.spec_from_file_location('sulde_status_shadow_probe', sys.argv[1]); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "import sulde.loader, sulde.paths; "
+            "print(json.dumps({"
+            "'loader': str(Path(sulde.loader.__file__).resolve()), "
+            "'paths': str(Path(sulde.paths.__file__).resolve()), "
+            "'sys_path_0': str(Path(sys.path[0]).resolve())"
+            "}))"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-B", "-c", probe_code, str(status_script)],
+            cwd=shadow,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr + probe.stdout)
+        origin = json.loads(probe.stdout)
+        self.assertEqual(origin["loader"], str((ROOT / "sulde" / "loader.py").resolve()))
+        self.assertEqual(origin["paths"], str((ROOT / "sulde" / "paths.py").resolve()))
+        self.assertEqual(origin["sys_path_0"], str(ROOT.resolve()))
+
+    def test_read_runtime_owner_handles_windows_sulde_and_posix_labels(self) -> None:
+        owner_path = self.home / "runtime-owner.json"
+        owner_path.write_text(
+            json.dumps({
+                "status": "active",
+                "provider": "codex",
+                "scheduler": "windows-task-scheduler",
+                "executable": sys.executable,
+                "managed_labels": [
+                    "Sulde-Codex-Harvest", "Sulde-Daily-Distill", "Sulde-Memory-Embed",
+                    "com.sulde.ignored-posix",
+                ],
+                "retired_labels": ["Sulde-Claude-Harvest", "Sulde-Status-Refresh"],
+                "disabled_labels": ["Sulde-Daily-Distill", "Sulde-Memory-Embed"],
+            }),
+            encoding="utf-8",
+        )
+        win_owner = STATUS.read_runtime_owner(owner_path)
+        self.assertEqual(win_owner["runtime_scheduler"], "windows-task-scheduler")
+        self.assertEqual(
+            win_owner["runtime_managed_labels"],
+            ["Sulde-Codex-Harvest", "Sulde-Daily-Distill", "Sulde-Memory-Embed"],
+        )
+        self.assertEqual(
+            win_owner["runtime_retired_labels"],
+            ["Sulde-Claude-Harvest", "Sulde-Status-Refresh"],
+        )
+        self.assertEqual(
+            win_owner["runtime_disabled_labels"],
+            ["Sulde-Daily-Distill", "Sulde-Memory-Embed"],
+        )
+
+        owner_path.write_text(
+            json.dumps({
+                "status": "active",
+                "provider": "codex",
+                "scheduler": "launchd",
+                "executable": sys.executable,
+                "managed_labels": ["com.sulde.auto-sediment", "Sulde-Ignored-Win"],
+                "retired_labels": ["com.sulde.retired"],
+            }),
+            encoding="utf-8",
+        )
+        posix_owner = STATUS.read_runtime_owner(owner_path)
+        self.assertEqual(posix_owner["runtime_managed_labels"], ["com.sulde.auto-sediment"])
+        self.assertEqual(posix_owner["runtime_retired_labels"], ["com.sulde.retired"])
+        self.assertEqual(posix_owner["runtime_disabled_labels"], [])
+
+        owner_path.unlink()
+        missing_owner = STATUS.read_runtime_owner(owner_path)
+        self.assertEqual(missing_owner["runtime_managed_labels"], [])
+        self.assertEqual(missing_owner["runtime_retired_labels"], [])
+        self.assertEqual(missing_owner["runtime_disabled_labels"], [])
+
+    def test_statusline_scheduler_copy_is_never_contradictory(self) -> None:
+        base = {
+            "warn": True, "missing_sources": [], "kb_docs": 10, "kb_edges": 5,
+            "mem_total": 100, "mem_today": 1, "mem_pending_embedding": 0,
+            "harvest_age_seconds": 10, "distill_age_seconds": 10,
+            "life_status": "ready", "life_age_seconds": 10, "life_levels": {},
+            "runtime_available": True, "launcher_contract_healthy": True,
+            "fleet_stalled": 0,
+        }
+        disabled_status = {
+            **base,
+            "scheduler_health": {
+                "status": "degraded",
+                "reasons": ["scheduler_process_ready", "scheduler_probe:windows_task_disabled"],
+                "process_probe": {
+                    "status": "degraded", "probe_status": "observed",
+                    "reasons": ["windows_task_disabled"],
+                    "disabled_labels": ["Sulde-Codex-Harvest"],
+                    "missing_labels": [], "failed_labels": {}, "retired_loaded_labels": [],
+                },
+            },
+            "operational_readiness": {
+                "status": "degraded", "readiness_scope": "scheduler",
+                "reasons": ["scheduler_process_ready", "scheduler_probe:windows_task_disabled"],
+            },
+        }
+        self.assertFalse(STATUS.statusline_healthy(disabled_status))
+        issues = STATUS.statusline_scheduler_issues(disabled_status)
+        self.assertEqual(issues[0], "scheduler_probe:windows_task_disabled")
+        rendered_disabled = STATUS.statusline(disabled_status)
+        self.assertIn("后台视图·调度降级:windows_task_disabled", rendered_disabled)
+        self.assertNotIn("scheduler_process_ready", rendered_disabled)
+
+        sole_fallback_status = {
+            **base,
+            "scheduler_health": {
+                "status": "degraded",
+                "reasons": ["scheduler_process_ready"],
+                "process_probe": None,
+            },
+            "operational_readiness": {
+                "status": "degraded", "readiness_scope": "scheduler",
+                "reasons": ["scheduler_process_ready"],
+            },
+        }
+        self.assertFalse(STATUS.statusline_healthy(sole_fallback_status))
+        rendered_fallback = STATUS.statusline(sole_fallback_status)
+        self.assertIn("后台视图·调度降级:scheduler_process_unready", rendered_fallback)
+        self.assertNotIn("调度降级:scheduler_process_ready", rendered_fallback)
 
 
 if __name__ == "__main__":

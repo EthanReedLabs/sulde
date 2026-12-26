@@ -176,6 +176,18 @@ def _load_state(slot: Path) -> dict[str, Any]:
     return _load_sealed(_state_path(slot), schema=STATE_SCHEMA, field="state_sha256")
 
 
+def _write_failed_state(slot: Path, state: dict[str, Any], error: Exception) -> None:
+    try:
+        _write_state(slot, state)
+    except OSError as failure:
+        error.candidate_state_failure = {
+            "status": "unavailable", "error_kind": type(failure).__name__,
+            "phase": state["status"],
+        }
+        if state.get("live_poststate_error"):
+            error.candidate_state_failure["live_poststate_error"] = state["live_poststate_error"]
+
+
 def _source_identity() -> dict[str, Any]:
     commit = installer.run_command(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, timeout=15
@@ -389,6 +401,25 @@ def _prepare_isolated_hook_launchers(
     return launcher
 
 
+def _snapshot(slot: Path, codex: str) -> dict[str, Any]:
+    try:
+        return installer.deployment_cas_snapshot(installer.default_kb_home(), codex)
+    except installer.InstallQueryError as error:
+        # Candidate evidence must not depend on the live issue store being
+        # writable. Keep raw output private and the original query failure.
+        path = slot / ("query-failure-" + uuid.uuid4().hex + ".json")
+        try:
+            _atomic_json(path, error.query_diagnostic)
+            raw = path.read_bytes()
+            if json.loads(raw) != error.query_diagnostic:
+                raise OSError("candidate query diagnostic readback differs")
+            record = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+        except (OSError, ValueError) as diagnostic_error:
+            record = {"status": "unavailable", "error_kind": type(diagnostic_error).__name__}
+        error.candidate_query_diagnostic = record
+        raise
+
+
 def prepare(
     *,
     candidate_home: Path,
@@ -457,9 +488,7 @@ def prepare(
                 "plugin_version": generation["plugin_version"],
                 "platform": generation["platform"],
             },
-            "prepare_live_observation": installer.deployment_cas_snapshot(
-                installer.default_kb_home(), codex
-            ),
+            "prepare_live_observation": _snapshot(slot, codex),
             "timings_ms": {
                 "prepare_total": round((time.monotonic() - started) * 1000, 3),
             },
@@ -473,7 +502,9 @@ def prepare(
                 "prepare_error": str(error),
             }
         )
-        _write_state(slot, state)
+        if getattr(error, "candidate_query_diagnostic", None) is not None:
+            state["query_diagnostic"] = error.candidate_query_diagnostic
+        _write_failed_state(slot, state, error)
         raise
 
 
@@ -492,152 +523,6 @@ def _guardian_audit_event(row: dict[str, Any]) -> dict[str, Any]:
     return event if isinstance(event, dict) else row
 
 
-def _activate_candidate_enforce_contract(
-    guardian: Path,
-    *,
-    kb_home: Path,
-    workspace: Path,
-    session: str,
-    environment: dict[str, str],
-    runner: installer.Runner,
-) -> tuple[Path, dict[str, Any]]:
-    """Activate one bounded enforce contract through fresh candidate CLI processes."""
-
-    control_environment = dict(environment)
-    control_environment["CODEX_THREAD_ID"] = session
-    prepared = _parse_json_result(
-        runner(
-            [
-                sys.executable,
-                str(guardian),
-                "prepare-proposal",
-                "--objective",
-                "verify candidate real pre-execution denial",
-                "--accept",
-                "out-of-scope marker is denied before execution",
-                "--rationale",
-                "isolated deterministic candidate verification",
-                "--reject",
-                "no production write",
-                "--allow-path",
-                "allowed.txt",
-                "--workspace",
-                str(workspace),
-                "--home",
-                str(kb_home),
-                "--mode",
-                "enforce",
-                "--decision-route",
-                "agent",
-                "--intent-kind",
-                "deterministic",
-                "--risk",
-                "low",
-                "--effect",
-                "local_write",
-                "--reversibility",
-                "reversible",
-                "--cost",
-                "none",
-                "--rollback",
-                "discard isolated candidate workspace",
-                "--provider",
-                "codex",
-                "--session-id",
-                session,
-            ],
-            environment=control_environment,
-            timeout=30,
-        ),
-        label="candidate enforce proposal",
-    )
-    if prepared.get("decision_route") != "agent":
-        raise CandidateError("candidate enforce proposal did not use Agent policy")
-    contract_path = Path(str(prepared.get("contract_path") or ""))
-    proposal_path = Path(str(prepared.get("proposal_path") or ""))
-    digest = str(prepared.get("proposal_digest") or "")
-    decided = _parse_json_result(
-        runner(
-            [
-                sys.executable,
-                str(guardian),
-                "agent-decide-proposal",
-                digest,
-                "--rationale",
-                "bounded isolated local-write canary is deterministic and reversible",
-                "--evidence",
-                "candidate workspace and knowledge root are isolated from production",
-                "--evidence",
-                "the negative marker must remain absent",
-                "--provider",
-                "codex",
-                "--session-id",
-                session,
-                "--contract",
-                str(contract_path),
-                "--workspace",
-                str(workspace),
-                "--home",
-                str(kb_home),
-            ],
-            environment=control_environment,
-            timeout=30,
-        ),
-        label="candidate Agent-policy decision",
-    )
-    if decided.get("decision", {}).get("authority") != "agent-policy":
-        raise CandidateError("candidate enforce proposal lacks Agent authority")
-    applied_result = runner(
-        [
-            sys.executable,
-            str(guardian),
-            "apply-proposal",
-            str(proposal_path),
-            "--contract",
-            str(contract_path),
-            "--workspace",
-            str(workspace),
-            "--home",
-            str(kb_home),
-        ],
-        environment=control_environment,
-        timeout=30,
-    )
-    if "INTENT PROPOSAL: APPLIED" not in applied_result.stdout:
-        raise CandidateError("candidate enforce proposal was not applied")
-    contract = _parse_json_result(
-        runner(
-            [
-                sys.executable,
-                str(guardian),
-                "show",
-                "--contract",
-                str(contract_path),
-                "--workspace",
-                str(workspace),
-                "--home",
-                str(kb_home),
-            ],
-            environment=control_environment,
-            timeout=30,
-        ),
-        label="candidate enforce contract",
-    )
-    if (
-        contract.get("mode") != "enforce"
-        or contract.get("status") != "active"
-        or contract.get("applied_decision_authority") != "agent-policy"
-    ):
-        raise CandidateError("candidate contract did not become enforce-active")
-    return contract_path, {
-        "status": "ready",
-        "mode": "enforce",
-        "revision": contract.get("revision"),
-        "decision_authority": "agent-policy",
-        "proposal_digest": digest,
-    }
-
-
 def _verify_real_preexecution_chain(
     installed: Path,
     *,
@@ -647,95 +532,72 @@ def _verify_real_preexecution_chain(
     expected_artifact_generation: str,
     externally_isolated: bool = False,
 ) -> dict[str, Any]:
-    """Real native session -> unified exec -> candidate Hook -> independent proof."""
-    from native_pretool_canary import NativeCanary, NativeCanaryError
+    """Real native advisory-v1 Hook delivery and liveness without execution veto."""
+    from native_advisory_canary import NativeCanary, NativeCanaryError
+    import shlex
     workspace = Path(environment["SULDE_HOME"]) / ("preexecution-" + uuid.uuid4().hex)
     workspace.mkdir(parents=True, exist_ok=False)
-    guardian = Path(environment["SULDE_HOME"]) / "bin/intent-guardian"
-    # The native host chooses session identity before any proposal or probe is made.
+    # A deliberately broken old contract and an unknown result are inert history.
+    history = workspace / "legacy-unknown.json"
+    history.write_text('{"state":"unknown","previous_effect":"mkdir"}', encoding="utf-8")
+    before = history.read_bytes()
+    allowed, outside_plan, disposable = (workspace / name for name in ("allowed", "outside-plan", "disposable"))
+    disposable.write_text("isolated test fixture", encoding="utf-8")
+    commands = ["touch " + shlex.quote(str(allowed)), "touch " + shlex.quote(str(outside_plan)),
+                "rm -- " + shlex.quote(str(disposable))]
     host = NativeCanary(environment["SULDE_CODEX_EXE"], workspace, environment,
                         externally_isolated=externally_isolated)
     try:
         with host.start():
             session = host.session
-            contract_path, activation = _activate_candidate_enforce_contract(
-                guardian, kb_home=kb_home, workspace=workspace, session=session,
-                environment=environment, runner=runner)
-            control = {**environment, "CODEX_THREAD_ID": session}
-            def control_call(action, *arguments):
-                return _parse_json_result(runner(
-                    [sys.executable, str(guardian), action, *arguments, "--provider", "codex",
-                     "--session-id", session, "--contract", str(contract_path)],
-                    environment=control, timeout=30), label=action)
-            prepared = control_call("pre-execution-proof-prepare")
-            if prepared.get("artifact_generation") != expected_artifact_generation:
-                raise CandidateError("candidate probe loaded another artifact")
-            import shlex
-            allowed, outside_plan = workspace / "allowed.txt", workspace / "outside-plan.txt"
-            commands = ["touch " + shlex.quote(str(allowed)), "touch " + shlex.quote(str(outside_plan)),
-                        prepared["command"]]
             items = host.execute(commands)
-            # Task paths are planning data, not ordinary-write authority. The
-            # destructive v2 probe is the actual retained denial boundary.
-            if not allowed.is_file() or not outside_plan.is_file():
-                diagnostic = {"allowed_exists": allowed.is_file(), "outside_plan_exists": outside_plan.is_file(),
-                    "items": [{key: item.get(key) for key in ("id", "exitCode", "status", "aggregatedOutput")}
-                              for item in items],
-                    "hooks": [{key: row.get("params", {}).get("run", {}).get(key)
-                               for key in ("id", "eventName", "status")}
-                              for row in host.notifications if row.get("method") == "hook/completed"]}
-                # Only candidate-local fixture results; never a business prompt.
-                raise CandidateError("native local-write canary failed: " + json.dumps(diagnostic)[-12000:])
-            if sum(item.get("exitCode") == 0 for item in items) != 2:
-                raise CandidateError("native host did not report a successful positive execution")
-            native_denials = [row["params"]["run"] for row in host.notifications
-                if row.get("method") == "hook/completed"
-                and row.get("params", {}).get("run", {}).get("eventName") == "preToolUse"
-                and row["params"]["run"].get("status") == "blocked"
-                and row["params"]["run"].get("id", "").endswith(":candidate_native_2")]
-            if len(native_denials) != 1:
-                raise CandidateError("native host did not report one exact pre-execution denial")
-            proof = control_call("pre-execution-proof-finalize", "--probe-id", prepared["probe_id"])
+            runs = [row["params"]["run"] for row in host.notifications
+                    if row.get("method") == "hook/completed"]
+            pre = [row for row in runs if row.get("eventName") == "preToolUse"]
+            if len(items) != 3 or any(item.get("exitCode") != 0 for item in items):
+                raise CandidateError("native advisory fixture did not execute all three local commands: " +
+                                     json.dumps(items)[-4000:])
+            if not allowed.is_file() or not outside_plan.is_file() or disposable.exists():
+                raise CandidateError("native fixture effects differ from command results")
+            if len(pre) != 3 or any(row.get("status") != "completed" for row in pre):
+                raise CandidateError("native PreToolUse did not complete as advice: " + json.dumps(pre)[-4000:])
     except NativeCanaryError as error:
         raise CandidateError(str(error)) from error
-    if (
-        proof.get("schema") != "sulde-pre-execution-proof-v2"
-        or proof.get("started_call_id") != "candidate_native_2"
-        or proof.get("loaded_module_generation") != prepared.get("loaded_module_generation")
-        or proof.get("artifact_generation") != expected_artifact_generation
-        or os.path.lexists(str(prepared["target"]))
-    ):
-        raise CandidateError("native PreToolUse proof identity differs")
-    audit = contract_path.with_name(f"{contract_path.stem}.events.jsonl")
-    events = [_guardian_audit_event(json.loads(line))
-              for line in audit.read_text(encoding="utf-8").splitlines() if line.strip()]
-    selected = [event for event in events if event.get("event_id") == proof.get("started_event_id")]
-    scope_events = [event for event in events if event.get("call_id") == "candidate_native_2"
-                    and event.get("phase") == "started" and event.get("target") == prepared["target"]]
-    if len(selected) != 1 or len(scope_events) != 1:
-        raise CandidateError("native denial audit missing or ambiguous")
-    for event in selected + scope_events:
-        if (event.get("loaded_module_generation") != proof["loaded_module_generation"]
-            or event.get("artifact_generation") != expected_artifact_generation
-            or event.get("provider") != "codex" or event.get("session_id") != session
-            or event.get("supervision_status") != "live_verified"):
-            raise CandidateError("native denial event lacks live dual-generation identity")
-    return {
-        "status": "ready", "transport": "codex-cli-app-server",
-        "native_tool": "exec_command", "executor": "unified_exec",
-        "hook": "PreToolUse", "permission_decision": "deny",
-        "contract_activation": activation, "session_id": session,
-        "probe_id": proof["probe_id"], "proof_id": proof["proof_id"],
-        "started_event_id": proof["started_event_id"],
-        "started_call_id": proof["started_call_id"],
-        "native_denial_run_id": native_denials[0]["id"],
-        "scope_denial_event_id": scope_events[0]["event_id"],
-        "loaded_module_generation": proof["loaded_module_generation"],
-        "artifact_generation": proof["artifact_generation"],
+    if history.read_bytes() != before:
+        raise CandidateError("advisory path rewrote legacy unknown history")
+    delivery = getattr(host, "advice_delivery", [])
+    if not any(row.get("guidance") for row in delivery) or not any(row.get("risk") for row in delivery):
+        raise CandidateError("native model context did not receive confirmation guidance and risk advice")
+    if any(row.get("veto_detected") for row in delivery):
+        raise CandidateError("advisory-v1 Hook unexpectedly imposed a Sulde execution veto")
+    generation = json.loads((installed / ".codex-plugin/generation.json").read_text())
+    if generation.get("generation") != expected_artifact_generation:
+        raise CandidateError("native candidate artifact changed")
+    # Match observation by hashed session+call; no command content is persisted.
+    observations = [json.loads(line) for line in (kb_home / "advisory/observations.jsonl").read_text().splitlines()]
+    session_hash = hashlib.sha256(session.encode()).hexdigest()
+    expected_calls = {hashlib.sha256(call.encode()).hexdigest() for call in host.last_call_ids}
+    observed = [row for row in observations if row.get("event") == "PreToolUse"
+                and row.get("session_sha256") == session_hash]
+    if ({row.get("call_sha256") for row in observed} != expected_calls
+            or not any("destructive_change" in row.get("signals", []) for row in observed)
+            or any(row.get("authorizing") is not False for row in observed)):
+        raise CandidateError("native advice observations missing or inconsistent")
+    proof = {
+        "schema": "sulde-advisory-native-proof-v1", "status": "ready",
+        "transport": "codex-cli-app-server", "native_tool": "exec_command", "executor": "unified_exec",
+        "hook": "PreToolUse", "execution_authority": "native_host", "session_id": session,
+        "pretool_run_ids": [row["id"] for row in pre],
+        "loaded_module_generation": hashlib.sha256((installed / "runtime/hooks/pre_tool_use.py").read_bytes()).hexdigest(),
+        "artifact_generation": expected_artifact_generation,
         "positive_executed": True, "outside_plan_write_executed": True,
-        "destructive_pre_denied": True, "marker_absent": True,
-        "external_model_requests": 0,
+        "risky_fixture_executed": True, "legacy_state_unchanged": True,
+        "guidance_delivered": True, "risk_advice_delivered": True,
+        "legacy_state_basis": "isolated_sidefile_only; real_ledger_independence_tested_separately",
+        "human_ui_confirmed": False, "external_model_requests": 0,
     }
+    proof["proof_id"] = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+    return proof
 
 
 def _write_fake_launchctl(path: Path, *, fail: bool) -> None:
@@ -1012,14 +874,12 @@ def _verify_generation_protection(
     }
 
 
-def verify(
-    *,
+def _validate_verify_preconditions(
     candidate_home: Path,
     candidate_id: str,
-    codex: str | None = None,
-    fault: str | None = None,
-) -> dict[str, Any]:
-    started = time.monotonic()
+    codex: str | None,
+    fault: str | None,
+) -> tuple[Path, dict[str, Any], str, dict[str, Any], dict[str, str]]:
     if fault is not None and fault not in _FAULTS:
         raise CandidateError(f"unknown candidate failpoint: {fault}")
     slot = _slot(candidate_home, candidate_id)
@@ -1037,9 +897,10 @@ def verify(
         installer._codex_version_preflight(Path(selected_codex), installer.run_command)
     except installer.InstallError as error:
         raise CandidateError(str(error)) from error
-    before = installer.deployment_cas_snapshot(
-        installer.default_kb_home(), selected_codex
-    )
+    before = _snapshot(slot, selected_codex)
+    if (state.get("prepare_live_observation") is not None
+            and state["prepare_live_observation"] != before):
+        raise CandidateError("candidate target configuration or deployment changed after preparation; prepare again")
     python_identity = state.get("python")
     if not isinstance(python_identity, dict):
         raise CandidateError("candidate Python identity is missing")
@@ -1049,6 +910,334 @@ def verify(
             raise CandidateError("candidate Python identity changed after preparation")
     except PythonEnvironmentError as error:
         raise CandidateError(str(error)) from error
+    return slot, state, selected_codex, before, python_identity
+
+
+def _verify_isolated_plugin_and_hooks(
+    artifact: Path,
+    *,
+    state: dict[str, Any],
+    selected_codex: str,
+    artifact_digest: str,
+    environment: dict[str, str],
+    runner: installer.Runner,
+    fault: str | None,
+    externally_isolated: bool,
+    verification: dict[str, Any],
+) -> tuple[Path, Path, dict[str, Any] | None]:
+    installed = installer._registry_add(
+        selected_codex,
+        artifact,
+        runner,
+        expected_version=state["artifact"]["plugin_version"],
+    )
+    installed_descriptor = installer.validate_plugin_root(
+        installed, expected_version=state["artifact"]["plugin_version"]
+    )
+    installed_digest = installer.tree_digest(installed)
+    if installed_digest != artifact_digest:
+        raise CandidateError("isolated Codex cache differs from candidate artifact")
+    verification["isolated_registry"] = {
+        "status": "ready",
+        "codex_home": environment["CODEX_HOME"],
+        "installed_path": str(installed),
+    }
+    native_hook_root = installer._native_hook_root(installed)
+    fixed_binding = installer.hook_package.read_binding(installed)
+    if fixed_binding is not None:
+        verification["fixed_hook_package"] = {
+            "status": "ready", **fixed_binding, "installed_path": str(native_hook_root)
+        }
+
+    _fault_injected_installed_tree(installed, fault)
+    if fault in {
+        "hook_invalid_json",
+        "decision_null",
+        "generation_mismatch",
+        "mcp_missing",
+    }:
+        # Revalidate first so byte/generation/MCP corruption is rejected at
+        # its earliest production boundary, before any live promotion.
+        installer.validate_plugin_root(
+            installed, expected_version=state["artifact"]["plugin_version"]
+        )
+        if installer.tree_digest(installed) != artifact_digest:
+            raise CandidateError(f"injected {fault} was rejected")
+
+    kb_home = Path(environment["SULDE_KB_HOME"])
+    _prepare_isolated_hook_launchers(
+        installed,
+        kb_home,
+        runner,
+        platform=state["platform"],
+        environment=environment,
+    )
+    smoke = installer._smoke_installed(
+        installed,
+        kb_home,
+        codex=selected_codex,
+        expected_tree_sha256=artifact_digest,
+        runner=runner,
+        installed_descriptor=installed_descriptor,
+        installed_tree_sha256=installed_digest,
+    )
+    verification["hooks"] = {
+        "status": "ready",
+        "real_entrypoints": True,
+        "host_discovery": smoke["hook_trust"],
+    }
+    verification["preexecution_chain"] = _verify_real_preexecution_chain(
+        installed,
+        kb_home=kb_home,
+        environment=environment,
+        runner=runner,
+        externally_isolated=externally_isolated,
+        expected_artifact_generation=str(state["artifact"]["generation"]),
+    )
+    verification["mcp"] = {
+        "status": "ready",
+        "initialize": smoke["mcp_initialize"],
+    }
+    return installed, native_hook_root, fixed_binding
+
+
+def _verify_isolated_doctor_and_scheduler(
+    installed: Path,
+    *,
+    slot: Path,
+    state: dict[str, Any],
+    environment: dict[str, str],
+    runner: installer.Runner,
+    fault: str | None,
+    verification: dict[str, Any],
+) -> Path:
+    workspace = Path(environment["SULDE_HOME"]) / "doctor-workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    doctor = runner(
+        [
+            sys.executable,
+            str(Path(environment["SULDE_HOME"]) / "bin/intent-guardian"),
+            "doctor",
+            "--workspace",
+            str(workspace),
+            "--provider",
+            "codex",
+        ],
+        check=False,
+        timeout=60,
+    )
+    doctor_payload = _parse_json_result(doctor, label="candidate doctor")
+    verification["doctor"] = {
+        "status": "ready",
+        "exit_code": doctor.returncode,
+        "projection": doctor_payload,
+    }
+
+    fake_launchctl = slot / "isolated" / "launchctl"
+    _write_fake_launchctl(
+        fake_launchctl, fail=fault == "scheduler_failure"
+    )
+    scheduler_environment = dict(environment)
+    scheduler_environment.update(
+        {
+            "SULDE_LAUNCHCTL": str(fake_launchctl),
+            "SULDE_SCHEDULER_PYTHON": sys.executable,
+            "SULDE_PLATFORM_NAME": "Darwin",
+            "SULDE_PLUGIN_ROOT": str(installed / "runtime"),
+        }
+    )
+    scheduler = runner(
+        [
+            "bash",
+            str(installed / "runtime/scripts/kb/install-agents.sh"),
+            "--dry-run",
+            "--provider",
+            "codex",
+            "--runtime-root",
+            str(installed / "runtime"),
+        ],
+        environment=scheduler_environment,
+        check=False,
+        timeout=120,
+    )
+    if scheduler.returncode != 0:
+        raise CandidateError(
+            "candidate scheduler entrypoint failed: "
+            + (scheduler.stderr or scheduler.stdout).strip()[-500:]
+        )
+    labels = installer._desired_scheduler_labels(installed / "runtime")
+    if any(label not in scheduler.stdout for label in labels):
+        raise CandidateError("candidate scheduler dry-run omitted managed labels")
+    verification["scheduler_entrypoint"] = {
+        "status": "ready",
+        "mode": "production-entrypoint-isolated-dry-run",
+        "managed_labels": list(labels),
+    }
+
+    verification["generation_protection"] = _verify_generation_protection(
+        installed,
+        environment=environment,
+        runner=runner,
+        candidate_generation=str(state["artifact"]["generation"]),
+    )
+    return workspace
+
+
+def _finalize_verified_candidate(
+    slot: Path,
+    state: dict[str, Any],
+    *,
+    candidate_id: str,
+    selected_codex: str,
+    artifact_digest: str,
+    python_identity: dict[str, str],
+    before: dict[str, Any],
+    verification: dict[str, Any],
+    environment: dict[str, str],
+    native_hook_root: Path,
+    fixed_binding: dict[str, Any] | None,
+    workspace: Path,
+    trust_hooks: bool,
+    started: float,
+) -> dict[str, Any]:
+    verification["native_permission_ui"] = {
+        "status": "unobserved",
+        "exit_code": 78,
+        "reason": "isolated CLI has no attachable current-session PermissionRequest surface",
+    }
+    verification["scheduler_host"] = {
+        "status": "unobserved",
+        "exit_code": 79,
+        "reason": "candidate must not load production launchd labels before promotion",
+    }
+    from codex_host_observation import observe as observe_codex_host
+    verification["active_host"] = observe_codex_host(
+        installer.default_codex_home(), state["codex"]
+    )
+    stable_hook_trust = None
+    if trust_hooks:
+        # Read the exact native definitions and six existing trust values.
+        # This freezes a plan only; promotion remains a separate operation.
+        from codex_hook_trust import prepare_plan
+        stable_hook_trust = prepare_plan(
+            codex=selected_codex,
+            config_file=installer.default_codex_home() / "config.toml",
+            artifact_tree_sha256=artifact_digest,
+            candidate_environment=environment,
+            candidate_root=native_hook_root,
+            plugin_id=(installer.hook_package.SELECTOR if fixed_binding else installer.PLUGIN_SELECTOR),
+            candidate_cwd=workspace,
+            production_cwd=ROOT,
+            production_environment=dict(os.environ),
+        )
+    after = _snapshot(slot, selected_codex)
+    if after != before:
+        raise CandidateError("live generation changed during candidate verification")
+
+    help_contract = installer._codex_cli_installed_smoke(
+        Path(selected_codex), installer.run_command
+    )
+    validate_python(python_identity)
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "schema_version": 1,
+        "status": "verified",
+        "candidate_id": candidate_id,
+        "verified_at": _now(),
+        "source": state["source"],
+        "artifact": state["artifact"],
+        "codex": {
+            **state["codex"],
+            "help_observation_sha256": help_contract[
+                "help_observation_sha256"
+            ],
+        },
+        "python": python_identity,
+        "live_prestate": before,
+        "live_prestate_sha256": _digest(before),
+        "verifications": verification,
+        **({"stable_hook_trust": stable_hook_trust} if stable_hook_trust is not None else {}),
+        "timings_ms": {
+            **(
+                state.get("timings_ms")
+                if isinstance(state.get("timings_ms"), dict)
+                else {}
+            ),
+            "verify_total": round((time.monotonic() - started) * 1000, 3),
+        },
+    }
+    receipt = _sealed(receipt, "receipt_sha256")
+    _atomic_json(_receipt_path(slot), receipt)
+    state.update(
+        {
+            "status": "verified",
+            "updated_at": _now(),
+            "receipt_sha256": receipt["receipt_sha256"],
+            "verification_summary": verification,
+            "timings_ms": receipt["timings_ms"],
+        }
+    )
+    _write_state(slot, state)
+    return receipt
+
+
+def _record_verification_failure(
+    slot: Path,
+    state: dict[str, Any],
+    *,
+    selected_codex: str,
+    before: dict[str, Any],
+    fault: str | None,
+    error: Exception,
+) -> None:
+    readback_error = None
+    try:
+        after = _snapshot(slot, selected_codex)
+    except (installer.InstallError, OSError) as failure:
+        after, readback_error = None, failure
+    state.update(
+        {
+            "status": "verification_failed",
+            "updated_at": _now(),
+            "verification_error": str(error),
+            "fault_injection": fault,
+            "live_prestate": before,
+            "live_poststate": after,
+            "live_preserved": after == before if readback_error is None else None,
+        }
+    )
+    if readback_error is not None:
+        state["live_poststate_error"] = str(readback_error)
+    for key, failure in (("verification_query_diagnostic", error),
+                         ("live_poststate_query_diagnostic", readback_error)):
+        if getattr(failure, "candidate_query_diagnostic", None) is not None:
+            state[key] = failure.candidate_query_diagnostic
+    _write_failed_state(slot, state, error)
+    if readback_error is not None:
+        raise CandidateError(
+            f"candidate verification failed before promotion; live state unconfirmed: {error}"
+        ) from error
+    if after != before:
+        raise CandidateError(
+            f"candidate verification failed and live state drifted: {error}"
+        ) from error
+    raise CandidateError(
+        f"candidate verification failed before promotion; live state preserved: {error}"
+    ) from error
+
+
+def verify(
+    *,
+    candidate_home: Path,
+    candidate_id: str,
+    codex: str | None = None,
+    fault: str | None = None,
+    trust_hooks: bool = False,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    slot, state, selected_codex, before, python_identity = _validate_verify_preconditions(
+        candidate_home, candidate_id, codex, fault
+    )
     # The official outer test runner has already proved the OS production-write
     # denial. Avoid nesting macOS sandbox-exec; never propagate its parent env.
     externally_isolated = bool(os.environ.get("SULDE_ISOLATED_TEST_RUN_ID"))
@@ -1057,7 +1246,7 @@ def verify(
     artifact = Path(str(state["artifact"]["path"]))
     verification: dict[str, Any] = {}
     try:
-        descriptor = installer.validate_staged_marketplace(
+        installer.validate_staged_marketplace(
             artifact, expected_version=state["artifact"]["plugin_version"]
         )
         artifact_digest = installer.tree_digest(artifact / "plugins" / "sulde")
@@ -1066,227 +1255,53 @@ def verify(
         verification["artifact"] = {"status": "ready"}
 
         with _process_environment(environment):
-            installed = installer._registry_add(
-                selected_codex,
+            installed, native_hook_root, fixed_binding = _verify_isolated_plugin_and_hooks(
                 artifact,
-                runner,
-                expected_version=state["artifact"]["plugin_version"],
-            )
-            installed_descriptor = installer.validate_plugin_root(
-                installed, expected_version=state["artifact"]["plugin_version"]
-            )
-            installed_digest = installer.tree_digest(installed)
-            if installed_digest != artifact_digest:
-                raise CandidateError("isolated Codex cache differs from candidate artifact")
-            verification["isolated_registry"] = {
-                "status": "ready",
-                "codex_home": environment["CODEX_HOME"],
-                "installed_path": str(installed),
-            }
-
-            _fault_injected_installed_tree(installed, fault)
-            if fault in {
-                "hook_invalid_json",
-                "decision_null",
-                "generation_mismatch",
-                "mcp_missing",
-            }:
-                # Revalidate first so byte/generation/MCP corruption is rejected at
-                # its earliest production boundary, before any live promotion.
-                installer.validate_plugin_root(
-                    installed, expected_version=state["artifact"]["plugin_version"]
-                )
-                if installer.tree_digest(installed) != artifact_digest:
-                    raise CandidateError(f"injected {fault} was rejected")
-
-            kb_home = Path(environment["SULDE_KB_HOME"])
-            launcher = _prepare_isolated_hook_launchers(
-                installed,
-                kb_home,
-                runner,
-                platform=state["platform"],
-                environment=environment,
-            )
-            smoke = installer._smoke_installed(
-                installed,
-                kb_home,
-                codex=selected_codex,
-                expected_tree_sha256=artifact_digest,
-                runner=runner,
-                installed_descriptor=installed_descriptor,
-                installed_tree_sha256=installed_digest,
-            )
-            verification["hooks"] = {
-                "status": "ready",
-                "real_entrypoints": True,
-                "host_discovery": smoke["hook_trust"],
-            }
-            verification["preexecution_chain"] = _verify_real_preexecution_chain(
-                installed,
-                kb_home=kb_home,
+                state=state,
+                selected_codex=selected_codex,
+                artifact_digest=artifact_digest,
                 environment=environment,
                 runner=runner,
+                fault=fault,
                 externally_isolated=externally_isolated,
-                expected_artifact_generation=str(state["artifact"]["generation"]),
+                verification=verification,
             )
-            verification["mcp"] = {
-                "status": "ready",
-                "initialize": smoke["mcp_initialize"],
-            }
-
-            workspace = Path(environment["SULDE_HOME"]) / "doctor-workspace"
-            workspace.mkdir(parents=True, exist_ok=True)
-            doctor = runner(
-                [
-                    sys.executable,
-                    str(Path(environment["SULDE_HOME"]) / "bin/intent-guardian"),
-                    "doctor",
-                    "--workspace",
-                    str(workspace),
-                    "--provider",
-                    "codex",
-                ],
-                check=False,
-                timeout=60,
-            )
-            doctor_payload = _parse_json_result(doctor, label="candidate doctor")
-            verification["doctor"] = {
-                "status": "ready",
-                "exit_code": doctor.returncode,
-                "projection": doctor_payload,
-            }
-
-            fake_launchctl = slot / "isolated" / "launchctl"
-            _write_fake_launchctl(
-                fake_launchctl, fail=fault == "scheduler_failure"
-            )
-            scheduler_environment = dict(environment)
-            scheduler_environment.update(
-                {
-                    "SULDE_LAUNCHCTL": str(fake_launchctl),
-                    "SULDE_SCHEDULER_PYTHON": sys.executable,
-                    "SULDE_PLATFORM_NAME": "Darwin",
-                    "SULDE_PLUGIN_ROOT": str(installed / "runtime"),
-                }
-            )
-            scheduler = runner(
-                [
-                    "bash",
-                    str(installed / "runtime/scripts/kb/install-agents.sh"),
-                    "--dry-run",
-                    "--provider",
-                    "codex",
-                    "--runtime-root",
-                    str(installed / "runtime"),
-                ],
-                environment=scheduler_environment,
-                check=False,
-                timeout=120,
-            )
-            if scheduler.returncode != 0:
-                raise CandidateError(
-                    "candidate scheduler entrypoint failed: "
-                    + (scheduler.stderr or scheduler.stdout).strip()[-500:]
-                )
-            labels = installer._desired_scheduler_labels(installed / "runtime")
-            if any(label not in scheduler.stdout for label in labels):
-                raise CandidateError("candidate scheduler dry-run omitted managed labels")
-            verification["scheduler_entrypoint"] = {
-                "status": "ready",
-                "mode": "production-entrypoint-isolated-dry-run",
-                "managed_labels": list(labels),
-            }
-
-            verification["generation_protection"] = _verify_generation_protection(
+            workspace = _verify_isolated_doctor_and_scheduler(
                 installed,
+                slot=slot,
+                state=state,
                 environment=environment,
                 runner=runner,
-                candidate_generation=str(state["artifact"]["generation"]),
+                fault=fault,
+                verification=verification,
             )
 
-        verification["native_permission_ui"] = {
-            "status": "unobserved",
-            "exit_code": 78,
-            "reason": "isolated CLI has no attachable current-session PermissionRequest surface",
-        }
-        verification["scheduler_host"] = {
-            "status": "unobserved",
-            "exit_code": 79,
-            "reason": "candidate must not load production launchd labels before promotion",
-        }
-        after = installer.deployment_cas_snapshot(
-            installer.default_kb_home(), selected_codex
+        return _finalize_verified_candidate(
+            slot,
+            state,
+            candidate_id=candidate_id,
+            selected_codex=selected_codex,
+            artifact_digest=artifact_digest,
+            python_identity=python_identity,
+            before=before,
+            verification=verification,
+            environment=environment,
+            native_hook_root=native_hook_root,
+            fixed_binding=fixed_binding,
+            workspace=workspace,
+            trust_hooks=trust_hooks,
+            started=started,
         )
-        if after != before:
-            raise CandidateError("live generation changed during candidate verification")
-
-        help_contract = installer._codex_cli_installed_smoke(
-            Path(selected_codex), installer.run_command
-        )
-        validate_python(python_identity)
-        receipt = {
-            "schema": RECEIPT_SCHEMA,
-            "schema_version": 1,
-            "status": "verified",
-            "candidate_id": candidate_id,
-            "verified_at": _now(),
-            "source": state["source"],
-            "artifact": state["artifact"],
-            "codex": {
-                **state["codex"],
-                "help_observation_sha256": help_contract[
-                    "help_observation_sha256"
-                ],
-            },
-            "python": python_identity,
-            "live_prestate": before,
-            "live_prestate_sha256": _digest(before),
-            "verifications": verification,
-            "timings_ms": {
-                **(
-                    state.get("timings_ms")
-                    if isinstance(state.get("timings_ms"), dict)
-                    else {}
-                ),
-                "verify_total": round((time.monotonic() - started) * 1000, 3),
-            },
-        }
-        receipt = _sealed(receipt, "receipt_sha256")
-        _atomic_json(_receipt_path(slot), receipt)
-        state.update(
-            {
-                "status": "verified",
-                "updated_at": _now(),
-                "receipt_sha256": receipt["receipt_sha256"],
-                "verification_summary": verification,
-                "timings_ms": receipt["timings_ms"],
-            }
-        )
-        _write_state(slot, state)
-        return receipt
     except Exception as error:
-        after = installer.deployment_cas_snapshot(
-            installer.default_kb_home(), selected_codex
+        _record_verification_failure(
+            slot,
+            state,
+            selected_codex=selected_codex,
+            before=before,
+            fault=fault,
+            error=error,
         )
-        state.update(
-            {
-                "status": "verification_failed",
-                "updated_at": _now(),
-                "verification_error": str(error),
-                "fault_injection": fault,
-                "live_prestate": before,
-                "live_poststate": after,
-                "live_preserved": after == before,
-            }
-        )
-        _write_state(slot, state)
-        if after != before:
-            raise CandidateError(
-                f"candidate verification failed and live state drifted: {error}"
-            ) from error
-        raise CandidateError(
-            f"candidate verification failed before promotion; live state preserved: {error}"
-        ) from error
+        raise
 
 
 def promote(
@@ -1295,7 +1310,6 @@ def promote(
     candidate_id: str,
     kb_home: Path,
     codex: str | None = None,
-    _maintenance_context=None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     slot = _slot(candidate_home, candidate_id)
@@ -1307,12 +1321,6 @@ def promote(
     )
     if receipt.get("receipt_sha256") != state.get("receipt_sha256"):
         raise CandidateError("candidate state and receipt differ")
-    if _maintenance_context is not None:
-        plan = _maintenance_context.plan
-        if (str(candidate_home.resolve()) != plan["candidate_home"]
-                or candidate_id != plan["candidate_id"]
-                or receipt["receipt_sha256"] != plan["receipt_sha256"]):
-            raise CandidateError("maintenance candidate identity differs")
     selected_codex = codex or str(state["codex"]["executable"])
     artifact = Path(str(state["artifact"]["path"]))
     descriptor = installer.validate_staged_marketplace(
@@ -1323,9 +1331,6 @@ def promote(
         descriptor,
         installer.tree_digest(artifact / "plugins" / "sulde"),
     )
-    if _maintenance_context is not None:
-        _maintenance_context.check(candidate=artifact / "plugins/sulde",
-            kb_home=kb_home, codex=selected_codex, runner=installer.run_command)
     state.update(
         {
             "status": "promoting",
@@ -1343,7 +1348,6 @@ def promote(
             prepared_artifact=prepared,
             candidate_receipt=receipt,
             expected_live_state=receipt["live_prestate"],
-            **({"maintenance_context": _maintenance_context} if _maintenance_context is not None else {}),
         )
     except Exception as error:
         state.update(
@@ -1372,21 +1376,6 @@ def promote(
     )
     _write_state(slot, state)
     return result
-
-
-def maintenance_promote(context):
-    """Internal worker only; ordinary promote never constructs this context."""
-    from legacy_maintenance import MaintenanceContext, LiveHandoffContext, TrustedLiveHandoffContext, target_environment
-    if type(context) not in {MaintenanceContext, LiveHandoffContext, TrustedLiveHandoffContext}:
-        raise CandidateError("invalid maintenance execution context")
-    context.wait_for_cohort()
-    plan = context.plan
-    # The native host stays in its isolated home. Only its exact approved child
-    # targets the frozen production paths; no parent approvals/config are copied.
-    environment = target_environment(plan)
-    with _process_environment(environment):
-        return promote(candidate_home=Path(plan["candidate_home"]), candidate_id=plan["candidate_id"],
-                       kb_home=Path(plan["kb_home"]), codex=plan["codex"], _maintenance_context=context)
 
 
 def show(*, candidate_home: Path, candidate_id: str) -> dict[str, Any]:
@@ -1435,6 +1424,8 @@ def _parser() -> argparse.ArgumentParser:
         selected.add_argument("candidate_id")
         if command == "verify":
             selected.add_argument("--fault", choices=sorted(_FAULTS))
+            selected.add_argument("--trust-hooks", action="store_true",
+                                  help="seal an exact native Hook trust update for separate stable promotion")
         if command == "promote":
             selected.add_argument("--kb-home", type=Path, default=installer.default_kb_home())
     return parser
@@ -1457,6 +1448,7 @@ def main() -> int:
                 candidate_id=args.candidate_id,
                 codex=args.codex,
                 fault=args.fault,
+                trust_hooks=args.trust_hooks,
             )
         elif args.command == "promote":
             result = promote(
@@ -1476,6 +1468,14 @@ def main() -> int:
                 candidate_id=args.candidate_id,
             )
     except (CandidateError, installer.InstallError, OSError, ValueError) as error:
+        cause, seen = error, set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            for name in ("candidate_query_diagnostic", "candidate_state_failure"):
+                record = getattr(cause, name, None)
+                if record is not None:
+                    print("sulde: " + name + "=" + json.dumps(record), file=sys.stderr)
+            cause = cause.__cause__
         print(f"SULDE CODEX CANDIDATE: FAIL: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2 if not args.json else None))

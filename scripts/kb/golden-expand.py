@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -18,17 +17,22 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
 
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
-_recall_log = runpy.run_path(
-    str(Path(__file__).resolve().parents[2] / "hooks" / "lib" / "recall_log.py")
-)
-classify_recall_source = _recall_log["classify_recall_source"]
-RECALL_LOG_FILENAME = _recall_log["LOG_FILENAME"]
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
+_recall_log = _load_runtime_module("hooks/lib/recall_log.py", name="recall_log")
+classify_recall_source = _recall_log.classify_recall_source
+RECALL_LOG_FILENAME = _recall_log.LOG_FILENAME
 
 
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
 THRESHOLDS = {"mem": 0.50, "kb": 0.55}
 CATEGORIES = (
     "cross_group_blocked",
@@ -75,13 +79,6 @@ class Finding:
                 (self.category, self.recall.source, self.recall.project, self.recall.query, self.evidence)
             )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def parse_timestamp(value: Any) -> datetime | None:

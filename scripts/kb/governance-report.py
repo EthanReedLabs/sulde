@@ -17,6 +17,13 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from types import SimpleNamespace
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from sulde_paths import kb_home  # noqa: E402
 
 
 _command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
@@ -49,10 +56,7 @@ CONFIG_THRESHOLD_KEYS = {
     "governance_breach_counter_start_backfilled",
     "degradation_drop_ratio",
 }
-DECISION_TRACE = (
-    "P-01：通过(eric)已实施；P-02：通过(eric)已实施；P-03：通过(eric)已实施；"
-    "P-04：通过(eric)；P-05：通过(eric)；P-06：通过(eric)；P-07：通过(eric)"
-)
+DECISION_TRACE = "本分发不包含历史提案处置记录；结论与批准状态须以本地可核验记录为准"
 
 
 
@@ -70,13 +74,6 @@ class LLMCommandError(GovernanceError):
 
 class LLMFormatError(GovernanceError):
     """The LLM response did not satisfy the report contract."""
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def parse_timestamp(value: Any) -> datetime | None:
@@ -370,9 +367,21 @@ def collect_edges(path: Path, now: datetime, baseline: dict[str, Any] | None = N
         raise GovernanceError("coverage observation requires an aware UTC clock")
     end = now.astimezone(timezone.utc)
     start = end - timedelta(days=7)
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = [dict(row) for row in connection.execute("SELECT * FROM mem_edges ORDER BY id")]
+    config = path.parent / "storage.json"
+    target = None
+    if os.environ.get("SULDE_STORAGE_CONFIG") or config.exists() or config.is_symlink():
+        try:
+            observer = SimpleNamespace(**runpy.run_path(str(REPO_ROOT / "tools/kb-index/pg_observe.py")))
+            target = observer.target_for(path.parent)
+            rows = observer.graph_edges(path.parent) if target.backend == "postgres" else None
+        except Exception as error:
+            raise GovernanceError(f"configured graph coverage unavailable ({type(error).__name__}); no fallback") from error
+    else:
+        rows = None
+    if rows is None:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = [dict(row) for row in connection.execute("SELECT * FROM mem_edges ORDER BY id")]
     members = {}
     timestamps = []
     invalid = 0
@@ -387,7 +396,8 @@ def collect_edges(path: Path, now: datetime, baseline: dict[str, Any] | None = N
     l3 = sum(is_l3_timestamp(item) for item in timestamps)
     l2 = total - l3
     collection_source = {
-        "path": str(path.resolve()), "table": "mem_edges", "timestamp_field": "ts",
+        "path": target.database("memory") if target is not None and target.backend == "postgres" else str(path.resolve()),
+        "table": "memory.mem_edges" if target is not None and target.backend == "postgres" else "mem_edges", "timestamp_field": "ts",
         "method": "timestamp_schedule_proxy_v1",
         "classification_timezone": os.environ.get("TZ") or str(now.astimezone().tzinfo),
         "l3_local_start": "09:30:00", "l3_window_minutes": L3_WINDOW_MINUTES,
@@ -525,17 +535,131 @@ def collect_latest_report(report_dir: Path, pattern: str, label: str, field: str
     return {field: int(match.group(1)), "path": str(path)}
 
 
-def collect_policy_review(home: Path, now: datetime, *, ingest: bool = False) -> dict[str, Any]:
-    module = runpy.run_path(str(Path(__file__).with_name("guardian_policy_review.py")))
-    ingestion = module["ingest_audits"](home) if ingest else {"status": "not_requested", "recorded": 0}
-    projection = module["project"](home, now=now.isoformat())
-    projection["ingestion"] = ingestion
-    return projection
-
-
 def collect_retrospectives(home: Path, now: datetime) -> dict[str, Any]:
     module = runpy.run_path(str(Path(__file__).with_name("experience_maintenance.py")))
     return module["project_retrospectives"](home, now=now.isoformat())
+
+
+META_RATIO_WARNING_THRESHOLD = 0.70
+_META_PREFIX_RE = re.compile(r"^(?:docs|chore|ci|refactor|build|style)(?:\([^)]*\))?:", re.I)
+_TEST_PREFIX_RE = re.compile(r"^test(?:\([^)]*\))?:", re.I)
+_FEAT_PREFIX_RE = re.compile(r"^feat(?:\([^)]*\))?:", re.I)
+_BUSINESS_COMMIT_RE = re.compile(
+    r"\b(?:kb|knowledge|memory|mem[-_]|search|recall|sediment(?:ation)?|distill(?:ation)?|"
+    r"skills?|templates?|storage|pg|postgres(?:ql)?|embed(?:ding)?|graph|corpus|frontmatter|business)\b",
+    re.I,
+)
+_META_COMMIT_RE = re.compile(
+    r"\b(?:guardian|release|install(?:er|ation)?|packag(?:e|ing)|ci|hygiene|docs?|closeout|"
+    r"audit|refactor|chore|workflow|harness|canary|fixture|launcher|scheduler|bootstrap|"
+    r"worktree|governance|pre-?commit|lint|slimming|decouple|legacy|archive|retire|merge)\b",
+    re.I,
+)
+
+
+def _classify_commit_subject(subject: str) -> str:
+    text = subject.strip()
+    if _META_PREFIX_RE.match(text):
+        return "meta_governance"
+    has_business = bool(_BUSINESS_COMMIT_RE.search(text))
+    has_meta = bool(_META_COMMIT_RE.search(text))
+    if _TEST_PREFIX_RE.match(text):
+        return "business_knowledge" if (has_business and not has_meta) else "meta_governance"
+    if has_meta and not has_business:
+        return "meta_governance"
+    if has_business:
+        return "business_knowledge"
+    if has_meta:
+        return "meta_governance"
+    if _FEAT_PREFIX_RE.match(text):
+        return "business_knowledge"
+    return "meta_governance"
+
+
+def collect_commit_focus(repo_root: Path = REPO_ROOT, days: int = 30) -> dict[str, Any]:
+    """Read-only git log classifier tracking business/knowledge vs meta-governance ratio."""
+    try:
+        completed = subprocess.run(
+            ["git", "log", f"--since={days} days ago", "--format=%s"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return {
+            "available": False,
+            "days": days,
+            "total": 0,
+            "business_knowledge": 0,
+            "meta_governance": 0,
+            "meta_ratio": None,
+            "threshold": META_RATIO_WARNING_THRESHOLD,
+            "high_meta_warning": False,
+            "warning": None,
+            "error": type(error).__name__,
+        }
+    if completed.returncode != 0:
+        detail = (completed.stderr.strip() or completed.stdout.strip())[:200]
+        return {
+            "available": False,
+            "days": days,
+            "total": 0,
+            "business_knowledge": 0,
+            "meta_governance": 0,
+            "meta_ratio": None,
+            "threshold": META_RATIO_WARNING_THRESHOLD,
+            "high_meta_warning": False,
+            "warning": None,
+            "error": detail or f"git exit {completed.returncode}",
+        }
+    subjects = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    business = sum(_classify_commit_subject(s) == "business_knowledge" for s in subjects)
+    meta = len(subjects) - business
+    total = len(subjects)
+    meta_ratio = (meta / total) if total else 0.0
+    high_meta = bool(total and meta_ratio > META_RATIO_WARNING_THRESHOLD)
+    warning = (
+        f"近 {days} 天元治理提交占比 {meta_ratio:.1%}（{meta}/{total}）超过 {META_RATIO_WARNING_THRESHOLD:.0%} 警戒线，"
+        "建议评估投入配比并回归业务/知识能力建设（仅治理提示，不改变红绿灯阈值）。"
+        if high_meta
+        else None
+    )
+    return {
+        "available": True,
+        "days": days,
+        "total": total,
+        "business_knowledge": business,
+        "meta_governance": meta,
+        "meta_ratio": meta_ratio,
+        "threshold": META_RATIO_WARNING_THRESHOLD,
+        "high_meta_warning": high_meta,
+        "warning": warning,
+    }
+
+
+def commit_focus_section(snapshot: dict[str, Any]) -> str:
+    row = snapshot.get("sources", {}).get("commit_focus", {})
+    lines = ["### 近期提交聚焦（业务/知识 vs 元治理）", ""]
+    data = row.get("data") if row.get("status") == "available" and isinstance(row.get("data"), dict) else None
+    if not data or not data.get("available"):
+        lines.append("git 历史不可用；跳过元治理占比统计，不改变既有红绿灯阈值。")
+        lines.append("")
+        return "\n".join(lines)
+    ratio = data.get("meta_ratio")
+    ratio_str = f"{ratio:.1%}" if isinstance(ratio, (int, float)) else "n/a"
+    lines.append(
+        f"- 统计窗口：近 {data.get('days', 30)} 天，共 {data.get('total', 0)} 次提交"
+        f"（业务/知识 {data.get('business_knowledge', 0)}，元治理 {data.get('meta_governance', 0)}，"
+        f"元治理占比 {ratio_str}）。"
+    )
+    if data.get("high_meta_warning") and data.get("warning"):
+        lines.append(f"- ⚠️ {data['warning']}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def retrospective_section(snapshot: dict[str, Any]) -> str:
@@ -549,30 +673,9 @@ def retrospective_section(snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def policy_review_section(snapshot: dict[str, Any]) -> str:
-    source_row = snapshot.get("sources", {}).get("guardian_policy_review", {})
-    lines = ["### Guardian 规则争议复核", "", "仅形成独立人工评审候选；不授予执行权限、不修改生产规则，unknown 效果保持 unknown。"]
-    if source_row.get("status") != "available":
-        return "\n".join([*lines, "", "争议反馈源 unavailable；不得推断为无争议。", ""])
-    data = source_row["data"]
-    lines.extend(["", f"观察时间：{data['observed_at']}；滚动窗口：{data['window_days']} 天。"])
-    if data.get("ingestion", {}).get("status") == "degraded":
-        lines.append("自动登记 degraded：存在未消费或损坏审计源；本窗口候选不代表完整拒绝历史。")
-    if data.get("ingestion", {}).get("discovery_complete") is False:
-        lines.append("目录发现未完成（discovery_complete=false）：仅覆盖已发现源；未发现日志尚未纳入，不宣称全量覆盖。")
-    for row in data["weekly_candidates"]:
-        lines.append(f"- {row['rule_id']}@{row['rule_version']} / {row['reason_code']}：{row['disposition']}；复发 {row['recurrence']}；建议 {row['suggested_disposition']}；指纹 `{row['fingerprint']}`。")
-    if not data["weekly_candidates"]:
-        lines.append("本窗口无已登记争议；不代表生产拒绝均正确。")
-    # Deterministic, replayable evidence projection survives optional LLM failure.
-    lines.extend(["", "```json", json.dumps(data, ensure_ascii=False, sort_keys=True), "```", ""])
-    return "\n".join(lines)
-
-
-def collectors(home: Path, now: datetime, *, ingest_policy_feedback: bool = False) -> dict[str, Callable[[], Any]]:
+def collectors(home: Path, now: datetime) -> dict[str, Callable[[], Any]]:
     return {
             "agent_retrospectives": (lambda: collect_retrospectives(home, now)),
-            "guardian_policy_review": (lambda: collect_policy_review(home, now, ingest=ingest_policy_feedback)),
             "status": (lambda: collect_status(home)),
             "fleet": collect_fleet,
             "kb_golden": collect_kb_golden,
@@ -596,14 +699,15 @@ def collectors(home: Path, now: datetime, *, ingest_policy_feedback: bool = Fals
             "mem_edges": (lambda: collect_edges(home / "memory.db", now, coverage_baseline(home))),
             "sync_export": (lambda: collect_export_age(home / "mem-sync-state.json", now)),
             "previous_report": (lambda: collect_previous(home)),
+            "commit_focus": (lambda: collect_commit_focus(REPO_ROOT)),
     }
 
 
-def collect(home: Path | None = None, now: datetime | None = None, *, ingest_policy_feedback: bool = False) -> dict[str, Any]:
+def collect(home: Path | None = None, now: datetime | None = None) -> dict[str, Any]:
     home = home or kb_home()
     now = now or datetime.now().astimezone()
     return {"collected_at": now.isoformat(), "kb_home": str(home),
-            "sources": {name: source(call, name=name, collected_at=now.isoformat()) for name, call in collectors(home, now, ingest_policy_feedback=ingest_policy_feedback).items()}}
+            "sources": {name: source(call, name=name, collected_at=now.isoformat()) for name, call in collectors(home, now).items()}}
 
 
 def load_thresholds(path: Path = THRESHOLDS_PATH) -> dict[str, dict[str, Any]]:
@@ -1092,7 +1196,7 @@ def build_prompt(snapshot: dict[str, Any], lights: list[dict[str, Any]], retry: 
 红绿灯表必须是 Markdown 表格；行动建议必须按优先级排序，并给出可执行建议。缺源计数自 {streak_counting_since(lights)} 起算；升级暂缓:计数起点待人工回填。贴边、缺源、已破三类计数器的起点/回填状态/双值，未回填时的 ×N⁺ 下界，趋势“未见退化”及幅度，null/0 诊断、自证冲突、未比对清单与趋势永久失明均是机器事实，应明确解释。
 红队职责条款：必须提出≥1 条对现行阈值/规则/机制本身的质疑，不许全盘认可；质疑不得擅自改阈值，只能形成待审提案。
 请继续评估贴边告警、缺源诊断/连续升级、相对退化检测这三项机制本身是否有效、有无盲区。
-新增治理闭环指标 golden_candidates_pending、graph_audit_unsupported、kb_aging_stale、kb_dedup_clusters、event_contract_violations、interventions_open、effect_blocking、intervention_invalid_stores 必须逐项解释状态与处置优先级；缺源只能标 unavailable，不得推断为 0。外部操作无法证明时必须保持 unknown 并转人工，不得建议盲重试。
+新增治理闭环指标 golden_candidates_pending、graph_audit_unsupported、kb_aging_stale、kb_dedup_clusters、event_contract_violations 必须逐项解释状态与处置优先级；缺源只能标 unavailable，不得推断为 0。
 请专门红队评估本轮 P-12 至 P-17 机制是否真正封闭判定边界、诚实声明计数起点、可读展示趋势幅度、区分 null/0 并完整自证；同时继续评估持续贴边与决策留痕的盲区。
 
 指标紧凑摘要（每行：名称 | 值 | 阈值 | 灯色 | 余量 | 诊断 | 趋势）：
@@ -1414,7 +1518,7 @@ def main() -> int:
     home = kb_home()
     try:
         thresholds = load_thresholds()
-        snapshot = collect(home, ingest_policy_feedback=not (args.dry_run or args.collect_only))
+        snapshot = collect(home)
         lights = prepare_lights(snapshot, thresholds, home)
     except (GovernanceError, OSError, UnicodeError, json.JSONDecodeError) as error:
         print(f"ERROR governance-report: {error}", file=sys.stderr)
@@ -1442,7 +1546,9 @@ def main() -> int:
     else:
         mode = "RESULT"
 
-    report = report.rstrip() + "\n\n" + policy_review_section(snapshot) + "\n" + retrospective_section(snapshot)
+    report = report.rstrip() + "\n\n" + retrospective_section(snapshot)
+    if "commit_focus" in snapshot.get("sources", {}):
+        report = report.rstrip() + "\n\n" + commit_focus_section(snapshot)
     if args.dry_run:
         print(report, end="")
         return 0

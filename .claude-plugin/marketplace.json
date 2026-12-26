@@ -1,15 +1,15 @@
 {
   "name": "sulde",
-  "description": "Sulde dual-host engineering knowledge, memory and constrained autonomy.",
+  "description": "Sulde host-independent, protocol-driven Agent Harness: knowledge, memory, orchestration and verification.",
   "owner": {
-    "name": "eric.gao.tech",
-    "email": "eric.gao.tech@gmail.com"
+    "name": "EthanReedLabs",
+    "email": "noreply@example.com"
   },
   "plugins": [
     {
       "name": "sulde-cc",
       "source": "./",
-      "description": "Sulde — Claude Code / Codex dual-host engineering life system with shared knowledge, memory and constrained autonomy."
+      "description": "Claude Code adapter for the Sulde Agent Harness, with shared knowledge, memory and capability-scoped execution."
     }
   ]
 }

@@ -103,7 +103,7 @@ class LifeHealthClosureTests(unittest.TestCase):
         script.write_text("VALUE = 42\n")
         regression = repo / "verify.py"
         regression.write_text("import hook\nassert hook.VALUE == 42\n")
-        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fix fixture"]):
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "fix fixture"]):
             result = self.command(["git", "-C", str(repo), *args])
             self.assertEqual(result.returncode, 0, result.stderr)
         commit = self.command(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
@@ -191,6 +191,17 @@ class LifeHealthClosureTests(unittest.TestCase):
         missing = governance.source(lambda: (_ for _ in ()).throw(OSError("PRIVATE_PATH")), name="missing")
         self.assertNotIn("PRIVATE_PATH", json.dumps(missing))
         self.assertNotIn("data", missing)
+
+    def test_domains_degrades_explicitly_when_hook_observer_missing(self):
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with mock.patch.object(life_health, "observer", side_effect=FileNotFoundError("missing observer")), redirect_stderr(err):
+            result = life_health.domains(self.home, {"scheduler_readiness": {"status": "degraded"}})
+        self.assertEqual(result["hooks"]["status"], "unavailable")
+        self.assertEqual(result["hooks"]["reason"], "hook_observer_module_missing")
+        self.assertIn("hook_observer_module_unavailable", result["hooks"]["blind_spots"])
+        self.assertIn("hook observer unavailable", err.getvalue())
 
 
 if __name__ == "__main__":

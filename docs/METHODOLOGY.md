@@ -2,11 +2,11 @@
 
 > The reasoning behind Sulde's structure. Read once before adopting the framework; revisit when you are tempted to bypass a layer.
 >
-> **v0.2.0 scope note**: v0.2.0 narrows the framework's officially-supported scope to **mobile multi-end projects** (Android / iOS / Flutter / HarmonyOS NEXT). The 7-layer pyramid below is stack-neutral; the v0.2.0 templates / hooks / examples assume mobile. Non-mobile users should stay on v0.1.x or wait for v0.3+.
+> **Current scope**: Sulde is a host-independent, protocol-driven Agent Harness. Mobile templates and the original Claude Code examples below describe its origins, not its product boundary. CLI/MCP tool access and fully managed Agent execution have different capability requirements; see the [cross-host adapter contract](dual-runtime-contract.md). Existing examples are not evidence that an unimplemented adapter has passed acceptance.
 
 ---
 
-## Why mobile-first
+## Origins: why the first templates were mobile-first
 
 Three observations from the original multi-end project that birthed sulde-cc:
 
@@ -14,13 +14,13 @@ Three observations from the original multi-end project that birthed sulde-cc:
 - **Mobile frontends are well-isolated** — each frontend lives in its own directory with its own build system, so the per-frontend workspace layer (L2) maps cleanly to existing project structure without invention.
 - **Mobile design-truth tooling is mature** — Pencil / Figma / Sketch all have MCPs, making the design-truth layer (L4) implementable today rather than aspirational.
 
-For web/backend/N-end projects the 7-layer pyramid still applies, but the templates and per-stack defaults that ship in v0.2.0 are mobile-specific. The pyramid translates; the boilerplate does not.
+For web/backend/N-end projects the 7-layer pyramid also applies. Mobile-specific templates and per-stack defaults must be adapted to the actual project; they do not require non-mobile users to stay on an old release.
 
 ---
 
 ## The problem
 
-A single Claude Code session handling a multi-end project (web + mobile, frontend + backend, iOS + Android + HarmonyOS) fails in predictable ways:
+A single Agent session handling a multi-end project (web + mobile, frontend + backend, iOS + Android + HarmonyOS) can fail in predictable ways:
 
 - The context window fills with file content from every end at once
 - The session loses track of who-changed-what after a few `/clear` cycles
@@ -35,7 +35,7 @@ The instinctive response — "I'll just use a bigger model" or "I'll be more car
 Split one big session into **roles**, give each role a **scope**, and let **artifacts** (not session memory) carry information between them:
 
 - **One coordinator session** at the project root. Owns design truth, dispatches work, audits handoffs.
-- **N Dev sessions**, one per frontend. Each runs inside its own subdirectory. Each only touches its own files.
+- **N Dev sessions**, partitioned by the task's declared scope. A scope may cover a frontend, a backend or an explicitly coordinated change across both; each session respects those declared boundaries.
 - **Task-mds** carry work intent from coordinator → Dev.
 - **Handoffs** carry work results from Dev → coordinator.
 - **ADRs** carry pattern memory across all sessions and across time.
@@ -60,7 +60,7 @@ The layers stack from "things that change rarely" at the bottom to "things that 
 ├─────────────────────────────────────────────────┤
 │  L3  Project documentation hub                  │
 ├─────────────────────────────────────────────────┤
-│  L2  Per-frontend workspace                     │
+│  L2  Task-scoped workspace                      │
 ├─────────────────────────────────────────────────┤
 │  L1  Project meta (roles, config, identities)   │  → rare
 └─────────────────────────────────────────────────┘
@@ -69,7 +69,7 @@ The layers stack from "things that change rarely" at the bottom to "things that 
 ### L1 — Project meta
 
 The smallest, slowest-changing layer. Declares **what the project is** for Sulde's purposes:
-- Which directories are frontends?
+- Which directories and components belong to each declared task scope?
 - Who is the coordinator? Who plays each Dev role?
 - Which design tool / MCP provides truth?
 - What identities are used for commits?
@@ -78,9 +78,9 @@ Lives in `.sulde-config.yaml` at project root. Read by the plugin's hook on ever
 
 **When this layer is broken**: the hook cannot tell `coordinator` from `dev`, sessions trigger the wrong skills, the wrong author name lands on commits.
 
-### L2 — Per-frontend workspace
+### L2 — Task-scoped workspace
 
-Each Dev session needs a dedicated subdirectory with `.ai-workspace/` for tasks, handoffs, resume notes, baselines. The directory's `CLAUDE.md` declares the stack, the identity, the read-on-start contract.
+Organize each Dev workspace around its declared task scope and isolate concurrent work where needed. A scope can span frontend and backend components. In the original Claude Code templates, a frontend subdirectory with `.ai-workspace/` stores tasks, handoffs, resume notes and baselines, while `CLAUDE.md` supplies host instructions; these are template examples, not universal directory or host requirements. Other adapters use their own supported instruction and artifact conventions.
 
 **When this layer is broken**: Devs touch each other's files, handoffs from one frontend leak into another's workflow, commit identities mix.
 
@@ -121,7 +121,7 @@ Two artifact types:
 - **ADRs**: pattern memory. "We hit this. Here's why. Here's how to prevent recurrence."
 - **session-resume docs**: continuity memory. "I was in the middle of X; here's where to pick up."
 
-ADRs live in `<docs-hub>/ADR/`. session-resume lives in each frontend's `.ai-workspace/session-resume/`.
+In the original file-based templates, ADRs live in `<docs-hub>/ADR/` and session-resume notes in the task workspace's `.ai-workspace/session-resume/`. Sulde's current knowledge and memory stores have their own authoritative data contracts; these example files do not replace them.
 
 **When this layer is broken**: the same anti-pattern recurs every quarter; sessions can never run longer than the context window allows.
 
@@ -133,13 +133,13 @@ Three principles support the structure:
 
 ### 1. Artifacts over session memory
 
-Anything important must exist as a file, not as session state. Sessions die; files persist. If a fact only lives in this conversation's context, it is one `/clear` away from oblivion.
+Important task facts need durable artifacts, not session context alone. Depending on the data contract, the authority can be a versioned task/report file or database record. A package file or temporary index is not a substitute for the formal knowledge database. If a fact only lives in this conversation's context, clearing that context can lose it.
 
 Concretely: the coordinator's todo list is a file (`coordinator-todos.md`), not the Claude task tool. The Dev's session checkpoint is a file (`session-resume/...`), not what's in context. The pattern memory is a file (`ADR/...`), not "I remember this came up before."
 
 ### 2. Roles enforce scope
 
-A coordinator session does not touch frontend source files. A Dev session does not touch the design truth. This is not bureaucratic discipline — it is **how each role's tools and skills are configured**. The coordinator's working directory is the project root; the Dev's is a single frontend subdirectory. Cross-role work must travel via task-md or handoff.
+Roles respect explicit task boundaries, not assumptions derived from the current directory or host brand. The original template places a coordinator at the project root and Dev sessions in frontend subdirectories; that layout is one example. A frontend/backend change may share one declared scope, and a coordinator may implement work when its task permits it. Scope changes and handoffs must remain explicit and auditable; they do not silently transfer another session's authority.
 
 The benefit: when something goes wrong, the audit question "who did this and why" has a clear answer.
 
@@ -168,7 +168,7 @@ The cost of running the full framework is overhead. The cost of not running it o
 - [`docs/GETTING_STARTED.md`](GETTING_STARTED.md) — concrete 5-minute setup walkthrough
 - [`template/_project/docs-hub/ADR/0000-example.md`](../template/_project/docs-hub/ADR/0000-example.md) — example ADR demonstrating the format (mobile-generic examples in `0001`-`0003`)
 - The five Sulde skills' `SKILL.md` files — `coordinator/writing-task-md`, `coordinator/configure-sulde`, `coordinator/multi-source-review`, `dev/assign`, `dev/handoff` — read these to understand the day-to-day workflow contracts
-- [`docs/V0.2.0-DESIGN-v2.md`](V0.2.0-DESIGN-v2.md) — the v0.2.0 design spec (hook protocol details, grace-period mechanics, schema schema)
+- [`docs/dual-runtime-contract.md`](dual-runtime-contract.md) — the v0.2.0 design spec (hook protocol details, grace-period mechanics, schema schema)
 - [`CHANGELOG.md`](../CHANGELOG.md) — v0.2.0 breaking-change list + migration notes
 
 ## Cross-OS notes

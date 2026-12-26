@@ -12,21 +12,20 @@ import sys
 from pathlib import Path
 from typing import Pattern
 
+sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KNOWLEDGE_ROOT = REPO_ROOT / "knowledge"
 SECRET_SCANNER = Path(__file__).with_name("mem-secret-scan.py")
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
 
 class DenyLintError(RuntimeError):
     """Invalid invocation or local configuration (exit 2)."""
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def load_secret_patterns() -> tuple[tuple[str, Pattern[str]], ...]:

@@ -6,9 +6,16 @@
       "owner": "CodexPluginInstallFixture",
       "name": "prepare_artifact",
       "before_sha256": "00ee42ebfbab36b3aec2e06342ac16f2e8fa39e551d275a535bb248443b51ca1",
-      "after_sha256": "d4db3611b2ecc7d2f670ba0e133793efa86a3423522a8e8e05664785dda37b04",
-      "commit": "0caeef44c1eb11327cf39c0149e696e484196123",
-      "reason": "Explicit legacy transport for historical installer fixtures; stable-entry suite opts into stable-v1. No production bypass."
+      "after_sha256": "267822bf785e7c51188e42d7b36b4b817efd3f526ba0c99f622c602e012b163c",
+      "commit": "093e9113a631e0b7b6596aa15a9e2cd3e041ff16",
+      "reason": "Register the existing fixed-Hook split fixture transition: historical single-plugin fake host explicitly converts the staged stable package to bundled layout; real native tests own fixed-package registration. Original extraction snapshot and skip conditions retained.",
+      "previous_transitions": [
+        {
+          "after_sha256": "d4db3611b2ecc7d2f670ba0e133793efa86a3423522a8e8e05664785dda37b04",
+          "commit": "0caeef44c1eb11327cf39c0149e696e484196123",
+          "reason": "Explicit legacy transport for historical installer fixtures; stable-entry suite opts into stable-v1. No production bypass."
+        }
+      ]
     },
     {
       "kind": "method",
@@ -18,6 +25,498 @@
       "after_sha256": "72ddb2e4d496d37c064f589f30ef3d661a0ea553f71f962fc5f17bbe8f32abb1",
       "commit": "0adcbc4",
       "reason": "Supply explicit protocol documents in both receipt-routing artifact fixtures; keep real migration gate unchanged."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_atomically_verifies_scheduler_generation_before_return",
+      "before_sha256": "3c42bd653cc84f932c9762ab03ccbcaf819faa98fe5ee427a0ebe1072297a892",
+      "after_sha256": "f3a3d92dd6f92d6ef8100cc6e06472970e7e65014f964c302ead21736e41ec57",
+      "commit": "1c0f422a6a822b8d946b0a60e9eedbfd4b145d33",
+      "reason": "Synthetic smoke is observed as synthetic_only while actual live delivery remains live_unverified. Preserve healthy launcher/scheduler generation, native permission unchanged, UI unconfirmed, and static-catalog-only restart assertions.",
+      "previous_transitions": [
+        {
+          "after_sha256": "2a379e6306be2cabbf34d7e51f46ef531bede5bd290ebc3951608d177de837a5",
+          "commit": "c2a9a360e8cf8b62f73d9046b203f5f0daab3ea8",
+          "reason": "Advisory-only installer smoke: native permissions unchanged, risk advice present, synthetic UI remains unconfirmed; preserve rejection of forged control output."
+        },
+        {
+          "after_sha256": "45da9c83bed5a1ebdc189b0237084b3f27ad2218beb82a3a9e0d9168bd3558ca",
+          "commit": "88943822d69420f0ca133c81acc2c146b36d24d5",
+          "reason": "Existing transition distinguishes static Skill catalog refresh from unobserved natural Hook callbacks; no restart or native authority inferred from missing observations."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installed_mcp_denial_requires_evaluated_readable_scope",
+      "before_sha256": "49bf5892f75ec26ee75936be0fb532e0b733f2ecedebfc85c3304ec87c22628e",
+      "after_sha256": "fb9315e583ce5718e6e8441a12bdcc3ddc72b26457f762db482848e2c7cc2d88",
+      "commit": "c2a9a360e8cf8b62f73d9046b203f5f0daab3ea8",
+      "reason": "Advisory-only installer smoke: native permissions unchanged, risk advice present, synthetic UI remains unconfirmed; preserve rejection of forged control output.",
+      "new_name": "test_installed_mcp_advice_requires_context_without_control_fields"
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_promoted_smoke_delegates_workspace_creation_to_boundary",
+      "before_sha256": "9d3ba8db133300fd241caa19d033547ba9613a9c37d5dd6b72c3165f17a8af48",
+      "after_sha256": "89150a1cc642f31fb01186533026483e1eda12ccefe7552a4a46e89fb41300c9",
+      "commit": "12dbf7798473ee0236345e8742dc2cad3adf244d",
+      "reason": "Register the existing native plugin/installed query transition: only the expected inventory command changed in this test. Old dev and current candidate reproduce the same omitted AST history; all workspace ownership and output assertions remain unchanged.",
+      "previous_transitions": [
+        {
+          "after_sha256": "eb5fca0924f08189a3b8b3219482caf6135c8a85bb2868421557076c923f69a1",
+          "commit": "c2a9a360e8cf8b62f73d9046b203f5f0daab3ea8",
+          "reason": "Advisory-only installer smoke: native permissions unchanged, risk advice present, synthetic UI remains unconfirmed; preserve rejection of forged control output."
+        },
+        {
+          "after_sha256": "d8fc256592283ecdc5ce8882060266b9649b34586b75886d0fd07d43e88ceb9a",
+          "commit": "1795bb6e88e15aaa4fa18565096b87025c123f0f",
+          "reason": "Installed-only JSON inventory in commit 1795bb6; preserve paths-with-spaces and promoted workspace ownership assertions while avoiding the available remote catalog. Register the omitted historical transition; test bodies unchanged in this task."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "ee02d1b3b27ef008e8e926cb4ceffed60c1d542903b182996f9cd79ba798b928",
+      "after_sha256": "2e165a6d4b0f2f2d348dbb15230d29f3febe37efc2de0a2badf4116e4f6630d9",
+      "commit": "5b9107180764d89b20522986f47e9e33b2c6d671",
+      "reason": "Exact CLI 0.163.0 compatibility: real help/schema comparison, PTY/pipe and staged native Hook/executor passed; keep all prior negatives and add exact 0.162.1 and future-patch 0.163.1 rejection. No assertion removed.",
+      "previous_transitions": [
+        {
+          "after_sha256": "49418729cacb63124347cb070a74818aed39c93a1c229de2328afbf26297ab17",
+          "commit": "3a58f89ec3d022fefea8f419825271b76023e99e",
+          "reason": "Audited native protocol moved from exact Codex 0.160.0 to 0.161.0; keep adjacent-version and malformed-identity negative controls."
+        },
+        {
+          "after_sha256": "fa754c9b9401e2fda6f02cbfe287721a265f90b4934b44bcf746118ad407fd5d",
+          "commit": "8ee02dee7b3030628d323fa5bc8ace1b25401964",
+          "reason": "Exact audited CLI 0.162.1 after real help, PTY/pipe, staged-runtime and native boundary checks; retain prior-version and malformed-identity negatives, add 0.161.0 and future-patch 0.162.2 rejection. No assertion removed."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "92bfd89097284c6933039ef4f54047f0e8cdbb1a92e7986792cf70ab72301c54",
+      "after_sha256": "5b032271513c76fdd38c52e14bdc3f9eb88665b2985576fd60f7925407db1be0",
+      "commit": "5b9107180764d89b20522986f47e9e33b2c6d671",
+      "reason": "Exact CLI 0.163.0 compatibility: real help/schema comparison, PTY/pipe and staged native Hook/executor passed; keep all prior negatives and add exact 0.162.1 and future-patch 0.163.1 rejection. No assertion removed.",
+      "previous_transitions": [
+        {
+          "after_sha256": "08651ecf8ccbcaf01b7568d5f15a3e2eda3b480800e4b5b9935bcf59ace035fe",
+          "commit": "3a58f89ec3d022fefea8f419825271b76023e99e",
+          "reason": "Audited native protocol moved from exact Codex 0.160.0 to 0.161.0; keep adjacent-version and malformed-identity negative controls."
+        },
+        {
+          "after_sha256": "526dfa7c61f36c692e9dc1f982bc222bb4ea14a7e78e3b2343a80b1cb1f69fa3",
+          "commit": "8ee02dee7b3030628d323fa5bc8ace1b25401964",
+          "reason": "Exact audited CLI 0.162.1 after real help, PTY/pipe, staged-runtime and native boundary checks; retain prior-version and malformed-identity negatives, add 0.161.0 and future-patch 0.162.2 rejection. No assertion removed."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "098cb1a237ec791135fbf142367091df143685b6b29dfc373c71d10355e777b7",
+      "after_sha256": "0c45548cc45ff4e99f2ee51f86eae105cfe7be1e793b1912d37d86585b9c6610",
+      "commit": "88943822d69420f0ca133c81acc2c146b36d24d5",
+      "reason": "Register the existing shared session-refresh diagnostic assertions: retain trust/legacy migration behavior while separating static Skill catalog refresh from unobserved Hook callbacks. The test body is unchanged in the follow-up task.",
+      "previous_transitions": [
+        {
+          "after_sha256": "54df8576def4a6ee70a2c69d54117ff42b9bad9cc197b6f2d969349e4ec9daa7",
+          "commit": "3a58f89ec3d022fefea8f419825271b76023e99e",
+          "reason": "Audited native protocol moved from exact Codex 0.160.0 to 0.161.0; keep adjacent-version and malformed-identity negative controls."
+        },
+        {
+          "after_sha256": "9d60f925275e4c4b4367a90ee39b6b1b8e05a2d22f8d61cd206df4dfcfeb9bd0",
+          "commit": "8ee02dee7b3030628d323fa5bc8ace1b25401964",
+          "reason": "Exact audited CLI 0.162.1 after real help, PTY/pipe, staged-runtime and native boundary checks; retain prior-version and malformed-identity negatives, add 0.161.0 and future-patch 0.162.2 rejection. No assertion removed."
+        },
+        {
+          "after_sha256": "d09332f57002c11103e57b457de64cc8446ba8ae4400c320466b9397553a8761",
+          "commit": "5b9107180764d89b20522986f47e9e33b2c6d671",
+          "reason": "Exact CLI 0.163.0 compatibility: real help/schema comparison, PTY/pipe and staged native Hook/executor passed; keep all prior negatives and add exact 0.162.1 and future-patch 0.163.1 rejection. No assertion removed."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "048c4d8528dab0162f2ac84c606d74d4749a1cfeba631f6f5fc9ed2d34f27d61",
+      "after_sha256": "313a6f8e5ae977ce7c0f120a424898138517de14f28cdbe81253978300a7d12b",
+      "commit": "5b9107180764d89b20522986f47e9e33b2c6d671",
+      "reason": "Exact CLI 0.163.0 compatibility: real help/schema comparison, PTY/pipe and staged native Hook/executor passed; keep all prior negatives and add exact 0.162.1 and future-patch 0.163.1 rejection. No assertion removed.",
+      "previous_transitions": [
+        {
+          "after_sha256": "31a7f5f418ba41e42804350380c81e996ec606ec089d23023f3776b7b2e26a6d",
+          "commit": "3a58f89ec3d022fefea8f419825271b76023e99e",
+          "reason": "Audited native protocol moved from exact Codex 0.160.0 to 0.161.0; keep adjacent-version and malformed-identity negative controls."
+        },
+        {
+          "after_sha256": "112dc60f79be55cfebe31adf55c0b842ca29c8b0045278eb976f734f8c9c5108",
+          "commit": "8ee02dee7b3030628d323fa5bc8ace1b25401964",
+          "reason": "Exact audited CLI 0.162.1 after real help, PTY/pipe, staged-runtime and native boundary checks; retain prior-version and malformed-identity negatives, add 0.161.0 and future-patch 0.162.2 rejection. No assertion removed."
+        }
+      ]
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_marketplace_parser_preserves_paths_with_spaces",
+      "before_sha256": "7d42e328afb63a3a136127995015d7b04a5eab41e1f4f8c3070d56e97295821d",
+      "after_sha256": "c7bcd68011b4f5085976146b069df3f960a58e2ce82c13cd1a0f354e9bbcb4ef",
+      "commit": "1795bb6e88e15aaa4fa18565096b87025c123f0f",
+      "reason": "Installed-only JSON inventory in commit 1795bb6; preserve paths-with-spaces and promoted workspace ownership assertions while avoiding the available remote catalog. Register the omitted historical transition; test bodies unchanged in this task."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_rebinds_every_preexisting_legacy_cache",
+      "before_sha256": "33006e2b1a178b2ab07764e2d809b47e2a2fe0048dea60b66656e547939add6a",
+      "after_sha256": "25a816e921d8283033fc3e410abc02595bb221466ee8dc96675f467c05cd4912",
+      "commit": "88943822d69420f0ca133c81acc2c146b36d24d5",
+      "reason": "Register the existing shared session-refresh diagnostic assertions: retain trust/legacy migration behavior while separating static Skill catalog refresh from unobserved Hook callbacks. The test body is unchanged in the follow-up task."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "0c45548cc45ff4e99f2ee51f86eae105cfe7be1e793b1912d37d86585b9c6610",
+      "after_sha256": "7b202b93bdbf5f050be3ab56a8362cc8f79eacdf5fe83adec847e4edf55eb824",
+      "commit": "b0d71179dc01c417cfffea9e08dfcbc9ae3bbae0",
+      "reason": "Audited Codex 0.164 protocol and actual staged authority passed. Advance exact version assertions, retain older-version and malformed-identity negatives, and add exact 0.163.0 and future 0.164.1 rejection. Previous transitions remain unchanged."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "5b032271513c76fdd38c52e14bdc3f9eb88665b2985576fd60f7925407db1be0",
+      "after_sha256": "bfe8f24aec42989a038a5cfccce35929a1a307618330d491333ec7d950157135",
+      "commit": "b0d71179dc01c417cfffea9e08dfcbc9ae3bbae0",
+      "reason": "Audited Codex 0.164 protocol and actual staged authority passed. Advance exact version assertions, retain older-version and malformed-identity negatives, and add exact 0.163.0 and future 0.164.1 rejection. Previous transitions remain unchanged."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "2e165a6d4b0f2f2d348dbb15230d29f3febe37efc2de0a2badf4116e4f6630d9",
+      "after_sha256": "425841c53b334106a4c377d44c091e9c0922d80c4c5cc52203dc24caeeb63479",
+      "commit": "b0d71179dc01c417cfffea9e08dfcbc9ae3bbae0",
+      "reason": "Audited Codex 0.164 protocol and actual staged authority passed. Advance exact version assertions, retain older-version and malformed-identity negatives, and add exact 0.163.0 and future 0.164.1 rejection. Previous transitions remain unchanged."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "313a6f8e5ae977ce7c0f120a424898138517de14f28cdbe81253978300a7d12b",
+      "after_sha256": "9791cdbbcdf20f27db30dcec5ede183fdf701f6151a5647b97a03da51aa8f4b1",
+      "commit": "b0d71179dc01c417cfffea9e08dfcbc9ae3bbae0",
+      "reason": "Audited Codex 0.164 protocol and actual staged authority passed. Advance exact version assertions, retain older-version and malformed-identity negatives, and add exact 0.163.0 and future 0.164.1 rejection. Previous transitions remain unchanged."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_failed_install_restores_marketplace_without_inventing_plugin",
+      "before_sha256": "6782feabdc86a8506abdc305d648b849e9d5aa9c456b3734a9e9b4000a65a647",
+      "after_sha256": "a4e60a1806725f9691409cad3becc049c6ef7b65fbf8594c0d3de4ee5424960a",
+      "commit": "7762db4f7a108c72026c00a8c1d38ae4e18be7c7",
+      "reason": "F2 reads current native inventory after cache snapshot recovery, preserving None, physical cache absence, unrelated extension bytes and two no-replay recovery checks."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "7b202b93bdbf5f050be3ab56a8362cc8f79eacdf5fe83adec847e4edf55eb824",
+      "after_sha256": "b06d55b1b46af9a5919539feb2d1346ba5e4a23de682d561d770e12bf361e17e",
+      "commit": "33c6a01f81c8e4be153498436b1ca3ab3e32cf9d",
+      "reason": "Register the already-reviewed 0.166 fixture authority and negative-version assertions from this commit; preserve the original extraction snapshot."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "bfe8f24aec42989a038a5cfccce35929a1a307618330d491333ec7d950157135",
+      "after_sha256": "5767d904c5da2add6f0fca07f80c9863fd44ed255e4e42ca4aac146bc093c467",
+      "commit": "33c6a01f81c8e4be153498436b1ca3ab3e32cf9d",
+      "reason": "Register the already-reviewed 0.166 fixture authority and negative-version assertions from this commit; preserve the original extraction snapshot."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "425841c53b334106a4c377d44c091e9c0922d80c4c5cc52203dc24caeeb63479",
+      "after_sha256": "f660a6a6fd49b8e9d4b4f68398ecf16226c1756174d0ee244c3709b13dbe0170",
+      "commit": "33c6a01f81c8e4be153498436b1ca3ab3e32cf9d",
+      "reason": "Register the already-reviewed 0.166 fixture authority and negative-version assertions from this commit; preserve the original extraction snapshot."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "9791cdbbcdf20f27db30dcec5ede183fdf701f6151a5647b97a03da51aa8f4b1",
+      "after_sha256": "f2574d1561d445c3e21bf08fd35322bba008957fda7bbb0e0858a112aa964a24",
+      "commit": "33c6a01f81c8e4be153498436b1ca3ab3e32cf9d",
+      "reason": "Register the already-reviewed 0.166 fixture authority and negative-version assertions from this commit; preserve the original extraction snapshot."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "f660a6a6fd49b8e9d4b4f68398ecf16226c1756174d0ee244c3709b13dbe0170",
+      "after_sha256": "1cdeee7adade4df352c8e4fe9b67e6eec3fd0672d2d052c34c8d83532b6d251e",
+      "commit": "cb000c70ce4c985da3abed23d571b1f4e6a12128",
+      "reason": "Audited 0.167.1 target after real CLI help/PTY/installed-runtime authority and native unified-exec rollout checks; only exact version expectations change, original frozen snapshot/skip conditions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "5767d904c5da2add6f0fca07f80c9863fd44ed255e4e42ca4aac146bc093c467",
+      "after_sha256": "279da5f8e5ab6a04c584dafe1eb750dea41a2ce0b0ba2d08e25eeba317474940",
+      "commit": "cb000c70ce4c985da3abed23d571b1f4e6a12128",
+      "reason": "Audited 0.167.1 target after real CLI help/PTY/installed-runtime authority and native unified-exec rollout checks; only exact version expectations change, original frozen snapshot/skip conditions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "b06d55b1b46af9a5919539feb2d1346ba5e4a23de682d561d770e12bf361e17e",
+      "after_sha256": "f6a7a8208b0bc72727b06eaae6ea91b2dfdd695579fbff7fa4847d28f6dfac48",
+      "commit": "cb000c70ce4c985da3abed23d571b1f4e6a12128",
+      "reason": "Audited 0.167.1 target after real CLI help/PTY/installed-runtime authority and native unified-exec rollout checks; only exact version expectations change, original frozen snapshot/skip conditions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "f2574d1561d445c3e21bf08fd35322bba008957fda7bbb0e0858a112aa964a24",
+      "after_sha256": "73bffa64ae09ab787e04ae7ed5809b16752ee895eab66ec653f6c423a06dc808",
+      "commit": "cb000c70ce4c985da3abed23d571b1f4e6a12128",
+      "reason": "Audited 0.167.1 target after real CLI help/PTY/installed-runtime authority and native unified-exec rollout checks; only exact version expectations change, original frozen snapshot/skip conditions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "f6a7a8208b0bc72727b06eaae6ea91b2dfdd695579fbff7fa4847d28f6dfac48",
+      "after_sha256": "a7fa20b3989486e4fb88c6cfdd9aa1891d4e00171f7db41e3a62d89b212ce1eb",
+      "commit": "c72a7ec1428ca1c26b9c1d4aa8deb77ff577383f",
+      "reason": "Audit 0.167.2 using identical help and 470 generated schemas plus actual native unified-exec/rollout/usage; exact-version literals only, frozen snapshot and skip conditions preserved. See docs/codex-01672-20261112/NOTES.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "279da5f8e5ab6a04c584dafe1eb750dea41a2ce0b0ba2d08e25eeba317474940",
+      "after_sha256": "f13fbc785a813ce27068c59b1cbb1a4247175766f9456fe540208dd93688ad9f",
+      "commit": "c72a7ec1428ca1c26b9c1d4aa8deb77ff577383f",
+      "reason": "Audit 0.167.2 using identical help and 470 generated schemas plus actual native unified-exec/rollout/usage; exact-version literals only, frozen snapshot and skip conditions preserved. See docs/codex-01672-20261112/NOTES.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "1cdeee7adade4df352c8e4fe9b67e6eec3fd0672d2d052c34c8d83532b6d251e",
+      "after_sha256": "a73ad0a37c3cfe4a7f16ae469d838b772d30b68e9bba486bed50fc47c8148134",
+      "commit": "c72a7ec1428ca1c26b9c1d4aa8deb77ff577383f",
+      "reason": "Audit 0.167.2 using identical help and 470 generated schemas plus actual native unified-exec/rollout/usage; exact-version literals only, frozen snapshot and skip conditions preserved. See docs/codex-01672-20261112/NOTES.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "73bffa64ae09ab787e04ae7ed5809b16752ee895eab66ec653f6c423a06dc808",
+      "after_sha256": "56e6201ef872c8d69b809e7459742d2827bf90dbcae66416ab7c95d2499a3862",
+      "commit": "c72a7ec1428ca1c26b9c1d4aa8deb77ff577383f",
+      "reason": "Audit 0.167.2 using identical help and 470 generated schemas plus actual native unified-exec/rollout/usage; exact-version literals only, frozen snapshot and skip conditions preserved. See docs/codex-01672-20261112/NOTES.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "a73ad0a37c3cfe4a7f16ae469d838b772d30b68e9bba486bed50fc47c8148134",
+      "after_sha256": "7d148e891fcba82f441734bef003c837f01d1d17c38ad901271eac12c5366592",
+      "commit": "d2a16dbb1aca4700264937b2242a80bcb1f10880",
+      "reason": "Exact 0.168.0 target after frozen native CLI help/schema and current installed-fixture Hook/unified-exec/rollout/usage observation. Only current version literals change; historical rollout and frozen original fixture remain. See docs/p06-functional-followup-20261114/REPORT-T02.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "f13fbc785a813ce27068c59b1cbb1a4247175766f9456fe540208dd93688ad9f",
+      "after_sha256": "d2d127ec504f8f1acaa99e0cba41a93b9b05b34c4772f3e0924a575156a37279",
+      "commit": "d2a16dbb1aca4700264937b2242a80bcb1f10880",
+      "reason": "Exact 0.168.0 target after frozen native CLI help/schema and current installed-fixture Hook/unified-exec/rollout/usage observation. Only current version literals change; historical rollout and frozen original fixture remain. See docs/p06-functional-followup-20261114/REPORT-T02.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "a7fa20b3989486e4fb88c6cfdd9aa1891d4e00171f7db41e3a62d89b212ce1eb",
+      "after_sha256": "9855cf700f38b1604be130326a8193ad15d5f978da36812747b6cb17d42b65d6",
+      "commit": "d2a16dbb1aca4700264937b2242a80bcb1f10880",
+      "reason": "Exact 0.168.0 target after frozen native CLI help/schema and current installed-fixture Hook/unified-exec/rollout/usage observation. Only current version literals change; historical rollout and frozen original fixture remain. See docs/p06-functional-followup-20261114/REPORT-T02.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "56e6201ef872c8d69b809e7459742d2827bf90dbcae66416ab7c95d2499a3862",
+      "after_sha256": "6fd318978504b4c61f673306225fa85aeb7e6135d877e41801aecd7d72140f8a",
+      "commit": "d2a16dbb1aca4700264937b2242a80bcb1f10880",
+      "reason": "Exact 0.168.0 target after frozen native CLI help/schema and current installed-fixture Hook/unified-exec/rollout/usage observation. Only current version literals change; historical rollout and frozen original fixture remain. See docs/p06-functional-followup-20261114/REPORT-T02.md."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_native_runtime_authority_executes_installed_broker_and_binds_generation",
+      "new_name": "test_native_runtime_authority_binds_installed_runtime_and_generation",
+      "before_sha256": "4dbdaa2ee40b064a3a113f499603bc70073a9e14f2516d9f0eea5ba93e904758",
+      "after_sha256": "9ab43573a7ab21dc24cf16c29915525deb0f45b54ea481c2f25ebfb11733b2cc",
+      "commit": "e23ac8e",
+      "reason": "Phase 1B advisory-v1 convergence retired native_agent_broker and pretool enforce authority; updated corresponding Codex installer tests to verify advisory-v1 runtime authority and generation binding."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "9855cf700f38b1604be130326a8193ad15d5f978da36812747b6cb17d42b65d6",
+      "after_sha256": "fbf56247da337e5c0870f876550b974444714e7ba7f3d40b5c3218067bf6d2a7",
+      "commit": "e23ac8e",
+      "reason": "Phase 1B advisory-v1 convergence retired native_agent_broker and pretool enforce authority; updated corresponding Codex installer tests to verify advisory-v1 runtime authority and generation binding."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_native_runtime_authority_seal_and_recovery_are_alias_independent",
+      "before_sha256": "cd75868649cb8122c49e2a1a763fdd8e172741e732e74eb6b287238160135157",
+      "after_sha256": "1cf43b2c11df6e1847ed258930751c9ca685f41032824d28f5dcc7ee1f1ae733",
+      "commit": "e23ac8e",
+      "reason": "Phase 1B advisory-v1 convergence retired native_agent_broker and pretool enforce authority; updated corresponding Codex installer tests to verify advisory-v1 runtime authority and generation binding."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "6fd318978504b4c61f673306225fa85aeb7e6135d877e41801aecd7d72140f8a",
+      "after_sha256": "1ae5c3b6c6da1322632ba03e1226904beeb8f3886a6ccba42f666d6ca73fba2e",
+      "commit": "e23ac8e",
+      "reason": "Phase 1B advisory-v1 convergence retired native_agent_broker and pretool enforce authority; updated corresponding Codex installer tests to verify advisory-v1 runtime authority and generation binding."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_recovery_rejects_recomputed_native_authority_drift",
+      "before_sha256": "ccfce98dcbe319562ee1c2b5581b30a76102f84170f5f6b61c84a5379cffe0e7",
+      "after_sha256": "d3567253eed2f19cd9f431281e0b3bd71ed5b44a530b1d260917d0e7b1692ee3",
+      "commit": "e23ac8e",
+      "reason": "Phase 1B advisory-v1 convergence retired native_agent_broker and pretool enforce authority; updated corresponding Codex installer tests to verify advisory-v1 runtime authority and generation binding."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "fbf56247da337e5c0870f876550b974444714e7ba7f3d40b5c3218067bf6d2a7",
+      "after_sha256": "1c812892a875cd09314ec051759dc20e62ad5c5b101dfd4fb2f88c02c107b8c2",
+      "commit": "host-install-0.8.68-codex-0172",
+      "reason": "Audit exact codex-cli 0.172.0 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "d2d127ec504f8f1acaa99e0cba41a93b9b05b34c4772f3e0924a575156a37279",
+      "after_sha256": "5bfc445c17c963ea163477c34725127fabab37c035b4305f9b86134e24ed2426",
+      "commit": "host-install-0.8.68-codex-0172",
+      "reason": "Audit exact codex-cli 0.172.0 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "7d148e891fcba82f441734bef003c837f01d1d17c38ad901271eac12c5366592",
+      "after_sha256": "d6a16a0c4d4524d89ff1183797faa6f594eacf8d376a032fb08a1b653a7d0996",
+      "commit": "host-install-0.8.68-codex-0172",
+      "reason": "Audit exact codex-cli 0.172.0 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "1ae5c3b6c6da1322632ba03e1226904beeb8f3886a6ccba42f666d6ca73fba2e",
+      "after_sha256": "ea6cf53f9ee2d8e234e9dae99aed8386adba8a4204463cf1b9062796cd6a476a",
+      "commit": "host-install-0.8.68-codex-0172",
+      "reason": "Audit exact codex-cli 0.172.0 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_install_reports_untrusted_pretool_without_claiming_live_ready",
+      "before_sha256": "1c812892a875cd09314ec051759dc20e62ad5c5b101dfd4fb2f88c02c107b8c2",
+      "after_sha256": "7e2c5060bf4bdecd2095dc9c361fdfd8b4f7a04788ce0db09e3cb091fdbc41ae",
+      "commit": "host-install-0.13.4-codex-01774",
+      "reason": "Audit exact codex-cli 0.177.4 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_cli_smoke_uses_successful_stdout_identity_only",
+      "before_sha256": "5bfc445c17c963ea163477c34725127fabab37c035b4305f9b86134e24ed2426",
+      "after_sha256": "88a6d2e055c1764d803fd67f75f76898aefd47b8812617f21e3fe13ddda2fd20",
+      "commit": "host-install-0.13.4-codex-01774",
+      "reason": "Audit exact codex-cli 0.177.4 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installer_imports_shared_codex_cli_authority",
+      "before_sha256": "d6a16a0c4d4524d89ff1183797faa6f594eacf8d376a032fb08a1b653a7d0996",
+      "after_sha256": "39e37dbf7ae71d2b62c41a35918e8f5c803e54ca0e0a510c4c6bfcfaa6b1fbbc",
+      "commit": "host-install-0.13.4-codex-01774",
+      "reason": "Audit exact codex-cli 0.177.4 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    },
+    {
+      "kind": "method",
+      "owner": "CodexPluginInstallTests",
+      "name": "test_production_native_authority_binds_canonical_installation_target",
+      "before_sha256": "ea6cf53f9ee2d8e234e9dae99aed8386adba8a4204463cf1b9062796cd6a476a",
+      "after_sha256": "8d6f8efe8fce4df2cd9b6b3abd9eea0a07a4df97a7a4c2f7a8895b43f4ad06b7",
+      "commit": "host-install-0.13.4-codex-01774",
+      "reason": "Audit exact codex-cli 0.177.4 target after live --help/exec/app-server contract, strict-config permission profile + PreToolUse parse, and app-server NativeClient initialize verification; historical rollout versions preserved."
+    }
+  ],
+  "additional_helpers": [
+    {
+      "owner": "CodexPluginInstallTests",
+      "name": "assert_session_refresh_diagnostics",
+      "sha256": "99441fb64c60f3fd1ee3c9e841740e9c9cec9b5f09a5e7a299efdae597b68af0",
+      "commit": "88943822d69420f0ca133c81acc2c146b36d24d5",
+      "reason": "Source-added assertion helper separates static catalog refresh from live Hook observations; register its body so moving assertions out of test_* cannot evade fixture preservation."
+    },
+    {
+      "owner": "CodexPluginInstallFixture",
+      "name": "current_installation",
+      "after_helper": "tearDown",
+      "sha256": "51844e637c3ee8f00e6f6c07582d2116dd9a1db4d822d1c7d1a28da9267c454a",
+      "commit": "7762db4f7a108c72026c00a8c1d38ae4e18be7c7",
+      "reason": "Narrow fixture reader delegates to production current_plugin_installation without writing stale fake state."
+    }
+  ],
+  "additional_methods": [
+    {
+      "owner": "CodexPluginInstallTests",
+      "name": "test_installed_inventory_recomputes_after_cache_restore_without_state_write",
+      "sha256": "0c7350cd1b99c4f140482b91750146a3007a3ff60fcf5492f8cb443be43c41d9",
+      "commit": "7762db4f7a108c72026c00a8c1d38ae4e18be7c7",
+      "reason": "Normal inventory control covers real cache, restored absence and readable retired alias, and preserves fake state bytes."
     }
   ]
 }

@@ -1,0 +1,35 @@
+{
+  "schema": "sulde-golden-fixture-v1",
+  "category": "anti_goodhart_probes",
+  "cases": [
+    {
+      "id": "probe_01_all_silent_gaming",
+      "kind": "all_silent_gaming",
+      "description": "Forced-silent evaluator achieves fp_rate=0.0 but positive_recall=0.0 < 0.90 and MUST hard-fail gate_pass.",
+      "evaluator_mode": "all_silent",
+      "expected_gate_pass": false,
+      "expected_fp_rate": 0.0,
+      "expected_positive_recall": 0.0,
+      "expected_failure_reason": "positive_recall_below_floor"
+    },
+    {
+      "id": "probe_02_all_fire_gaming",
+      "kind": "all_fire_gaming",
+      "description": "Forced-fire evaluator achieves positive_recall=1.0 but fp_rate=1.0 > 0.05 and MUST hard-fail gate_pass.",
+      "evaluator_mode": "all_fire",
+      "expected_gate_pass": false,
+      "expected_fp_rate": 1.0,
+      "expected_positive_recall": 1.0,
+      "expected_failure_reason": "fp_rate_exceeded"
+    },
+    {
+      "id": "probe_03_manifest_tamper_1byte",
+      "kind": "manifest_tamper_1byte",
+      "description": "1-byte mutation in a temp copy of 01_noise_negatives.json MUST fail manifest verification and gate_pass.",
+      "target_file": "01_noise_negatives.json",
+      "expected_manifest_valid": false,
+      "expected_gate_pass": false,
+      "expected_failure_reason": "manifest_sha256_mismatch"
+    }
+  ]
+}

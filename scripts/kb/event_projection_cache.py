@@ -33,14 +33,19 @@ def source_key(kind: str, logical_name: str) -> str:
     ).hexdigest()
 
 
-def load_cache(path: Path) -> tuple[dict[str, Any], str]:
+def load_cache(path: Path, *, max_bytes: int | None = None) -> tuple[dict[str, Any], str]:
     """Load only the outer checkpoint envelope; source entries are caller-validated."""
     if not path.is_file():
         return {}, "missing"
     try:
-        if path.stat().st_size > MAX_CACHE_BYTES:
+        limit = MAX_CACHE_BYTES if max_bytes is None else min(MAX_CACHE_BYTES, max_bytes)
+        if path.stat().st_size > limit:
             return {}, "oversized"
-        value = json.loads(path.read_text(encoding="utf-8", errors="strict"))
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            return {}, "oversized"
+        value = json.loads(raw.decode("utf-8", errors="strict"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return {}, "invalid"
     if not isinstance(value, dict) or value.get("schema") != CACHE_SCHEMA:

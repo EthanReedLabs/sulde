@@ -13,7 +13,7 @@ description: Layer1 内部知识库上浮到 Layer2 案例研究知识库的 cur
 ## 两层定位（必写清楚）
 
 - Layer1 = `<docs-hub>/_bugbook` + 反模式 ADR：内部、详尽、含 commit / 类名 / 人名 / handoff，grep 复用，不外发
-- Layer2 = `knowledge/tech-docs/案例研究/`：脱敏、项目无关、案例研究，跨项目复用 / 技术参考 / 人才培养
+- Layer2 = `<knowledge-root>/tech-docs/案例研究/`：脱敏、项目无关、案例研究，跨项目复用 / 技术参考 / 人才培养
 - 上浮是 Layer1→Layer2 唯一通道；禁止把 Layer1 原文直接拷进 Layer2
 
 ## 选源标准
@@ -27,7 +27,7 @@ description: Layer1 内部知识库上浮到 Layer2 案例研究知识库的 cur
 1. 写 brief：source 路径 + 目标域(01~05) + slug
 2. 执行器读 source + 下述案例模板和证据要求 + 本脱敏表 → 起草到 `<docs-hub>/.ai-workspace/kb-backfill/drafts/`（禁直写 Layer2）
 3. 协调端 gate 三道门：**C 验真**（对照 source 防杜撰，双端案例 grep 核对另一端）/ **A 质量**（问题、根因、适用边界与四类样本有证据支撑）/ **B 脱敏**（逐条过下面禁→改表）
-4. 达标 → promote 到 `knowledge/tech-docs/案例研究/{域}/{slug}.md` + 更新 README 案例数 + 同步留底镜像
+4. 达标 → promote 到 `<knowledge-root>/tech-docs/案例研究/{域}/{slug}.md` + 更新 README 案例数 + 同步留底镜像
 5. 不达标 → 退回重出
 
 ## 脱敏铁律（B 门，禁→改）

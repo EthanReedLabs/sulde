@@ -237,21 +237,15 @@ class HookObserverClosureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(self.rows()[0]["exit_code"], 2)
         self.assertEqual(self.rows()[0]["error_category"], "script_missing")
-        self.assertIn("degraded_to_native_codex", result.stderr)
+        self.assertIn("native_authority_unchanged", result.stderr)
 
-    def test_real_help_does_not_install_and_writer_remains_sealed(self):
-        sys.path.insert(0, str(ROOT / "scripts/kb"))
-        from intent_guardian_parts.resource_preflight import codex_plugin_read_only_maintenance_command, unsealed_sulde_maintenance_invocation
+    def test_real_help_does_not_install(self):
         for name in ("bootstrap.sh", "install-agents.sh"):
             script = ROOT / "scripts/kb" / name
-            command = f"bash {script} --help"
-            self.assertTrue(codex_plugin_read_only_maintenance_command(command, cwd=ROOT))
-            self.assertIsNone(unsealed_sulde_maintenance_invocation(command, cwd=ROOT))
             result = subprocess.run(["bash", str(script), "--help"], env=self.env, capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=3)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((self.root / "kb").exists())
-            self.assertIsNotNone(unsealed_sulde_maintenance_invocation(f"bash {script}", cwd=ROOT))
 
 
 if __name__ == "__main__":

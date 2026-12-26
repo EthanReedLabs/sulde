@@ -1,0 +1,226 @@
+name: Public Leak & License Guard
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  leak-and-license-guard:
+    name: Anti-Leak, MIT License & Empty Corpus Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run deterministic public repository hygiene and anti-leak checks
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -B - <<'PY'
+          from __future__ import annotations
+
+          import ipaddress
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path, PurePosixPath
+
+          ROOT = Path(".").resolve()
+          SAFE_EMAIL_DOMAINS = frozenset({
+              "example.com", "example.org", "example.net",
+              "localhost", "local.test", "users.noreply.github.com",
+          })
+          SAFE_SECRET_VALUES = frozenset({
+              "placeholder", "redacted", "changeme", "your_api_key",
+              "dummy_secret", "not-a-real-secret", "fixture_secret",
+              "private-do-not-record", "private-value-do-not-publish",
+          })
+          RFC5737_NETS = (
+              ipaddress.IPv4Network("192.0.2.0/24"),
+              ipaddress.IPv4Network("198.51.100.0/24"),
+              ipaddress.IPv4Network("203.0.113.0/24"),
+          )
+          CGNAT_NET = ipaddress.IPv4Network((100 << 24 | 64 << 16, 10))
+          FORBIDDEN_SUFFIXES = (
+              ".pyc", ".pyo", ".db", ".db-wal", ".db-shm",
+              ".sqlite", ".sqlite3", ".jsonl", ".jsonl.zst",
+              ".zip", ".tar", ".gz", ".zst", ".bak", ".key", ".pem",
+          )
+          ALLOWED_KNOWLEDGE = {
+              "knowledge/MANIFEST.json",
+              "knowledge/INDEX.md",
+              "knowledge/SEDIMENTATION-STANDARD.md",
+          }
+          IPV4_RE = re.compile(
+              r"(?<![0-9A-Za-z.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+              r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\.[0-9]|[0-9A-Za-z])"
+          )
+          EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+          _PRIV_REPO_TOKENS = (
+              "-".join(("sulde", "cc", "pro")),
+              "-".join(("sulde", "pro")),
+              "-".join(("sulde", "mem", "sync")),
+              "-".join(("cognee", "project", "memory")),
+          )
+          _LEGACY_URL = r"(?:github\.com/)?EthanReedLabs/" + "-".join(("sulde", "cc")) + r"(?![-A-Za-z0-9_])"
+          _SECRET_ASSIGN_RE = re.compile(
+              r"\b(?:api_key|secret_key|access_token|refresh_token|totp_secret|client_secret|db_password)"
+              r"['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9+/=_-]{12,})['\"]?",
+              re.I,
+          )
+          _LIC_CONFLICT = (
+              r"\b(?:"
+              + "-".join(("BUSL", r"1\.1"))
+              + "|"
+              + "BS" + r"L[\s-]?v?1\.1"
+              + "|"
+              + "Business " + "Source License"
+              + r")\b"
+          )
+          _PEM_RE = re.compile("-----BE" + "GIN (?!REDACTED )(?:[A-Z ]+ )?PRIVATE KEY-----")
+          _PATH_RE = re.compile(
+              r"(?<![A-Za-z0-9_./|(?])/(?:Us" + r"ers|ho" + r"me)/[A-Za-z0-9._-]+(?=/|\s|['\"]|$)"
+              + r"|[A-Za-z]:\\Us" + r"ers\\[A-Za-z0-9._-]+"
+              + r"|[A-Za-z]:\\Git" + r"Hub\\"
+          )
+          PATTERNS = {
+              "pii-phone": re.compile(r"(?<![0-9A-Za-z.])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![0-9A-Za-z])"),
+              "pii-id-card": re.compile(r"(?<![0-9A-Za-z.])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])"),
+              "credential-api-key": re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{35}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})\b"),
+              "credential-bearer": re.compile(r"\bBearer\s+(?!<)[A-Za-z0-9._~+/=-]{20,}"),
+              "private-key-pem": _PEM_RE,
+              "dsn-password": re.compile(r"\b(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?)://[^:\s/<]+:[^@\s*<]+@", re.I),
+              "local-user-path": _PATH_RE,
+              "private-repo-ref": re.compile(r"\b(?:" + "|".join(_PRIV_REPO_TOKENS) + r")\b|" + _LEGACY_URL, re.I),
+              "license-conflict": re.compile(_LIC_CONFLICT, re.I),
+              "prod-runtime-id": re.compile(r"\b(?:att|int)-[0-9a-f]{20,}\b|\b01[0-9a-f]{6}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
+          }
+          SVG_UNSAFE_RE = re.compile(r"(?i)<script\b|javascript:|\bon[a-z]+\s*=|https?://(?!www\.w3\.org/)")
+
+          tracked = [
+              raw.decode("utf-8")
+              for raw in subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).split(b"\0")
+              if raw
+          ]
+          violations: list[str] = []
+
+          # 1. MIT license & public URL invariants (LICENSE + plugin & Python package manifests)
+          lic_path = ROOT / "LICENSE"
+          if not lic_path.is_file():
+              violations.append("LICENSE missing")
+          else:
+              lic_text = lic_path.read_text(encoding="utf-8", errors="replace")
+              if not lic_text.lstrip().startswith("MIT License"):
+                  violations.append("LICENSE does not start with 'MIT License'")
+          for rel in (
+              ".claude-plugin/plugin.json",
+              "integrations/codex/plugins/sulde/.codex-plugin/plugin.json",
+              "integrations/codex/plugins/sulde-hooks/.codex-plugin/plugin.json",
+          ):
+              p = ROOT / rel
+              if p.is_file():
+                  doc = json.loads(p.read_text(encoding="utf-8"))
+                  if doc.get("license") != "MIT":
+                      violations.append(f"{rel}: license must be MIT")
+                  author_obj = doc.get("author")
+                  if isinstance(author_obj, dict) and author_obj.get("name") not in {None, "EthanReedLabs"}:
+                      violations.append(f"{rel}: author.name must be EthanReedLabs")
+          mp_path = ROOT / ".claude-plugin/marketplace.json"
+          if mp_path.is_file():
+              mp_doc = json.loads(mp_path.read_text(encoding="utf-8"))
+              owner_obj = mp_doc.get("owner")
+              if isinstance(owner_obj, dict) and owner_obj.get("name") not in {None, "EthanReedLabs"}:
+                  violations.append(".claude-plugin/marketplace.json: owner.name must be EthanReedLabs")
+          pyproj_path = ROOT / "pyproject.toml"
+          if pyproj_path.is_file():
+              pyproj_txt = pyproj_path.read_text(encoding="utf-8", errors="replace")
+              if 'license = {text = "MIT"}' not in pyproj_txt or "https://github.com/EthanReedLabs/sulde" not in pyproj_txt:
+                  violations.append("pyproject.toml: must declare MIT license and public repository URL")
+          setup_path = ROOT / "setup.py"
+          if setup_path.is_file():
+              setup_txt = setup_path.read_text(encoding="utf-8", errors="replace")
+              if 'license="MIT"' not in setup_txt or "https://github.com/EthanReedLabs/sulde" not in setup_txt:
+                  violations.append("setup.py: must declare MIT license and public repository URL")
+
+          # 2. Empty formal knowledge corpus invariant
+          manifest_path = ROOT / "knowledge/MANIFEST.json"
+          if not manifest_path.is_file():
+              violations.append("knowledge/MANIFEST.json missing")
+          else:
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              if manifest.get("document_count") != 0 or manifest.get("documents") != []:
+                  violations.append("knowledge/MANIFEST.json must be empty (document_count == 0)")
+          knowledge_files = {p for p in tracked if p.startswith("knowledge/")}
+          if not knowledge_files.issubset(ALLOWED_KNOWLEDGE):
+              violations.append(f"unexpected files under knowledge/: {sorted(knowledge_files - ALLOWED_KNOWLEDGE)}")
+
+          # 3. Full-tree content, suffix, bytecode and SVG scan
+          for rel in tracked:
+              if "__pycache__" in PurePosixPath(rel).parts or rel.lower().endswith(FORBIDDEN_SUFFIXES):
+                  violations.append(f"forbidden artifact tracked: {rel}")
+                  continue
+              raw = (ROOT / rel).read_bytes()
+              if b"\0" in raw:
+                  violations.append(f"binary file tracked: {rel}")
+                  continue
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  violations.append(f"non-UTF8 file tracked: {rel}")
+                  continue
+              if b"\r\n" in raw:
+                  violations.append(f"CRLF line endings tracked: {rel}")
+              if rel.lower().endswith(".svg"):
+                  if "<svg" not in text.lower() or SVG_UNSAFE_RE.search(text):
+                      violations.append(f"unsafe SVG content: {rel}")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for kind, pattern in PATTERNS.items():
+                      if pattern.search(line):
+                          violations.append(f"{rel}:{lineno}: {kind}")
+                  for sm in _SECRET_ASSIGN_RE.finditer(line):
+                      val = sm.group(1)
+                      if val.lower() in SAFE_SECRET_VALUES or set(val) <= {"*", "x", "X", "_"}:
+                          continue
+                      violations.append(f"{rel}:{lineno}: credential-secret-assign")
+                  for m in EMAIL_RE.finditer(line):
+                      full = m.group(0).lower()
+                      dom = m.group(1).lower()
+                      is_gh_ssh = (dom == "github.com" and full.startswith("git" + "@")) and (
+                          (m.end() < len(line) and line[m.end()] == ":")
+                          or (m.start() >= 6 and line[m.start() - 6 : m.start()].lower() == "ssh://")
+                      )
+                      if (
+                          dom in SAFE_EMAIL_DOMAINS
+                          or re.fullmatch(r"[1-4]x\.(?:png|jpe?g|webp|svg|avif)", dom)
+                          or is_gh_ssh
+                      ):
+                          continue
+                      violations.append(f"{rel}:{lineno}: pii-email")
+                  for m in IPV4_RE.finditer(line):
+                      try:
+                          ip = ipaddress.IPv4Address(m.group(0))
+                      except ValueError:
+                          continue
+                      if ip.is_loopback or ip.is_unspecified or any(ip in net for net in RFC5737_NETS):
+                          continue
+                      if ip.is_private or ip.is_link_local or ip in CGNAT_NET:
+                          violations.append(f"{rel}:{lineno}: private-ipv4")
+                      else:
+                          violations.append(f"{rel}:{lineno}: public-ipv4")
+
+          if violations:
+              print(f"Public leak guard FAILED with {len(violations)} violation(s):", file=sys.stderr)
+              for item in violations[:50]:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(2)
+          print(f"Public leak guard PASSED ({len(tracked)} tracked files checked, 0 violations).")
+          PY

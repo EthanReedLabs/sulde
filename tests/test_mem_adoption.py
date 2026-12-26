@@ -137,9 +137,22 @@ class MemAdoptionTest(unittest.TestCase):
         self.assertEqual(events[0]["verdict"], "ignored")
         self.assertIsNone(events[0]["matched_by"])
 
-    def test_injection_outside_time_window_is_not_classified(self) -> None:
+    def test_long_turn_within_30m_window_is_still_classified(self) -> None:
         self.write_recall()
         events = self.detect("发布前必须运行隔离测试并核对完整输出摘要", elapsed=timedelta(minutes=11))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["verdict"], "adopted")
+        self.assertEqual(events[0]["adoption_verdict"], "adopted")
+        self.assertEqual(events[0]["source_host"], "claude")
+        health = json.loads((self.home / "mem-adoption-health.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(health["status"], "classified")
+        self.assertEqual(health["adopted_count"], 1)
+        self.assertEqual(health["not_adopted_count"], 0)
+        self.assertEqual(health["source_host"], "claude")
+
+    def test_injection_outside_time_window_is_not_classified(self) -> None:
+        self.write_recall()
+        events = self.detect("发布前必须运行隔离测试并核对完整输出摘要", elapsed=timedelta(minutes=31))
         self.assertEqual(events, [])
         self.assertFalse((self.home / "mem-adoption-log.jsonl").exists())
 
@@ -168,6 +181,7 @@ class MemAdoptionTest(unittest.TestCase):
         add_entry = mock.Mock()
         memory = SimpleNamespace(
             memory_db_path=lambda: self.home / "memory.db",
+            capture_enabled=lambda: True,
             is_noise_content=lambda text, role: role == "user",
             connect=lambda _path: connection,
             add_entry=add_entry,

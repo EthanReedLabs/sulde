@@ -682,6 +682,7 @@ class GovernanceReportTest(unittest.TestCase):
 
 
     def test_existing_threshold_values_match_git_head(self) -> None:
+        retired = {"interventions_open", "effect_blocking", "intervention_invalid_stores"}
         head = json.loads(
             subprocess.run(
                 ["git", "show", "HEAD:scripts/kb/thresholds.json"],
@@ -694,7 +695,77 @@ class GovernanceReportTest(unittest.TestCase):
             ).stdout
         )
         current = json.loads(governance.THRESHOLDS_PATH.read_text(encoding="utf-8"))
-        self.assertEqual({key: value["value"] for key, value in head.items()}, {key: current[key]["value"] for key in head})
+        active_head = {key: value["value"] for key, value in head.items() if key not in retired}
+        self.assertEqual(active_head, {key: current[key]["value"] for key in active_head})
+        self.assertFalse(retired & set(current))
+
+    def test_commit_focus_balanced_ratio_has_no_warning(self) -> None:
+        subjects = "\n".join([
+            "feat(kb): improve hybrid search ranking for memory recall",
+            "feat(sediment): add postgres knowledge storage adapter",
+            "feat(skills): add template generator for domain workflows",
+            "fix(memory): handle empty embedding vectors in kb index",
+            "docs: update release closeout checklist",
+            "chore(ci): bump hygiene workflow python version",
+        ]) + "\n"
+        completed = subprocess.CompletedProcess(["git", "log"], 0, stdout=subjects, stderr="")
+        with mock.patch.object(governance.subprocess, "run", return_value=completed):
+            result = governance.collect_commit_focus(Path("."), days=30)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["total"], 6)
+        self.assertEqual(result["business_knowledge"], 4)
+        self.assertEqual(result["meta_governance"], 2)
+        self.assertAlmostEqual(result["meta_ratio"], 2 / 6)
+        self.assertFalse(result["high_meta_warning"])
+        self.assertIsNone(result["warning"])
+        section = governance.commit_focus_section({"sources": {"commit_focus": {"status": "available", "data": result}}})
+        self.assertIn("业务/知识 4", section)
+        self.assertIn("元治理 2", section)
+        self.assertNotIn("⚠️", section)
+
+    def test_commit_focus_high_meta_ratio_emits_advisory_warning_without_changing_lights(self) -> None:
+        subjects = "\n".join([
+            "refactor(guardian): decouple legacy enforcement hooks",
+            "docs: record release closeout and packaging audit",
+            "chore(ci): enforce hygiene ratchet in workflow",
+            "fix(install): preserve launcher config during update",
+            "refactor: prune archived campaign docs",
+            "chore: tighten pre-commit lint wrapper",
+            "docs: audit guardian retirement boundary",
+            "refactor(release): clean packaging manifest",
+            "feat(kb): add memory search filter",
+            "feat(sediment): store knowledge tags in pg",
+        ]) + "\n"
+        completed = subprocess.CompletedProcess(["git", "log"], 0, stdout=subjects, stderr="")
+        with mock.patch.object(governance.subprocess, "run", return_value=completed):
+            result = governance.collect_commit_focus(Path("."), days=30)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["total"], 10)
+        self.assertEqual(result["business_knowledge"], 2)
+        self.assertEqual(result["meta_governance"], 8)
+        self.assertAlmostEqual(result["meta_ratio"], 0.8)
+        self.assertTrue(result["high_meta_warning"])
+        self.assertIsNotNone(result["warning"])
+        self.assertIn("80.0%", result["warning"])
+        section = governance.commit_focus_section({"sources": {"commit_focus": {"status": "available", "data": result}}})
+        self.assertIn("⚠️", section)
+        self.assertIn("80.0%", section)
+        # Adding commit_focus to snapshot must not introduce extra lights or alter existing thresholds
+        snapshot = self.metric_snapshot()
+        snapshot["sources"]["commit_focus"] = {"status": "available", "data": result}
+        with mock.patch.object(governance, "metric_values", return_value={"metric": 12}):
+            rows = governance.prejudge(snapshot, {"metric": self.rule(10, ">=")})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["light"], "green")
+
+    def test_commit_focus_graceful_fallback_when_git_unavailable(self) -> None:
+        with mock.patch.object(governance.subprocess, "run", side_effect=FileNotFoundError("git missing")):
+            result = governance.collect_commit_focus(Path("."), days=30)
+        self.assertFalse(result["available"])
+        self.assertIsNone(result["meta_ratio"])
+        self.assertFalse(result["high_meta_warning"])
+        section = governance.commit_focus_section({"sources": {"commit_focus": {"status": "available", "data": result}}})
+        self.assertIn("git 历史不可用", section)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@ class LifeScopeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         self.now = datetime.now(timezone.utc)
+        self.generation = "fixture:" + "a" * 64
+        descriptor = self.home / "deployment-generation.json"
+        descriptor.write_text(json.dumps({"schema": "sulde-installed-deployment-generation-v1",
+            "schema_version": 1, "status": "generation_verified", "generation": self.generation,
+            "runtime_tree_sha256": "a" * 64}), encoding="utf-8")
+        descriptor.chmod(0o600)
         self.state = {
             "schema": "sulde-life-cycle-v2", "status": "degraded",
             "generated_at": self.now.isoformat(),
@@ -48,9 +54,18 @@ class LifeScopeTests(unittest.TestCase):
             "operational_readiness": {
                 "readiness_scope": "scheduler", "status": "ready", "reasons": [],
                 "scheduler_readiness": {"status": "ready"},
-                "artifact_generation_readiness": {"generation": "fixture-generation"},
+                "artifact_generation_readiness": {"generation": self.generation},
             },
         }
+
+    def publish_snapshot(self, **kwargs):
+        written = SNAPSHOT.write_snapshot(self.home, **kwargs)
+        if written:
+            path = SNAPSHOT.snapshot_path(self.home)
+            value = json.loads(path.read_text())
+            value["publisher_generation"] = self.generation
+            path.write_text(json.dumps(value), encoding="utf-8")
+        return written
 
     def status(self, state=None):
         path = self.home / "state.json"
@@ -64,6 +79,8 @@ class LifeScopeTests(unittest.TestCase):
             "runtime_available": True, "launcher_contract_healthy": True,
             "scheduler_health": {"status": "ready"},
             "operational_readiness": {"readiness_scope": "scheduler", "status": "ready"},
+            "generation": {"status": "current", "publisher": self.generation,
+                           "life": self.generation, "deployment": self.generation, "reasons": []},
             **result,
         }
 
@@ -77,8 +94,7 @@ class LifeScopeTests(unittest.TestCase):
         self.assertTrue(STATUS.statusline_healthy(result))
         self.assertEqual(result["life_status"], "degraded")
         self.assertEqual(result["life_projection"]["interactive_status"], "unobserved")
-        self.assertEqual(result["life_projection"]["generation"], "fixture-generation")
-        self.assertEqual(result["life_projection"]["source_reasons"]["human_gates"], self.state["closed_loop"]["human_gates"]["reason"])
+        self.assertEqual(result["life_projection"]["generation"], self.generation)
         self.assertIn("交互未观测", STATUS.statusline(result))
 
     def test_real_faults_never_turn_green(self):
@@ -89,7 +105,6 @@ class LifeScopeTests(unittest.TestCase):
             ("level", lambda s: s["levels"]["L2"].update(status="degraded")),
             ("evolution", lambda s: s["evolution"].update(status="degraded")),
             ("unknown", lambda s: s.update(status="unknown")),
-            ("effect", lambda s: s["closed_loop"]["human_gates"].update(unknown_effects_fail_closed=False)),
             ("missing-time", lambda s: s.pop("generated_at")),
             ("stale", lambda s: s.update(generated_at=(self.now - timedelta(days=1)).isoformat())),
             ("future", lambda s: s.update(generated_at=(self.now + timedelta(days=1)).isoformat())),
@@ -103,9 +118,9 @@ class LifeScopeTests(unittest.TestCase):
 
     def test_current_interactive_fault_not_hidden_by_background(self):
         result = self.status()
-        result["operational_readiness"] = {"readiness_scope": "interactive", "status": "degraded", "reasons": ["task_lane_bound"]}
+        result["operational_readiness"] = {"readiness_scope": "interactive", "status": "degraded", "reasons": ["host_interactive_fresh"]}
         self.assertFalse(STATUS.statusline_healthy(result))
-        self.assertIn("任务未就绪", STATUS.statusline(result))
+        self.assertIn("交互未就绪", STATUS.statusline(result))
 
     def test_scheduler_fault_does_not_claim_unobserved_interactive_success(self):
         result = self.status()
@@ -123,7 +138,7 @@ class LifeScopeTests(unittest.TestCase):
 
     def test_snapshot_preserves_scopes_and_reasons_without_recomputation(self):
         result = self.status()
-        self.assertTrue(SNAPSHOT.write_snapshot(self.home, line=STATUS.statusline(result), healthy=True, life=result["life_projection"], now=self.now))
+        self.assertTrue(self.publish_snapshot(line=STATUS.statusline(result), healthy=True, life=result["life_projection"], now=self.now))
         actual = SNAPSHOT.read_snapshot(self.home, now=self.now)
         self.assertTrue(actual["healthy"])
         self.assertEqual(actual["life"], result["life_projection"])
@@ -145,13 +160,13 @@ class LifeScopeTests(unittest.TestCase):
     def test_source_age_is_not_reset_by_snapshot_publication(self):
         projection = self.status()["life_projection"]
         projection["generated_at"] = (self.now - timedelta(hours=11)).isoformat()
-        self.assertTrue(SNAPSHOT.write_snapshot(self.home, line="sulde background", healthy=True, life=projection, now=self.now))
+        self.assertTrue(self.publish_snapshot(line="sulde background", healthy=True, life=projection, now=self.now))
         self.assertFalse(SNAPSHOT.read_snapshot(self.home, now=self.now + timedelta(hours=2))["healthy"])
 
     def test_mcp_preserves_scopes_using_only_bounded_snapshot(self):
         server = runpy.run_path(str(ROOT / "tools/kb-mcp/server.py"))
         projection = self.status()["life_projection"]
-        self.assertTrue(SNAPSHOT.write_snapshot(self.home, line="sulde background", healthy=True, life=projection, now=self.now))
+        self.assertTrue(self.publish_snapshot(line="sulde background", healthy=True, life=projection, now=self.now))
         with mock.patch.dict(os.environ, {"SULDE_KB_HOME": str(self.home)}), mock.patch.object(server["subprocess"], "run", side_effect=AssertionError("deep scan")):
             result = json.loads(server["kb_status"]({})["content"][0]["text"])
         self.assertEqual(result["status"], "ready")

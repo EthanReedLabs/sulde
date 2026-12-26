@@ -60,7 +60,7 @@ hdc file recv /data/local/tmp/screen.png .ai-workspace/screenshots/$(date +%Y-%m
 
 ## Git identity
 
-Commit as `git as-{{alias}} commit ...`. Plain `git commit` is blocked.
+Commit as `git as-{{alias}} commit ...`. Sulde reports alias advice and does not reject plain `git commit`.
 
 ## Branch convention
 

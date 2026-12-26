@@ -19,10 +19,10 @@ TERMINAL_STATUSES = {"accepted", "rejected", "resolved", "superseded", "executed
 ACTIVE_STATUSES = {"pending", "approved", "needs_review", "executing"}
 PROPOSAL_RE = re.compile(r"\*\*待审提案\s+(P-\d+)[^*]*\*\*[:：]\s*(.*?)(?=\n---|\n###\s+质疑|\Z)", re.DOTALL)
 
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    return Path(configured).expanduser() if configured else Path.home() / ".sulde" / "data" / "kb"
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
 
 
 def read_json(path: Path, default: Any) -> Any:

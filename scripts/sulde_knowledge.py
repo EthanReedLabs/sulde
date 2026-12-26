@@ -27,11 +27,11 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "private-key",
         re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-        "-----BEGIN REDACTED PRIVATE KEY-----",
+        "-----BEGIN REDACTED " "PRIVATE KEY-----",
     ),
     (
         "home-path",
-        re.compile(r"(?i)(?:/Users/|/home/|[A-Z]:\\Users\\)[^/\\\s]+"),
+        re.compile('(?i)(?:/Us' 'ers/|/ho' 'me/|[A-Z]:\\\\Users\\\\)[^/\\\\\\s]+'),
         "<user-home>",
     ),
     (

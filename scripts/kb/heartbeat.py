@@ -8,10 +8,8 @@ import hashlib
 import importlib.util
 import json
 import os
-import runpy
 import re
 from contextlib import closing
-from sulde_paths import kb_home as canonical_kb_home
 import sqlite3
 import subprocess
 import sys
@@ -21,12 +19,20 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from file_lock import lock_exclusive_nonblocking, unlock
+try:
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module, load_runtime_module as _load_runtime_module
+    from sulde.paths import kb_home
+    from sulde.platform.file_lock import lock_exclusive_nonblocking, unlock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
 SELF_TEMPLATE = REPO_ROOT / "templates" / "SELF.md"
 GOVERNANCE_SCRIPT = Path(__file__).with_name("governance-report.py")
 SELF_REPAIR_SCRIPT = Path(__file__).with_name("self-repair.py")
@@ -34,17 +40,13 @@ L2_REGISTRY_SCRIPT = Path(__file__).with_name("l2-draft.py")
 LIFE_CYCLE_SCRIPT = Path(__file__).with_name("life-cycle.py")
 STATE_NAME = "heartbeat-state.json"
 LOG_NAMES = ("recall-log.jsonl", "auto-distill.log", "auto-sediment.log")
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
 MAX_SELF_CHARS = 8_000
 VARIABLE_SECTIONS = ("目标栈", "观察清单", "自评")
 
 
 class HeartbeatError(RuntimeError):
     """A controlled heartbeat failure."""
-
-
-def kb_home() -> Path:
-    return canonical_kb_home()
 
 
 def utc_now() -> str:
@@ -115,6 +117,22 @@ def database_increment(database: Path, since: str | None) -> dict[str, Any]:
     meta = {"scope": "ts > since" if since else "all rows (first beat)", "since": since,
             "collected_at": utc_now(), "source": "memory.db:mem_entries,mem_edges",
             "semantics": "window_increment_not_inventory"}
+    home = database.parent
+    config = home / "storage.json"
+    if os.environ.get("SULDE_STORAGE_CONFIG") or config.exists() or config.is_symlink():
+        target = None
+        try:
+            observer = _load_runtime_module("tools/kb-index/pg_observe.py", name="pg_observe")
+            target = observer.target_for(home)
+            if target.backend == "postgres":
+                return observer.increment(home, since)
+        except Exception as error:
+            return {**meta, "status": "unavailable", "error": type(error).__name__,
+                    "storage_backend": target.backend if target else "configured_unavailable",
+                    "storage_store_id": target.store_id if target else None,
+                    "source": target.database("memory") if target else "configured_storage_unavailable",
+                    "mem_entries": {"count": None, "projects": {}}, "mem_edges": {"count": None},
+                    "total_entries": None, "total_edges": None}
     if not database.is_file():
         return {
             **meta,

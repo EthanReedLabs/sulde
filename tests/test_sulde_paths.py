@@ -163,17 +163,9 @@ class ProtectedJsonCompatibilityTests(unittest.TestCase):
         return selected, relative, legacy_digest, pointer_path, identity_path
 
     def test_migrated_identity_and_consumers_preserve_history(self) -> None:
-        from approval_invariant import _contract_digest as approval_digest
-        from correction_intervention import contract_digest as correction_digest
-        from intervention import contract_digest as effect_digest
-        from native_decision_journal import _contract_digest as native_digest
-
         selected, relative, expected, pointer, identity = self._migration_fixture()
         before = (pointer.read_bytes(), identity.read_bytes())
-        for reader in (contract_identity_digest, approval_digest, correction_digest,
-                       effect_digest, native_digest):
-            with self.subTest(reader=reader.__module__):
-                self.assertEqual(reader(selected.kb / relative), expected)
+        self.assertEqual(contract_identity_digest(selected.kb / relative), expected)
         self.assertEqual((pointer.read_bytes(), identity.read_bytes()), before)
 
     def test_new_contract_does_not_inherit_a_legacy_identity(self) -> None:

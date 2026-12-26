@@ -404,7 +404,7 @@ class MemSyncIsolationAndRecoveryTests(unittest.TestCase):
             seed.mkdir()
             self.git(seed, "init", "-b", "main")
             self.git(seed, "config", "user.name", "Sulde Test")
-            self.git(seed, "config", "user.email", "sulde@example.invalid")
+            self.git(seed, "config", "user.email", "sulde@example.com")
             (seed / "README").write_bytes(b"seed")
             self.git(seed, "add", "--", "README")
             self.git(seed, "commit", "-m", "seed")
@@ -474,7 +474,7 @@ class MemSyncIsolationAndRecoveryTests(unittest.TestCase):
             repo.mkdir()
             self.git(repo, "init")
             self.git(repo, "config", "user.name", "Sulde Test")
-            self.git(repo, "config", "user.email", "sulde@example.invalid")
+            self.git(repo, "config", "user.email", "sulde@example.com")
             tracked = repo / "project/device.jsonl"
             tracked.parent.mkdir()
             tracked.write_text("before", encoding="utf-8")
@@ -508,7 +508,7 @@ class MemSyncIsolationAndRecoveryTests(unittest.TestCase):
             repo.mkdir()
             self.git(repo, "init")
             self.git(repo, "config", "user.name", "Sulde Test")
-            self.git(repo, "config", "user.email", "sulde@example.invalid")
+            self.git(repo, "config", "user.email", "sulde@example.com")
             tracked = repo / "project/device.jsonl"
             tracked.parent.mkdir()
             tracked.write_text("before", encoding="utf-8")

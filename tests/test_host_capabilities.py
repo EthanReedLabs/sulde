@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 
 from host_capabilities import (  # noqa: E402
+    _contract_dependencies,
     HostCapabilityError,
+    artifact_identity,
     capability_specs,
     hook_failure_path,
     hook_failure_projection,
@@ -27,6 +29,7 @@ from host_capabilities import (  # noqa: E402
     record_hook_observation,
     record_hook_failure,
     record_observation,
+    runtime_identity,
     validate_artifact,
     workspace_identifier,
 )
@@ -79,6 +82,8 @@ class HostCapabilityContractTests(unittest.TestCase):
             )
         contract_runtime.parent.mkdir(parents=True, exist_ok=True)
         contract_runtime.write_text("# fixture\n", encoding="utf-8")
+        for name in _contract_dependencies(provider):
+            shutil.copyfile(ROOT / "scripts/kb" / name, contract_runtime.parent / name)
         for spec in capability_specs(provider):
             for relative in spec.entrypoints:
                 path = artifact / relative
@@ -151,6 +156,85 @@ class HostCapabilityContractTests(unittest.TestCase):
                     row["packaged"] and row["declared"]
                     for row in evidence["capabilities"].values()
                 ))
+
+    def test_fixed_package_dependency_invalidates_packaged_observations(self) -> None:
+        artifact = self.artifact("codex")
+        helper = artifact / "runtime/scripts/kb/codex_hook_package.py"
+        helper.write_text("# before\n", encoding="utf-8")
+        before = artifact_identity(artifact, provider="codex")
+        home = self.root / "observations"
+        self.record_live(home, hook_event="SessionStart", session_id="session",
+                         workspace=self.root, runtime_sha256=before)
+        normal = readiness_projection(provider="codex", home=home, session_id="session",
+                                      workspace=self.root, expected_runtime_sha256=before)
+        self.assertEqual(normal["capabilities"]["session_context"]["status"], "live_verified")
+        helper.write_text("# changed validation\n", encoding="utf-8")
+        after = artifact_identity(artifact, provider="codex")
+        self.assertNotEqual(before, after)
+        changed = readiness_projection(provider="codex", home=home, session_id="session",
+                                       workspace=self.root, expected_runtime_sha256=after)
+        self.assertEqual(changed["stale_runtime_rows"], 1)
+        self.assertNotEqual(changed["capabilities"]["session_context"]["status"], "live_verified")
+
+    def test_missing_shared_dependency_is_not_artifact_ready(self) -> None:
+        for provider in ("claude", "codex"):
+            artifact = self.artifact(provider)
+            runtime = artifact / ("runtime/scripts/kb" if provider == "codex" else "scripts/kb")
+            for name in ("windows_source_io.py", "windows_secure_store.py", "guardian_advisory.py", "pipe_readiness.py"):
+                with self.subTest(provider=provider, dependency=name):
+                    missing = runtime / name
+                    original = missing.read_bytes()
+                    try:
+                        missing.unlink()
+                        with self.assertRaisesRegex(HostCapabilityError, name):
+                            validate_artifact(artifact, provider=provider)
+                    finally:
+                        missing.write_bytes(original)
+
+    def test_fixed_package_dependency_invalidates_source_identity_only_for_codex(self) -> None:
+        source = self.root / "checkout"
+        module = source / "scripts/kb/host_capabilities.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("# source contract\n", encoding="utf-8")
+        plugin = source / "integrations/codex/plugins/sulde"
+        (plugin / ".codex-plugin").mkdir(parents=True)
+        (plugin / ".codex-plugin/plugin.json").write_text("{}", encoding="utf-8")
+        helper = module.with_name("codex_hook_package.py")
+        helper.write_text("# before\n", encoding="utf-8")
+        with mock.patch("host_capabilities.__file__", str(module)):
+            before = runtime_identity("codex")
+            claude_before = runtime_identity("claude")
+            helper.write_text("# after\n", encoding="utf-8")
+            self.assertNotEqual(before, runtime_identity("codex"))
+            self.assertEqual(claude_before, runtime_identity("claude"))
+
+    def test_native_store_dependency_changes_packaged_identity(self) -> None:
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                artifact = self.artifact(provider)
+                runtime = artifact / ("runtime/scripts/kb" if provider == "codex" else "scripts/kb")
+                for name in ("windows_secure_store.py", "pipe_readiness.py"):
+                    helper = runtime / name
+                    helper.write_bytes(b"# original native dependency\n")
+                    before = artifact_identity(artifact, provider=provider)
+                    helper.write_bytes(b"# changed native dependency\n")
+                    self.assertNotEqual(before, artifact_identity(artifact, provider=provider))
+
+    def test_native_store_dependency_changes_source_identity(self) -> None:
+        source = self.root / "checkout"
+        module = source / "scripts/kb/host_capabilities.py"
+        module.parent.mkdir(parents=True)
+        module.write_bytes(b"# source contract\n")
+        plugin = source / "integrations/codex/plugins/sulde"
+        (plugin / ".codex-plugin").mkdir(parents=True)
+        (plugin / ".codex-plugin/plugin.json").write_bytes(b"{}")
+        for name in ("windows_secure_store.py", "pipe_readiness.py"):
+            helper = module.with_name(name)
+            helper.write_bytes(b"# original native dependency\n")
+            with mock.patch("host_capabilities.__file__", str(module)):
+                before = runtime_identity("codex")
+                helper.write_bytes(b"# changed native dependency\n")
+                self.assertNotEqual(before, runtime_identity("codex"))
 
     def test_rejects_double_registration_and_missing_lifecycle_hook(self) -> None:
         artifact = self.artifact("codex")
@@ -983,7 +1067,16 @@ class HostCapabilityContractTests(unittest.TestCase):
         self.assertEqual(set(paths), {home / "runtime" / "host-provenance.key"})
         key = paths[0]
         self.assertEqual(len(key.read_bytes()), 32)
-        self.assertEqual(key.stat().st_mode & 0o077, 0)
+        if os.name == "nt":
+            from windows_secure_store import Directory
+            parent = Directory(key.parent)
+            try:
+                descriptor = parent.open(key.name, os.O_RDONLY)
+                os.close(descriptor)
+            finally:
+                parent.close()
+        else:
+            self.assertEqual(key.stat().st_mode & 0o077, 0)
 
     @unittest.skipIf(os.name == "nt", "symlink creation may require Windows developer mode")
     def test_provenance_key_never_follows_a_preplanted_symlink(self) -> None:

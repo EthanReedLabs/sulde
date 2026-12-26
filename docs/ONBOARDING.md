@@ -1,7 +1,13 @@
-# sulde-cc Onboarding — 给新项目 / 老项目接入用
+# sulde-cc Onboarding — 历史接入指南（v0.1 / v0.2）
+
+> 当前接入请先读 [README](../README.md#install--新设备接入指南) 和
+> [跨宿主协议与适配器契约](dual-runtime-contract.md)。Sulde 的产品定位是宿主无关、
+> 协议驱动的 Agent Harness，不限于 Claude Code/Codex 或移动工程。
+> 下文保留早期版本的安装命令、依赖、规划与平台示例作历史参考；其中“当前 release”、
+> “实施中”和 mobile-only 均指当时版本，不是当前状态或后续接入限制。
 
 > 适用对象:任何想用 sulde-cc 协调多端 Claude Code 工作流的项目(coordinator + N Dev sessions)。
-> 适用版本:v0.1.x(当前 release)。v0.2.0 mobile-first 设计完成,实施中 — 见 `V0.2.0-DESIGN-v2.md`。
+> 适用版本:v0.1.x(当前 release)。v0.2.0 mobile-first 设计完成,实施中 — 见 `dual-runtime-contract.md`。
 > 替代关系:本 doc 比 `GETTING_STARTED.md` 更完整 — 增加老项目接入路径 + 非 GitHub install + project-private skill 机制。
 
 ---
@@ -32,7 +38,7 @@
 ### 方案 A:GitHub 公开仓库(最简单)
 
 ```
-/plugin marketplace add EthanReedLabs/sulde-cc
+/plugin marketplace add EthanReedLabs/sulde
 /plugin install sulde-cc@sulde-cc
 ```
 
@@ -42,14 +48,14 @@
 
 ```sh
 # 先 clone 到你能访问的本地路径
-git clone https://github.com/EthanReedLabs/sulde-cc.git /Users/you/path/to/sulde-cc
+git clone https://github.com/EthanReedLabs/sulde.git ~/workspace/path/to/sulde
 
 # 或从你的 fork
-git clone git@github.com:your-org/sulde-cc-fork.git /Users/you/path/to/sulde-cc
+git clone https://github.com/your-org/sulde-fork.git ~/workspace/path/to/sulde
 ```
 
 ```
-/plugin marketplace add /Users/you/path/to/sulde-cc
+/plugin marketplace add ~/workspace/path/to/sulde
 /plugin install sulde-cc@sulde-cc
 ```
 
@@ -58,7 +64,7 @@ git clone git@github.com:your-org/sulde-cc-fork.git /Users/you/path/to/sulde-cc
 ### 方案 C:内网 git server
 
 ```
-/plugin marketplace add ssh://git@gitlab.company.com/team/sulde-cc.git
+/plugin marketplace add ssh://git@example.com/team/sulde.git
 /plugin install sulde-cc@sulde-cc
 ```
 
@@ -72,7 +78,7 @@ git clone git@github.com:your-org/sulde-cc-fork.git /Users/you/path/to/sulde-cc
 
 ```sh
 # 打包方(可联网机器)
-cd ~/path/to/sulde-cc-parent     # 含 sulde-cc/ 的父目录
+cd ~/path/to/sulde-parent     # 含 sulde-cc/ 的父目录
 tar czf sulde-cc-v0.1.1.tar.gz sulde-cc/
 
 # 分发方(气隙机器)
@@ -149,7 +155,7 @@ design_source:                   # 可选 — 无设计稿就整段删
 team:                            # 每个 frontend 至少 1 个 git alias
   - alias: as-a
     name: Alice Liu
-    email: alice@company.com
+    email: alice@example.com
     frontend: web
 
 project:
@@ -172,7 +178,7 @@ cp "$SULDE/template/frontend-a/CLAUDE.md.template" ./web/CLAUDE.md
 ### Step 5 — 配 git alias(每个 team member 1 次,2 min)
 
 ```sh
-git config alias.as-a "commit --author='Alice Liu <alice@company.com>'"
+git config alias.as-a "commit --author='Alice Liu <alice@example.com>'"
 # 每个 alias 一条
 ```
 
@@ -299,11 +305,11 @@ design_source:                   # 老项目无设计稿 → 删整段
 team:                            # 列已有团队 git identity
   - alias: as-alice
     name: Alice Liu
-    email: alice@company.com
+    email: alice@example.com
     frontend: web
   - alias: as-bob
     name: Bob Zhang
-    email: bob@company.com
+    email: bob@example.com
     frontend: api
 
 project:
@@ -358,7 +364,7 @@ fi
 2. 团队适应 1-3 个月,熟悉 task md / handoff 流程
 3. 再加 git pre-commit(选 A 或 B)
 
-v0.2.0 完工后:`enforcement_level: lenient` 起步 + 7 天 grace period 自动 enforce 软化(详 `V0.2.0-DESIGN-v2.md §2.3`)。
+v0.2.0 完工后:`enforcement_level: lenient` 起步 + 7 天 grace period 自动 enforce 软化(详 `dual-runtime-contract.md`)。
 
 ### Step 6 — 渐进采纳 docs-hub / ADR / design-truth(可选,~每月 1 项)
 
@@ -520,7 +526,7 @@ Claude Code 调用形式:`/sulde-cc:assign-android` / `/sulde-cc:assign-ios`(plu
 
 ## 7. v0.2.0 mobile-first 预览(实施中)
 
-完整设计 → `V0.2.0-DESIGN-v2.md` + `ROADMAP-v2.md`。
+完整设计 → `dual-runtime-contract.md` + `../CHANGELOG.md`。
 
 v0.2.0 主要差异(实施完工后):
 
@@ -533,7 +539,7 @@ v0.2.0 主要差异(实施完工后):
 | Commands | 0 | 8(init / migrate / 5 add-* / end-grace)|
 | 跨 OS | bash,Unix-like | Python 跨 macOS/Linux/Windows |
 | Onboarding 体验 | 手动 4 步(15 min)| `/sulde-init` 自动 8 步(5 min)+ 7 day grace period |
-| License | MIT | BSL v1.1(v0.1.0 仍 MIT 永久 grant)|
+| License | MIT | MIT|
 | 升级路径 | n/a | `/sulde-migrate-from-v0.1.0` 自动 patch backward-compat |
 
 **v0.2.0 完工 ETA**:取决于 P1 实施启动时机。设计 spec 稳定,工时 ~30h(分 4 phase / 4 session)。
@@ -614,7 +620,7 @@ v0.1.x 无 pre-commit hook,不会。v0.2.0 实施后 pre-commit 默认拦 main/d
 
 ### Q7: v0.2.0 出来后怎么升级?
 
-(v0.2.0 完工后)`/sulde-migrate-from-v0.1.0` 自动 patch `.sulde-config.yaml` + 备份原 file 为 `.sulde-config.yaml.v0.1.0-backup`。详 `V0.2.0-DESIGN-v2.md §9`。
+(v0.2.0 完工后)`/sulde-migrate-from-v0.1.0` 自动 patch `.sulde-config.yaml` + 备份原 file 为 `.sulde-config.yaml.v0.1.0-backup`。详 `dual-runtime-contract.md`。
 
 ### Q8: GitHub 上看到 main 分支有 21 个 skill,但 README 写 "3 core skills",是 bug 吗?
 
@@ -622,7 +628,7 @@ v0.1.x 无 pre-commit hook,不会。v0.2.0 实施后 pre-commit 默认拦 main/d
 
 | 装哪个 | 命令 | 内容 |
 |---|---|---|
-| 通用 / 新项目用 | `/plugin marketplace add EthanReedLabs/sulde-cc@v0.1.0`(若支持 tag 参数)或先 clone 再 `git checkout v0.1.0` 本地装 | 3 generic skill,无项目特定信息 |
+| 通用 / 新项目用 | `/plugin marketplace add EthanReedLabs/sulde@v0.1.0`(若支持 tag 参数)或先 clone 再 `git checkout v0.1.0` 本地装 | 3 generic skill,无项目特定信息 |
 | 看作者私人沉淀 / 借鉴 | `/plugin install sulde-cc@sulde-cc`(默认 main = v0.1.1)| 21 skill 含 <project> 项目特定细节 |
 
 ### Q9: Windows 用户能用吗?
@@ -652,15 +658,15 @@ v0.2.0+ 全 Python 化跨 OS,Windows native 完整支持。
 | [`GETTING_STARTED.md`](GETTING_STARTED.md) | v0.1.x 15-min walkthrough(本 doc 是其超集)|
 | **`ONBOARDING.md`(本 doc)** | **完整 onboarding(新 + 老项目 + 非 GitHub + private skill)** |
 | [`METHODOLOGY.md`](METHODOLOGY.md) | 7 层金字塔方法论(为什么需要 coordinator + N Dev)|
-| [`V0.2.0-DESIGN-v2.md`](V0.2.0-DESIGN-v2.md) | v0.2.0 mobile-first 完整设计 spec(实施中)|
-| [`ROADMAP-v2.md`](ROADMAP-v2.md) | v0.2.0 P1-P4 实施 roadmap |
-| [`V0.2.0-DESIGN-REVIEW.md`](V0.2.0-DESIGN-REVIEW.md) | v1 → v2 review + 2 次实证 + 自审 audit log |
+| [`dual-runtime-contract.md`](dual-runtime-contract.md) | v0.2.0 mobile-first 完整设计 spec(实施中)|
+| [`CHANGELOG.md`](../CHANGELOG.md) | v0.2.0 P1-P4 实施 roadmap |
+| [`guardian-advisory.md`](guardian-advisory.md) | v1 → v2 review + 2 次实证 + 自审 audit log |
 
 ---
 
 ## 11. 反馈 / 问题
 
-- GitHub Issues:https://github.com/EthanReedLabs/sulde-cc/issues
+- GitHub Issues:https://github.com/EthanReedLabs/sulde/issues
 - 私人 fork 问题:联系本 fork owner
 
-**License**:v0.1.x MIT 永久 grant。v0.2.0+ 切 BSL v1.1(实施完工后)。
+**License**:v0.1.x MIT 永久 grant。v0.2.0+ 切 MIT。

@@ -17,12 +17,15 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from sulde.loader import load_module as _load_module
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
 
-from generation_guard import (  # noqa: E402
-    GenerationGuardError,
-    plan_retired_reclamation,
-)
+_guard = _load_module(Path(__file__).resolve().with_name("generation_guard.py"), name="generation_guard")
+GenerationGuardError = _guard.GenerationGuardError
+plan_retired_reclamation = _guard.plan_retired_reclamation
 
 
 def parse_args() -> argparse.Namespace:

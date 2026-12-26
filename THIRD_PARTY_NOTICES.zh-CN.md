@@ -9,7 +9,7 @@
 ## 分发范围
 
 源码打包流程携带 Sulde 代码、文档和空知识容器，不在插件产物内安装 Python 包或下载
-模型权重。初始化脚本另行安装依赖、下载模型到用户的数据环境。Claude Code 与 Codex
+模型权重。初始化脚本另行安装依赖、下载模型到用户的数据环境。Claude Code、Codex 与 Antigravity (agy)
 是独立宿主产品，其可执行文件不包含在插件内。
 
 本文是源码依赖清单，**不是已解析的完整 SBOM，也不是离线分发所需的全部通知文件**。
@@ -55,3 +55,5 @@ FastEmbed 将模型名称解析为实际下载件。本仓库没有锁定转换�
 
 这些记录补充[许可说明](docs/LICENSING.zh-CN.md)。产品名仅用于标识集成点和来源，
 不表示上游认可 Sulde，或相关产品归 Sulde 所有。
+
+可选 PostgreSQL 存储适配依赖：`psycopg[binary]>=3.1`（LGPL-3.0-only）。

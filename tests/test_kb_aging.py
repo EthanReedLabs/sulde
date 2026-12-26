@@ -26,7 +26,7 @@ class KBAgingTests(unittest.TestCase):
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Fixture"], check=True)
-        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "fixture@example.test"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "fixture@example.com"], check=True)
 
         old = datetime.now(timezone.utc) - timedelta(days=120)
         self.write_document("knowledge/tech-docs/旧零采纳.md", "tech-docs/旧零采纳")

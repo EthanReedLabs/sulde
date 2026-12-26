@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One success gate for managed-run, intent, approval, and cleanup truth."""
+"""One success gate for managed-run advisory evidence and run-ledger cleanup truth."""
 
 from __future__ import annotations
 
@@ -9,46 +9,19 @@ from typing import Any, Mapping
 from execution_backend import ExecutionBackendError, replay_run_ledger
 
 
-ZERO_FIELDS = {
-    "active_skills": "unclosed Skill lifecycle",
-    "open_events": "unfinished tool/MCP event",
-    "pending_verifications": "unverified material effect",
-    "effect_unknown": "external effect with unknown outcome",
-    "interventions_open": "unresolved effect intervention",
-    "corrections_open": "unapplied correction intervention",
-    "approvals_open": "unanswered approval question",
-    "authorized_events": "unconsumed event authorization",
-    "integrity_breaches": "control artifact integrity breach",
-    "denials": "denied execution event",
-}
-
-
 def terminal_invariant_failures(
     guardian: Mapping[str, Any],
     run_ledger_path: Path,
 ) -> list[str]:
     """Return every independently provable reason a run is not publishable."""
     failures: list[str] = []
-    if guardian.get("schema") != "sulde-guardian-summary-v1":
+    if guardian.get("schema") != "sulde-managed-advisory-summary-v1":
         failures.append("guardian summary schema is missing or unsupported")
-    if guardian.get("policy_unchanged") is not True:
-        failures.append("intent policy changed during agent execution")
-    if guardian.get("integrity_ok") is not True:
-        failures.append("intent/audit/effect/approval integrity is not proven")
-    if guardian.get("status") != "active":
-        failures.append(
-            f"intent contract terminal status is {guardian.get('status')!r}, expected 'active'"
-        )
-    if guardian.get("pending_proposal") is True:
-        failures.append("intent contract still has a pending proposal")
-    for field, label in ZERO_FIELDS.items():
-        try:
-            count = int(guardian.get(field, 0))
-        except (TypeError, ValueError):
-            failures.append(f"guardian {field} count is invalid")
-            continue
-        if count:
-            failures.append(f"guardian has {count} {label}(s)")
+    else:
+        if guardian.get("authorizing") is not False or guardian.get("legacy_state_consulted") is not False:
+            failures.append("advisory evidence has invalid authority flags")
+        if guardian.get("integrity_breaches"):
+            failures.append("task control evidence changed; verification is inconclusive")
 
     execution = guardian.get("execution")
     if not isinstance(execution, Mapping):

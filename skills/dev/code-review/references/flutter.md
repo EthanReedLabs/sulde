@@ -12,8 +12,9 @@
 | Const constructors | 凡能 const 的 widget / config 必加 `const`(rebuild 性能)|
 | Null safety | 强解(`!`)只在已 verify 非 null 处用 |
 | Platform channel | iOS + Android 实现对称 / 错误码统一 |
-| git 身份 + 分支 + AI 痕迹 | 同 Android / iOS |
-| commit message | 中文拟人化 |
+| 项目规则 | 核对本项目的身份、分支和架构约定；下列检查仅在适用时采用 |
+| 来源与表达 | 保留 API/模型名、许可证和生成声明；不按关键词判质量 |
+| commit message | 按项目语言准确说明实际改动，不伪装作者 |
 | pubspec.yaml | 依赖版本固定到 minor(不用 `^`)对生产 build |
 | `lib/core_ui/` 改动 | 必走协调端 task md |
 

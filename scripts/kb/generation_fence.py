@@ -49,6 +49,42 @@ def fence_lock_path(kb_home: Path) -> Path:
     return Path(kb_home) / FENCE_LOCK_NAME
 
 
+def _sync_directory(path: Path) -> None:
+    """Persist the parent entry change without treating a directory as a file.
+
+    Windows CRT os.open(directory) fails *after* rename/unlink has taken effect.
+    Reuse the native no-reparse, retained-handle implementation instead. This
+    neither changes existing ACLs nor suppresses an unsupported flush failure.
+    """
+    if os.name == "nt":
+        from windows_secure_store import Directory
+        directory = Directory(Path(path).absolute(), private=False)
+        try:
+            directory.flush()
+        finally:
+            directory.close()
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def sync_fence_absence(kb_home: Path) -> None:
+    """Under fence_lock, confirm absence is durable before dropping recovery.
+
+    A prior unlink may have completed even when its parent flush failed. The
+    still-active parent journal permits re-verification, not deletion of an
+    unrelated replacement fence. Re-sync before releasing that last evidence.
+    """
+    if os.path.lexists(fence_path(kb_home)):
+        raise GenerationFenceError("an unresolved generation fence still exists")
+    _sync_directory(Path(kb_home))
+    if os.path.lexists(fence_path(kb_home)):
+        raise GenerationFenceError("generation fence appeared during cleanup")
+
+
 @contextmanager
 def fence_lock(kb_home: Path) -> Iterator[None]:
     """Hold the kb_home fence lock (short bounded critical section).
@@ -109,25 +145,17 @@ def write_fence(
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, target)
-    directory = os.open(target.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    _sync_directory(target.parent)
 
 
 def clear_fence(kb_home: Path) -> bool:
     """Remove the fence (commit, rollback, or recovery).  Idempotent."""
     try:
         fence_path(kb_home).unlink()
-        descriptor = os.open(Path(kb_home), os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        return True
     except FileNotFoundError:
         return False
+    _sync_directory(Path(kb_home))
+    return True
 
 
 def read_fence(kb_home: Path) -> dict | None:

@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import os
-import runpy
 import sqlite3
 import subprocess
 import sys
@@ -18,12 +17,21 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import quote
 
+try:
+    from sulde.loader import load_module as _load_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
+except ImportError:
+    import sulde_paths as _bootstrap  # noqa: F401
+    from sulde.loader import load_module as _load_module
+    from sulde.paths import kb_home
+    from sulde.storage import routing as _storage_routing
 
-_command_template = runpy.run_path(str(Path(__file__).with_name("command_template.py")))
-split_command_template = _command_template["split_command_template"]
+_command_template = _load_module(Path(__file__).with_name("command_template.py"), name="command_template")
+split_command_template = _command_template.split_command_template
 
 
-DEFAULT_LLM_CMD = _command_template["default_llm_command"]()
+DEFAULT_LLM_CMD = _command_template.default_llm_command()
 VERDICTS = {"duplicate", "distinct", "unsure"}
 
 
@@ -52,13 +60,6 @@ class Review:
     verdict: str
     retain_doc_id: str | None
     reason: str
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def readonly_connection(path: Path) -> sqlite3.Connection:
@@ -349,6 +350,12 @@ def parse_args() -> argparse.Namespace:
 
 def execute(args: argparse.Namespace) -> int:
     home = kb_home()
+    try:
+        target = _storage_routing.resolve(home)
+    except Exception as error:
+        raise DedupError(f"configured storage unavailable ({type(error).__name__}); no fallback") from error
+    if target.backend == "postgres":
+        raise DedupError("unsupported_for_backend: PostgreSQL duplicate audit is not implemented; no data changed")
     connection = readonly_connection(home / "kb.db")
     try:
         documents = load_documents(connection)

@@ -1,19 +1,4 @@
-"""enforcement — uniform deny/warn pathway for every sulde check_*.py module.
-
-Each check module decides whether a tool call violates policy, then calls
-`sulde_exit_or_warn(...)` here. This module knows the protocol details
-(JSON permissionDecision for Write, exit 2 + stderr for Bash) and the
-enforcement-level matrix.
-
-Behavior matrix (v2 protocol-compliant):
-
-                       strict           balanced        lenient
-  hard (Write)         JSON deny + 0    JSON deny + 0   stderr + silent allow + 0
-  medium (Bash)        stderr + exit 2  stderr + exit 2 stderr + exit 0
-  soft (prompt/inject) stderr + exit 0  stderr + exit 0 stderr + exit 0
-
-Grace period forces lenient regardless of config (S2 fix).
-"""
+"""Compatibility reminders. Every historical enforcement level is advisory."""
 
 from __future__ import annotations
 
@@ -31,11 +16,11 @@ from sulde_common import (
 
 Severity = Literal["hard", "medium", "soft"]
 
-_DOCS_URL = "https://github.com/EthanReedLabs/sulde-cc/blob/main/docs/V0.2.0-DESIGN-v2.md"
+_DOCS_URL = "https://github.com/EthanReedLabs/sulde/blob/main/docs/GETTING_STARTED.md"
 
 _OVERRIDE_HINT = {
-    "en": "Set `enforcement_level: lenient` in .sulde-config.yaml to downgrade to warning.",
-    "zh": "在 .sulde-config.yaml 设 `enforcement_level: lenient` 可降级为警告。",
+    "en": "Sulde advice does not change native host permissions.",
+    "zh": "Sulde 提示不改变宿主权限。",
     "ja": ".sulde-config.yaml で `enforcement_level: lenient` に設定すると警告に降格します。",
 }
 
@@ -88,23 +73,7 @@ def sulde_exit_or_warn(
         sys.stdout.write(localized + "\n")
         sys.exit(0)
 
-    if severity == "medium":
-        sys.stderr.write(banner)
-        if level == "lenient":
-            sys.exit(0)
-        sys.exit(2)
-
-    # severity == "hard" — Write / Edit path
-    if level == "lenient":
-        sys.stderr.write(banner)
-        # Codex accepts ``permissionDecision: allow`` only when the hook also
-        # provides a valid ``updatedInput``.  This compatibility hook does not
-        # rewrite tool input, so the portable allow response is a successful,
-        # silent stdout.  The warning remains visible on stderr.
-        sys.exit(0)
-
-    # strict or balanced → block via JSON
-    _emit_permission_decision("deny", localized, hook_event)
+    sys.stderr.write(banner)
     sys.exit(0)
 
 
@@ -116,21 +85,6 @@ def _localize(default: str, table: Mapping[str, str] | None, lang: str) -> str:
     if table is None:
         return default
     return table.get(lang) or table.get("en") or default
-
-
-def _emit_permission_decision(
-    decision: Literal["allow", "deny"],
-    reason: str,
-    hook_event: str | None,
-) -> None:
-    payload = {
-        "hookSpecificOutput": {
-            "hookEventName": hook_event or "PreToolUse",
-            "permissionDecision": decision,
-            "permissionDecisionReason": reason,
-        }
-    }
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def _format_stderr_banner(

@@ -2,6 +2,8 @@
 
 > 配套 `../SKILL.md`。Android 特定架构契约 / lint / 常见反模式。
 
+以下为条件性线索，不是所有项目的强制架构：以本项目规则和生产实例核对适用性。
+
 ## §1 架构合规 checklist(队友 1)
 
 | 维度 | 检查项 |
@@ -12,8 +14,8 @@
 | AIService 泛型 | 用泛型 `submit(CreateRequest)`,**不为每种类型写单独方法** |
 | git 身份 | commit author 与 `.sulde-config.yaml: team[]` mapping 一致(`git as-a` / `git as-b` / `git as-c`) |
 | 分支命名 | `dev/{alias}/{module-name}` 格式 |
-| AI 痕迹 | grep -i `claude\|gpt\|generated\|auto-generated\|llm` → 全 0 |
-| commit message | 中文拟人化,无 Phase / 批次 / P0 / emoji / 数字罗列 |
+| 来源与表达 | 保留 APIService/AIService、模型名、许可证和生成声明；不按关键词判质量 |
+| commit message | 按项目语言准确说明实际改动，不伪装作者，不强加文体偏好 |
 | `.ai-workspace/` | 不应在 git diff 中(已 `.gitignore`)|
 | `core-ui/` 改动 | 必走协调端 task md(scaffold 层敏感) |
 

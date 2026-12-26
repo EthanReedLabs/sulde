@@ -9,6 +9,11 @@ import os
 import sys
 from pathlib import Path
 
+try:
+    from sulde.paths import kb_home
+except ImportError:
+    from sulde_paths import kb_home
+
 from event_observer import (
     CORRELATION_KEYS,
     DOMAINS,
@@ -17,20 +22,13 @@ from event_observer import (
 )
 from observation_privacy import (
     ObservationPrivacyError,
-    export_approved,
+    export_advisory,
     load_export_proposal,
     load_policy,
-    prepare_export,
+    prepare_advisory_export,
     privacy_envelope,
     set_mode,
 )
-
-
-def kb_home() -> Path:
-    configured = os.environ.get("SULDE_KB_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".sulde" / "data" / "kb"
 
 
 def _correlations(values: list[str]) -> dict[str, str]:
@@ -65,12 +63,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--domain", choices=sorted(DOMAINS), action="append", default=[])
     parser.add_argument(
         "--provider",
-        choices=("claude", "codex", "import", "system", "unknown"),
+        choices=("claude", "codex", "agy", "import", "system", "unknown"),
         action="append",
         default=[],
     )
     parser.add_argument("--correlate", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--source-offset", type=int, default=0)
+    parser.add_argument("--include-sources", action="store_true")
     parser.add_argument("--mode", choices=("local", "approved-export", "disabled"))
     parser.add_argument("--contract", type=Path)
     parser.add_argument("--output", type=Path)
@@ -105,34 +105,42 @@ def main() -> int:
 
         correlations = _correlations(args.correlate)
         if args.action == "export":
-            if args.contract is None or not args.proposal:
-                raise ObservationPrivacyError("export requires --contract and --proposal")
+            if not args.proposal:
+                raise ObservationPrivacyError("export requires --proposal; Agent confirms scope before invoking")
             load_export_proposal(args.home.expanduser(), args.proposal)
-            result = export_approved(
+            result = export_advisory(
                 args.home.expanduser(),
-                args.contract.expanduser(),
+                args.contract.expanduser() if args.contract else None,
                 args.proposal,
             )
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
 
-        snapshot = collect_snapshot(
-            args.home.expanduser(),
-            workspaces=args.workspace,
-            domains=args.domain,
-            providers=args.provider,
-            correlations=correlations,
-            limit=args.limit,
-            include_events=args.action in {"events", "prepare-export"},
-        )
+        if args.action in {"summary", "events"}:
+            from event_query import collect_query
+            snapshot = collect_query(
+                args.home.expanduser(), workspaces=args.workspace, domains=args.domain,
+                providers=args.provider, correlations=correlations,
+                limit=args.limit if args.limit is not None else 50,
+                include_events=args.action == "events", include_sources=args.include_sources,
+                source_offset=args.source_offset,
+            )
+        else:
+            if args.source_offset or args.include_sources:
+                raise EventContractError("source paging/detail flags apply only to summary/events")
+            snapshot = collect_snapshot(
+                args.home.expanduser(), workspaces=args.workspace, domains=args.domain,
+                providers=args.provider, correlations=correlations, limit=args.limit,
+                include_events=args.action == "prepare-export",
+            )
         if args.action == "prepare-export":
-            if args.contract is None or args.output is None:
+            if args.output is None:
                 raise ObservationPrivacyError(
-                    "prepare-export requires --contract and --output"
+                    "prepare-export requires --output"
                 )
-            card = prepare_export(
+            card = prepare_advisory_export(
                 args.home.expanduser(),
-                args.contract.expanduser(),
+                args.contract.expanduser() if args.contract else None,
                 output=args.output,
                 snapshot=snapshot,
                 workspaces=args.workspace,
@@ -147,24 +155,7 @@ def main() -> int:
         print(f"ERROR event-observer: {error}", file=sys.stderr)
         return 2
 
-    if args.action == "summary":
-        payload = {
-            "schema": snapshot["schema"],
-            "stateVersion": snapshot["stateVersion"],
-            "asOfSeq": snapshot["asOfSeq"],
-            "sourceRevision": snapshot["sourceRevision"],
-            "generated_at": snapshot["generated_at"],
-            "read_only": snapshot["read_only"],
-            "authoritative_sources_unchanged": snapshot[
-                "authoritative_sources_unchanged"
-            ],
-            "privacy": snapshot["privacy"],
-            "projectionCache": snapshot["projectionCache"],
-            "summary": snapshot["summary"],
-        }
-    else:
-        payload = snapshot
-    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(snapshot, ensure_ascii=False, sort_keys=True))
     if args.action == "verify":
         if snapshot["summary"]["contract_healthy"] is False:
             return 1

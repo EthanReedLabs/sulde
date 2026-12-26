@@ -42,8 +42,8 @@ def normalize(payload: Any, *, extracted_by: str | None = None, bounded: bool = 
     actor = payload.get("extracted_by", extracted_by)
     # No implicit Claude attribution. A caller must supply an explicit source;
     # an ordinary process environment is not a trusted current-session identity.
-    if not isinstance(actor, str) or actor not in {"claude", "codex", "import"}:
-        raise ValueError("extracted_by is required: claude, codex, or import")
+    if not isinstance(actor, str) or actor not in {"claude", "codex", "agy", "import"}:
+        raise ValueError("extracted_by is required: claude, codex, agy, or import")
     if extracted_by is not None and "extracted_by" in payload and actor != extracted_by:
         raise ValueError("extracted_by conflicts with the explicit caller attribution")
     entities, edges = payload.get("entities", []), payload.get("edges", [])
@@ -152,7 +152,7 @@ def input_schema() -> dict[str, Any]:
     string = {"type": "string", "minLength": 1, "maxLength": MAX_TEXT}
     return {"type": "object", "required": ["entities", "edges", "extracted_by"],
             "additionalProperties": False, "properties": {
-                "extracted_by": {"type": "string", "enum": ["claude", "codex"]},
+                "extracted_by": {"type": "string", "enum": ["claude", "codex", "agy"]},
                 "entities": {"type": "array", "minItems": 1, "maxItems": MAX_ENTITIES,
                     "items": {"type": "object", "required": ["name", "type"], "additionalProperties": False,
                               "properties": {"name": dict(string), "type": dict(string)}}},

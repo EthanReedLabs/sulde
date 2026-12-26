@@ -12,14 +12,27 @@ from pathlib import Path
 import subprocess
 import sys
 
+PLATFORM_RULES = Path(__file__).resolve().parents[1] / "kb/platform_runtime.py"
+try:
+    from sulde.platform.runtime import PYTHON_RANGE
+except ImportError:
+    import importlib.util as _iu
+    _spec = _iu.spec_from_file_location("sulde.platform.runtime", Path(__file__).resolve().parents[2] / "sulde/platform/runtime.py")
+    assert _spec is not None and _spec.loader is not None
+    _mod = _iu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    PYTHON_RANGE = _mod.PYTHON_RANGE
+
 SCHEMA = "sulde-python-environment-v1"
 REPAIR = ("Create an explicitly chosen isolated venv, install hooks/requirements.txt there "
           "with approval, then invoke prepare/verify/install with that venv's Python and "
           "SULDE_CANDIDATE_PYTHON pointing to it. No system Python was modified.")
 PROBE = r'''
-import hashlib, json, pathlib, re, sqlite3, ssl, sys, venv
-if not ((3, 10) <= sys.version_info[:2] <= (3, 14)):
-    raise RuntimeError("supported Python versions: 3.10 through 3.14")
+import hashlib, json, pathlib, re, runpy, sqlite3, ssl, sys, venv
+minimum, maximum = json.loads(sys.argv[1])
+if not (tuple(minimum) <= sys.version_info[:2] <= tuple(maximum)):
+    raise RuntimeError("supported Python versions: %s.%s through %s.%s" % (*minimum, *maximum))
+platform_profile = runpy.run_path(sys.argv[2])["platform_profile"]()
 import yaml
 version = tuple(int(x) for x in re.match(r"^(\d+)\.(\d+)", yaml.__version__).groups())
 if version < (6, 0):
@@ -31,7 +44,7 @@ for path in sorted(root.rglob("*")):
         entries.append([str(path.relative_to(root)), hashlib.sha256(path.read_bytes()).hexdigest()])
 print(json.dumps({"version": list(sys.version_info[:3]), "implementation": sys.implementation.name,
  "cache_tag": sys.implementation.cache_tag, "prefix": str(pathlib.Path(sys.prefix).resolve()),
- "base_prefix": str(pathlib.Path(sys.base_prefix).resolve()),
+ "base_prefix": str(pathlib.Path(sys.base_prefix).resolve()), "platform_profile": platform_profile,
  "dependencies": {"PyYAML": {"version": yaml.__version__, "root": str(root),
     "content_sha256": hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()},
     "sqlite3": sqlite3.sqlite_version, "ssl": ssl.OPENSSL_VERSION, "venv": "available"}}))
@@ -53,7 +66,8 @@ def inspect_python(interpreter: Path) -> dict:
     try:
         binary = selected.resolve(strict=True)
         before = hashlib.sha256(binary.read_bytes()).hexdigest()
-        result = subprocess.run([str(selected), "-I", "-B", "-c", PROBE],
+        result = subprocess.run([str(selected), "-I", "-B", "-c", PROBE,
+                                 json.dumps(PYTHON_RANGE), str(PLATFORM_RULES)],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         if result.returncode:
             reason = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "probe failed"

@@ -1,0 +1,44 @@
+{
+  "sulde": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "scripts\\run-hook.cmd SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "scripts\\run-hook.cmd PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts\\run-hook.cmd PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "scripts\\run-hook.cmd PostInvocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "scripts\\run-hook.cmd Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

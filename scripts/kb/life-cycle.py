@@ -19,13 +19,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from operational_readiness import project as operational_readiness_projection  # noqa: E402
-from sulde_paths import kb_home as canonical_kb_home
+from sulde_paths import kb_home  # noqa: E402
 from life_health import aggregate as aggregate_problems, domains as health_domains
 from experience_maintenance import maintenance as experience_maintenance
-from production_recovery_readiness import (  # noqa: E402
-    observe_recovery_truth,
-    provision_recovery_key,
-)
+from experience_maintenance import engineering_maintenance
 
 
 L2_SCRIPT = Path(__file__).with_name("l2-draft.py")
@@ -47,10 +44,6 @@ SCHEDULER_EXECUTION_GATES = {
     "runtime_root_matches",
     "runtime_tree_digest_matches",
 }
-
-
-def kb_home() -> Path:
-    return canonical_kb_home()
 
 
 def now_iso() -> str:
@@ -118,7 +111,7 @@ def l3_projection(home: Path) -> dict[str, Any]:
         items.append({key: row.get(key) for key in (
             "slug", "status", "task_type", "brief_path", "branch", "worktree",
             "verify_scope", "executed_at", "diagnosed_at", "failure_reason",
-            "pause_reason", "intervention_reason", "intervention_ids",
+            "pause_reason",
             "execution_started_at", "awaiting_human_at", "aborted_at",
         ) if row.get(key) is not None})
     actionable = counts.get("approved", 0)
@@ -152,7 +145,7 @@ def l3_projection(home: Path) -> dict[str, Any]:
             "authorize": "human approval record",
             "execute": "isolated git worktree via selected Sulde agent provider",
             "verify": "agent-runtime.py verify + project tests + mem-golden",
-            "adjudicate_unknown": "durable intervention inbox + human CLI decision + identity-guarded resume",
+            "adjudicate_unknown": "human review and explicit disposition",
             "integrate": "reviewed branch candidate; protected operation remains human-owned",
         },
     }
@@ -252,7 +245,7 @@ def closed_loop_projection(
     *,
     readback: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
-    """Report independently evidenced loop dimensions and authority gates."""
+    """Project L2-L4 advisory lifecycle readiness without claiming execution authority."""
     evidence = readback or {}
     interactive = (
         operational.get("interactive_readiness")
@@ -265,20 +258,6 @@ def closed_loop_projection(
         else {}
     )
     gates = interactive.get("gates") if isinstance(interactive.get("gates"), dict) else {}
-    items = l3.get("items") if isinstance(l3.get("items"), list) else []
-    awaiting = [
-        row for row in items
-        if isinstance(row, dict) and row.get("status") == "awaiting_human"
-    ]
-    interventions_bound = all(
-        isinstance(row.get("intervention_ids"), list) and bool(row["intervention_ids"])
-        for row in awaiting
-    )
-    effect = (
-        operational.get("effect_truth")
-        if isinstance(operational.get("effect_truth"), dict)
-        else {}
-    )
     closure_counts = (
         l3.get("closure_counts")
         if isinstance(l3.get("closure_counts"), dict)
@@ -311,84 +290,46 @@ def closed_loop_projection(
                 and no_unresolved
             ),
         }
-        human_gates = {
-            "preserved": False,
-            "current_permission_pairing": False,
-            "unknown_effects_fail_closed": bool(interventions_bound),
-            "reason": "scheduler delivery does not prove a current human decision lane",
-        }
-        identity_resume = {
-            "guarded": False,
-            "current_session_bound": False,
-            "workspace_bound": False,
-            "formal_continuation_only": True,
-            "authority_transferred": False,
-            "reason": "no current interactive session identity",
-        }
+        interactive_session_ready = False
     else:
+        artifact_ready = bool(gates.get("artifact_generation_ready"))
+        host_ready = bool(
+            gates.get("host_interactive_fresh")
+            and gates.get("host_supervision_fresh")
+        )
         dimensions = {
             "sense": bool(evidence.get("l2") and gates.get("host_interactive_fresh")),
-            "persist": bool(all_persisted and gates.get("contract_active")),
-            "decide": bool(evidence.get("l4") and gates.get("contract_active")),
+            "persist": bool(all_persisted and artifact_ready),
+            "decide": bool(evidence.get("l4") and artifact_ready),
             "act": bool(
                 evidence.get("l3")
                 and l3.get("status") in {"ready", "running"}
-                and gates.get("contract_enforced")
+                and host_ready
             ),
             "verify": bool(
                 evidence.get("l3")
                 and no_l3_failure
                 and no_unresolved
-                and effect.get("status") == "clear"
+                and host_ready
             ),
         }
-        human_gates = {
-            "preserved": bool(
-                gates.get("contract_active")
-                and gates.get("permission_request_fresh")
-                and gates.get("native_decision_pairing_settled")
-                and interventions_bound
-            ),
-            "current_permission_pairing": bool(
-                gates.get("native_decision_pairing_settled")
-            ),
-            "unknown_effects_fail_closed": bool(
-                gates.get("contract_active")
-                and interventions_bound
-                and (
-                    (not awaiting and effect.get("status") == "clear")
-                    or l3.get("status") == "awaiting_human"
-                )
-            ),
-            "reason": "",
-        }
-        identity_resume = {
-            "guarded": bool(
-                gates.get("contract_active")
-                and interventions_bound
-                and gates.get("current_session_bound")
-                and gates.get("workspace_bound")
-                and gates.get("task_lane_bound")
-                and gates.get("native_decision_pairing_settled")
-            ),
-            "current_session_bound": bool(gates.get("current_session_bound")),
-            "workspace_bound": bool(gates.get("workspace_bound")),
-            "formal_continuation_only": True,
-            "authority_transferred": False,
-            "reason": "",
-        }
+        interactive_session_ready = bool(
+            artifact_ready
+            and gates.get("current_session_bound")
+            and gates.get("workspace_bound")
+            and host_ready
+        )
     overall = bool(
         all(dimensions.values())
-        and human_gates["preserved"]
-        and human_gates["unknown_effects_fail_closed"]
-        and identity_resume["guarded"]
+        and interactive_session_ready
         and evolution.get("status") == "ready"
     )
     return {
         "schema": "sulde-closed-loop-projection-v2",
+        "scope": "advisory_lifecycle",
+        "execution_authority": False,
+        "interactive_session_observed": not scheduler_scope,
         "dimensions": dimensions,
-        "human_gates": human_gates,
-        "identity_resume": identity_resume,
         "evolution_ready": evolution.get("status") == "ready",
         "readback": dict(sorted(evidence.items())),
         "overall_ready": overall,
@@ -397,9 +338,6 @@ def closed_loop_projection(
         "decide": dimensions["decide"],
         "act_within_boundary": dimensions["act"],
         "verify": dimensions["verify"],
-        "human_gates_preserved": human_gates["preserved"],
-        "unknown_effects_fail_closed": human_gates["unknown_effects_fail_closed"],
-        "identity_guarded_resume": identity_resume["guarded"],
         "evolve_organs": evolution.get("status") == "ready",
     }
 
@@ -409,9 +347,10 @@ def build(
     apply: bool = False,
     *,
     scheduler_probe: dict[str, Any] | None = None,
+    engineering_stores: list[Path] | None = None,
+    engineering_retry_request: str | None = None,
 ) -> dict[str, Any]:
     if apply:
-        provision_recovery_key(home)
         try:
             aggregate_problems(home)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
@@ -429,7 +368,6 @@ def build(
     operational = operational_readiness_projection(
         home,
         scheduler_probe=scheduler_probe,
-        recovery_truth=observe_recovery_truth(home),
     )
     test_evidence = {"status": "dry_run", "removed": 0}
     if apply:
@@ -454,6 +392,19 @@ def build(
         # a permission gate. Do not expose private input in exception messages.
         experience = {"status": "degraded", "reason_code": type(error).__name__,
                       "execution_authorized": False}
+    engineering_retention = {"status": "not_configured", "deletion_performed": False}
+    if engineering_stores:
+        try:
+            engineering_retention = engineering_maintenance(home, engineering_stores, persist_schedule=apply,
+                                                          retry_request=engineering_retry_request)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            engineering_retention = {"status": "degraded", "reason": type(error).__name__, "deletion_performed": False}
+    else:
+        try:
+            from engineering_maintenance_policy import observe
+            engineering_retention = observe(home, persist_schedule=apply)
+        except Exception as error:
+            engineering_retention = {"status": "degraded", "reason": type(error).__name__, "deletion_performed": False}
     readback = {
         "l2": _readback_matches(home / "l2/registry.json", l2),
         "l3": _readback_matches(home / "l3/registry.json", l3),
@@ -487,6 +438,7 @@ def build(
         },
         "test_evidence_retention": test_evidence,
         "experience_maintenance": experience,
+        "engineering_retention": engineering_retention,
         "health_domains": health_domains(home, operational),
         "payloads": {"l2": l2, "l3": l3, "l4": l4, "evolution": evolution},
     }
@@ -520,13 +472,8 @@ def scheduler_execution_succeeded(state: dict[str, Any]) -> bool:
     ) or evolution.get("status") != "ready":
         return False
     readback = closed_loop.get("readback")
-    human_gates = closed_loop.get("human_gates")
     if not isinstance(readback, dict) or not all(
         readback.get(name) is True for name in ("l2", "l3", "l4", "evolution")
-    ):
-        return False
-    if not isinstance(human_gates, dict) or not human_gates.get(
-        "unknown_effects_fail_closed"
     ):
         return False
     scheduler = operational.get("scheduler_readiness")
@@ -559,9 +506,12 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--engineering-derived-store", type=Path, action="append", default=[])
+    parser.add_argument("--engineering-retry-request", help="New stable identity for a bounded maintenance retry; never enables deletion")
     args = parser.parse_args()
     home = kb_home()
-    state = build(home, args.run)
+    state = build(home, args.run, engineering_stores=args.engineering_derived_store,
+                  engineering_retry_request=args.engineering_retry_request)
     if args.run:
         atomic_json(home / "l2/registry.json", state["payloads"]["l2"])
         atomic_json(home / "l3/registry.json", state["payloads"]["l3"])

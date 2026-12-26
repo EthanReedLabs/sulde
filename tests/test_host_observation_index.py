@@ -14,7 +14,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "kb"))
 import host_capabilities as host
 import host_observation_index as index
-import session_lifecycle_lineage as lineage
 
 
 class HostObservationIndexTests(unittest.TestCase):
@@ -108,19 +107,11 @@ class HostObservationIndexTests(unittest.TestCase):
         result = self.projection()
         self.assertEqual(result["capabilities"]["session_context"]["status"], "unobserved")
 
-    def test_uncommitted_mapping_cannot_create_lineage(self):
-        self.assertFalse(lineage.record_transition(
-            self.home, provider="codex", session_id="one", source_workspace=str(self.workspace),
-            mapping={"provider": "codex", "session_id": "one", "mapping_sha256": "a" * 64},
-            receipt_id="invented",
-        ))
-        self.assertFalse(lineage.lineage_path(self.home, "codex", "one").exists())
-
     def test_maintenance_cli_keeps_original_truth_and_controls_invalid_budget(self):
         self.record("SessionStart")
         original = host.observation_path(self.home).read_bytes()
-        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "scripts/kb/intent-guardian.py"),
-                   "rebuild-host-observations", "--provider", "codex", "--session-id", "one"]
+        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "scripts/kb/host-observation-maintenance.py"),
+                   "--home", str(self.home), "--provider", "codex", "--session-id", "one"]
         environment = {**os.environ, "SULDE_KB_HOME": str(self.home), "CODEX_THREAD_ID": "one"}
         result = subprocess.run(command, env=environment, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -181,40 +172,6 @@ class HostObservationIndexTests(unittest.TestCase):
             index.rebuild_step(self.home, "codex", "one", **options)
         self.assertEqual(log.read_bytes(), altered)
 
-    def switch_fixture(self, *, transition_session="one", future=False):
-        source_workspace = self.workspace
-        self.record("SessionStart", at=self.now - timedelta(hours=1))
-        self.record("UserPromptSubmit", at=self.now - timedelta(minutes=1))
-        self.workspace = source_workspace.parent / "task-worktree"
-        self.workspace.mkdir()
-        at = self.now + timedelta(seconds=5) if future else self.now - timedelta(seconds=40)
-        mapping = {"provider": "codex", "session_id": transition_session,
-                   "workspace_root": str(self.workspace), "bound_at": at.isoformat(),
-                   "mapping_sha256": "c" * 64}
-        # Unit projection fixture only; actual committed mapping/CLI coverage is
-        # in the workspace/native integration tests, not fabricated live proof.
-        with mock.patch.object(lineage, "_committed_mapping_matches", return_value=True):
-            self.assertTrue(lineage.record_transition(
-                self.home, provider="codex", session_id=transition_session,
-                source_workspace=str(source_workspace), mapping=mapping, receipt_id="unit-only-receipt",
-            ))
-        self.record("PreToolUse", at=self.now - timedelta(seconds=30), call="after-handoff", runtime="b" * 64)
-        self.record("PostToolUse", at=self.now - timedelta(seconds=20), call="after-handoff", runtime="b" * 64)
-
-    def test_committed_handoff_and_current_roundtrip_carry_only_lifecycle(self):
-        self.switch_fixture()
-        result = self.projection(runtime="b" * 64)
-        self.assertEqual(result["workspace_continuity"]["status"], "verified")
-        self.assertEqual(result["capabilities"]["session_context"]["runtime_binding"], "verified_workspace_continuity")
-        self.assertEqual(result["capabilities"]["session_context"]["status"], "live_verified")
-        self.assertEqual(result["capabilities"]["host_approval"]["status"], "unobserved")
-        self.assertFalse(result["workspace_continuity"]["authority_transferred"])
-
-    def test_other_session_handoff_cannot_supply_continuity(self):
-        self.switch_fixture(transition_session="two")
-        result = self.projection(runtime="b" * 64)
-        self.assertNotEqual(result["capabilities"]["session_context"]["status"], "live_verified")
-
     def test_start_prompt_and_roundtrip_can_each_have_a_different_generation(self):
         self.record("SessionStart", at=self.now - timedelta(days=2), runtime="a" * 64)
         self.record("UserPromptSubmit", at=self.now - timedelta(hours=2), runtime="b" * 64)
@@ -247,21 +204,6 @@ class HostObservationIndexTests(unittest.TestCase):
         self.record("PostToolUse", at=self.now - timedelta(seconds=20), call="third", runtime="c" * 64)
         result = self.projection(runtime="c" * 64)
         self.assertNotEqual(result["capabilities"]["prompt_control"]["status"], "live_verified")
-
-    def test_future_handoff_cannot_retroactively_validate_a_roundtrip(self):
-        self.switch_fixture(future=True)
-        result = self.projection(runtime="b" * 64)
-        self.assertNotEqual(result["capabilities"]["session_context"]["status"], "live_verified")
-
-    def test_corrupt_lineage_cannot_make_readiness_green(self):
-        self.switch_fixture()
-        path = lineage.lineage_path(self.home, "codex", "one")
-        value = json.loads(path.read_text())
-        value["signature"] = "0" * 64
-        path.write_text(json.dumps(value))
-        result = self.projection(runtime="b" * 64)
-        self.assertEqual(result["workspace_continuity"]["status"], "invalid")
-        self.assertNotEqual(result["capabilities"]["session_context"]["status"], "live_verified")
 
     def test_bad_row_types_do_not_crash_the_readonly_projection(self):
         self.record("SessionStart")

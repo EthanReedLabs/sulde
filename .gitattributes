@@ -1,0 +1,13 @@
+# Reviewed byte-registered targets must not change during checkout.
+scripts/kb/requirement_projection.py text eol=lf
+scripts/kb/sealed_projection_driver.py text eol=lf
+scripts/kb/kb-index text eol=lf
+scripts/kb/kb-mcp text eol=lf
+scripts/kb/sulde-hygiene text eol=lf
+# Preserve the exact bytes of the already reviewed content-addressed notifier.
+scripts/release/windows_notify.py text eol=lf
+# Preserve the exact LF bytes pinned in scripts/community-export-manifest.json.
+hooks/git-precommit/advisory_runner.py text eol=lf
+# Preserve exact canonical LF bytes pinned in tests/golden_replay/MANIFEST.json.
+tests/golden_replay/*.json text eol=lf
+tests/golden_replay/replay_runner.py text eol=lf

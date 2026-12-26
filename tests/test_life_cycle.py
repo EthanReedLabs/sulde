@@ -38,9 +38,9 @@ class LifeCycleTests(unittest.TestCase):
         self.runtime_root = self.home / "runtime-fixture"
         self.runtime_root.mkdir()
         (self.runtime_root / "runtime.txt").write_text("fixture\n", encoding="utf-8")
-        guardian_module = self.runtime_root / "scripts/kb/intent_guardian_parts/state.py"
-        guardian_module.parent.mkdir(parents=True)
-        guardian_module.write_text("# immutable fixture guardian\n", encoding="utf-8")
+        advisory_module = self.runtime_root / "scripts/kb/guardian_advisory.py"
+        advisory_module.parent.mkdir(parents=True)
+        advisory_module.write_text("# immutable fixture advisory\n", encoding="utf-8")
         runtime_digest = runtime_tree_digest(self.runtime_root)
         generation = f"fixture:{runtime_digest}"
         labels = ["com.sulde.fixture"]
@@ -115,8 +115,7 @@ class LifeCycleTests(unittest.TestCase):
         state = LIFE.build(self.home, scheduler_probe=self.scheduler_probe)
         self.assertEqual(state["status"], "degraded")
         self.assertEqual(set(state["levels"]), {"L2", "L3", "L4"})
-        self.assertFalse(state["closed_loop"]["human_gates"]["preserved"])
-        self.assertFalse(state["closed_loop"]["identity_resume"]["guarded"])
+        self.assertFalse(state["closed_loop"]["interactive_session_observed"])
         self.assertFalse(state["closed_loop"]["overall_ready"])
         self.assertTrue(state["closed_loop"]["evolve_organs"])
         self.assertEqual(state["evolution"]["status"], "ready")
@@ -170,30 +169,9 @@ class LifeCycleTests(unittest.TestCase):
             self.assertIn("LIFE CYCLE: DEGRADED", output.getvalue())
             self.assertIn("execution=ready", output.getvalue())
 
-    def test_complete_current_host_and_contract_evidence_is_ready(self) -> None:
+    def test_complete_current_host_evidence_is_ready(self) -> None:
         workspace = self.home / "project"
         (workspace / ".git").mkdir(parents=True)
-        identifier = workspace_identifier(workspace).split(":", 1)[1]
-        contract = self.home / "intent" / "workspaces" / f"{identifier}.active.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text(
-            json.dumps(
-                {
-                    "intent_id": "fixture-intent",
-                    "revision": 1,
-                    "task_epoch": "fixture-epoch",
-                    "status": "active",
-                    "mode": "enforce",
-                    "confirmed_by": "test",
-                    "confirmation": {"required": False},
-                    "runtime": {
-                        "pending_proposal_digest": "",
-                        "pending_verifications": [],
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
         provision_provenance_key(self.home)
         for event in (
             "SessionStart",
@@ -231,9 +209,10 @@ class LifeCycleTests(unittest.TestCase):
                 self.home, apply=True, scheduler_probe=self.scheduler_probe
             )
         self.assertEqual(state["operational_readiness"]["status"], "ready")
+        self.assertEqual(state["closed_loop"]["scope"], "advisory_lifecycle")
+        self.assertFalse(state["closed_loop"]["execution_authority"])
+        self.assertTrue(state["closed_loop"]["interactive_session_observed"])
         self.assertTrue(all(state["closed_loop"]["dimensions"].values()))
-        self.assertTrue(state["closed_loop"]["human_gates"]["preserved"])
-        self.assertTrue(state["closed_loop"]["identity_resume"]["guarded"])
         self.assertTrue(state["closed_loop"]["overall_ready"])
         self.assertEqual(state["status"], "ready")
 
@@ -260,7 +239,6 @@ class LifeCycleTests(unittest.TestCase):
                     {
                         "slug": "unknown-effect",
                         "status": "awaiting_human",
-                        "intervention_ids": ["int-" + "a" * 24],
                     }
                 ]
             ),
@@ -275,7 +253,7 @@ class LifeCycleTests(unittest.TestCase):
             if row["status"] == "active"
         }
         self.assertIn("human_intervention_required", kinds)
-        self.assertTrue(state["closed_loop"]["unknown_effects_fail_closed"])
+        self.assertFalse(state["closed_loop"]["overall_ready"])
 
     def test_goal_completes_when_trigger_disappears(self) -> None:
         first = LIFE.build(self.home)

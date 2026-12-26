@@ -48,7 +48,7 @@ commit and the license bundled with the source or archive you use.
 | --- | --- |
 | Current project-owned source | [MIT License](../LICENSE), except material explicitly licensed otherwise. |
 | Historical v0.1.x | MIT; see the [historical MIT text](https://github.com/EthanReedLabs/sulde/blob/d70748711e00a772fee5073f67a8d9b6c1bce91e/LICENSE-v0.1.0-MIT-archive). |
-| Earlier copies distributed under BSL 1.1 | Their existing grants and change-license provisions remain recorded in the [historical BSL declaration](https://github.com/EthanReedLabs/sulde/blob/d70748711e00a772fee5073f67a8d9b6c1bce91e/LICENSE-BSL-1.1-archive). |
+| Earlier source-available archive copies | Historical terms remain recorded in the [repository archive](https://github.com/EthanReedLabs/sulde). |
 | Earlier copies distributed under PolyForm Noncommercial 1.0.0 | Their original terms remain recorded in the [historical PolyForm license](https://github.com/EthanReedLabs/sulde/blob/2428fa1a721e822353ce26c4e336cfe51c9519f4/LICENSE). |
 
 This source change does not rewrite previously published archives or revoke rights already
@@ -61,4 +61,4 @@ current MIT-licensed project-owned source. Separately licensed material keeps it
 - [MIT SPDX identifier](https://spdx.org/licenses/MIT.html)
 - [Project license](../LICENSE)
 
-For project licensing questions, contact [eric.gao.tech@gmail.com](mailto:eric.gao.tech@gmail.com).
+For project licensing questions, contact [noreply@example.com](mailto:noreply@example.com).

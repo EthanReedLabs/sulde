@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,82 @@ def create_fixture(root: Path, home: Path) -> Path:
 
 
 class MigratedCliLaunchTests(unittest.TestCase):
+    def test_auto_sediment_store_is_path_neutral_and_ignores_foreign_module(self) -> None:
+        script = '''import runpy, sys, types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+module = runpy.run_path(str(Path(sys.argv[1]) / "auto-sediment.py"))
+sys.path.remove(sys.argv[1])
+foreign = types.ModuleType("document_store")
+foreign.read_snapshot = lambda _path: ("foreign-generation", {})
+sys.modules["document_store"] = foreign
+before = list(sys.path)
+store = module["knowledge_store"]()
+assert store is not foreign, "another runtime's module was reused"
+assert Path(store.__file__).resolve() == Path(sys.argv[2]).resolve()
+assert module["knowledge_snapshot"](Path(sys.argv[3])) is None
+assert module["knowledge_store"]() is store
+assert sys.path == before, "knowledge loading changed process import paths"
+assert sys.modules["document_store"] is foreign
+assert Path(sys.modules[store.validate_document.__module__].__file__).resolve() == Path(sys.argv[1]) / "sedimentation_schema.py"
+print("isolated-store-and-legacy-missing-database-ok")
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(ROOT / "scripts/kb"),
+                 str(ROOT / "tools/kb-index/document_store.py"), temporary],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("isolated-store-and-legacy-missing-database-ok", result.stdout)
+
+    def test_auto_sediment_failed_store_import_releases_state_for_retry(self) -> None:
+        script = '''import runpy, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+module = runpy.run_path(str(Path(sys.argv[1]) / "auto-sediment.py"))
+sys.path.remove(sys.argv[1])
+loader = module["knowledge_store"]
+loader.__wrapped__.__globals__["KB_INDEX_ROOT"] = Path(sys.argv[2])
+before_path, before_modules = list(sys.path), set(sys.modules)
+try:
+    loader()
+except ImportError:
+    pass
+else:
+    raise AssertionError("missing sibling import did not fail")
+assert sys.path == before_path
+assert not any(name.startswith("_sulde_knowledge_") for name in set(sys.modules) - before_modules)
+Path(sys.argv[2], "common.pending").rename(Path(sys.argv[2], "common.py"))
+store = loader()
+assert Path(store.__file__).resolve() == Path(sys.argv[2], "document_store.py").resolve()
+assert store.read_snapshot(Path(sys.argv[3]) / "missing.db") is None
+assert loader() is store
+assert sys.path == before_path
+print("failed-import-cleaned-and-retry-ok")
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            staged = Path(temporary) / "runtime"
+            for relative in (
+                "tools/kb-index/document_store.py", "tools/kb-index/common.py",
+                "tools/kb-index/storage.py",
+                "tools/kb-index/corpus_manifest.py", "tools/kb-index/memory.py",
+                "scripts/kb/sedimentation_schema.py", "scripts/kb/memory_annotation.py",
+                "hooks/lib/prompt_noise.py", "hooks/lib/session_identity.py",
+            ):
+                target = staged / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / relative, target)
+            (staged / "tools/kb-index/common.py").rename(staged / "tools/kb-index/common.pending")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(ROOT / "scripts/kb"),
+                 str(staged / "tools/kb-index"), temporary],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("failed-import-cleaned-and-retry-ok", result.stdout)
+
     def test_mcp_forced_cli_fallback_launches_the_venv_interpreter(self) -> None:
         server = load_module("test_migrated_kb_mcp", ROOT / "tools/kb-mcp/server.py")
         cases = (
@@ -291,13 +368,16 @@ class CliDriftGuardTests(unittest.TestCase):
         for relative in RUNTIME_CALLERS:
             source = (ROOT / relative).read_text(encoding="utf-8")
             with self.subTest(relative=relative):
-                self.assertIn("runpy.run_path", source)
+                self.assertTrue(
+                    "sulde.loader" in source
+                    or "importlib.util" in source
+                    or "runpy.run_path" in source,
+                    f"{relative} must load runtime helpers via sulde.loader, importlib.util, or runpy.run_path",
+                )
                 self.assertNotRegex(
                     source,
                     r"sys\.path\.insert\([\s\S]{0,200}(?:hooks|kb_cli)",
                 )
-                if relative in PATH_NEUTRAL_CALLERS and relative != "tools/kb-mcp/server.py":
-                    self.assertNotIn("sys.path.insert", source)
 
 
 if __name__ == "__main__":

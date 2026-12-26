@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import tempfile
 import time
 from typing import Any, Callable, Sequence
 import uuid
+from datetime import datetime, timedelta, timezone
 
 
 # Installation verifies and executes staged Python entrypoints.  Neither the
@@ -35,6 +37,8 @@ sys.path.insert(0, str(ROOT / "scripts" / "kb"))
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
 sys.path.insert(0, str(ROOT / "tools" / "kb-index"))
 from command_template import split_command_template  # noqa: E402
+import claude_statusline  # noqa: E402
+from pipe_read_selector import pipe_read_selector  # noqa: E402
 from python_environment import (PythonEnvironmentError, inspect_python, invoking_environment,
                                 same_runtime, validate_python)  # noqa: E402
 from codex_cli_contract import (  # noqa: E402
@@ -47,6 +51,11 @@ from codex_cli_contract import (  # noqa: E402
     codex_probe_spec,
     successful_version_identity,
 )
+import codex_hook_package as hook_package  # noqa: E402
+import codex_plugin_config as plugin_config  # noqa: E402
+import install_issue  # noqa: E402
+import plugin_install_common  # noqa: E402
+import windows_bridge_migration as bridge_migration  # noqa: E402
 from host_capabilities import (  # noqa: E402
     HostCapabilityError,
     readiness_projection,
@@ -55,7 +64,6 @@ from host_capabilities import (  # noqa: E402
 from install_transaction_journal import (  # noqa: E402
     JournalError,
     Transaction,
-    ReverseTransaction,
     begin_transaction,
     load_active_transaction,
     load_transaction,
@@ -98,6 +106,7 @@ LAUNCHER_NAMES = (
     "mem-sync",
     "model-dispatch",
     "intent-guardian",
+    "sulde-hygiene",
     ".sulde-launchers.json",
     ".sulde-command-effects.json",
     "sulde-codex-hook",
@@ -117,11 +126,9 @@ DELIVERY_GENERATION_NAME = "generation.json"
 NATIVE_AUTHORITY_SCHEMA = "sulde-installed-native-runtime-authority-v1"
 CANDIDATE_RECEIPT_SCHEMA = "sulde-codex-candidate-verification-v1"
 PERMISSION_PROFILE_SPEC_VERSION = 4
-BROKER_PROTOCOL_SPEC_VERSION = 2
 INSTALLER_NATIVE_RUNTIME_INVENTORY = (
     (Path("scripts/kb/agent-runtime.py"), 0o755),
     (Path("scripts/kb/codex_cli_contract.py"), 0o644),
-    (Path("scripts/kb/native_agent_broker.py"), 0o644),
 )
 RETIRED_SCHEDULER_LABELS = frozenset(
     {
@@ -145,6 +152,35 @@ class CommandResult:
     returncode: int
     stdout: str
     stderr: str
+
+
+class InstallQueryError(InstallError):
+    """Keep query evidence private while giving callers a precise safe reason."""
+
+    def __init__(self, query, reason, *, result=None, error=None, command=()):
+        original = error
+        seen = set()
+        while original is not None and original.__cause__ is not None and id(original) not in seen:
+            seen.add(id(original))
+            original = original.__cause__
+        if isinstance(original, subprocess.TimeoutExpired):
+            reason = "query_timeout"
+        source = result if result is not None else original
+
+        def text(value):
+            return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+
+        self.query_diagnostic = {
+            "schema": "sulde-install-query-diagnostic-v1", "query": query, "reason": reason,
+            "command": list(command or getattr(source, "command", getattr(source, "cmd", ()))),
+            "returncode": getattr(source, "returncode", None),
+            "stdout": text(getattr(source, "stdout", getattr(source, "output", ""))),
+            "stderr": text(getattr(source, "stderr", "")),
+            "error_kind": type(original).__name__ if original is not None else None,
+            "error_message": str(original) if original is not None else None,
+        }
+        suffix = (f" (exit={result.returncode})" if result is not None else "")
+        super().__init__(f"Codex {query}: {reason}{suffix}")
 
 
 Runner = Callable[..., CommandResult]
@@ -187,6 +223,14 @@ class CacheRetirement:
     record: Path
     alias_preexisting: bool
     preexisting_target: Path | None
+    retain_directory: bool = False
+    migration_files: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def alias_mode(self) -> str | None:
+        if not self.retain_directory:
+            return None
+        return bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION if self.migration_files else bridge_migration.ALIAS_MODE_RETAINED_DIRECTORY
 
 
 def configure_utf8_stdio() -> None:
@@ -220,6 +264,7 @@ def run_command(
             errors="replace",
             timeout=timeout,
             check=False,
+            creationflags=0x08000000 if os.name == "nt" else 0,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise InstallError(f"command unavailable: {' '.join(command)}: {error}") from error
@@ -487,7 +532,7 @@ def _app_server_initialize_handshake(
         assert process.stdout is not None
         process.stdin.write(request)
         process.stdin.flush()
-        selector = selectors.DefaultSelector()
+        selector = pipe_read_selector()
         selector.register(process.stdout, selectors.EVENT_READ)
         assert process.stderr is not None
         selector.register(process.stderr, selectors.EVENT_READ)
@@ -640,7 +685,7 @@ def _app_server_hooks_list(
                 },
             }
         )
-        selector = selectors.DefaultSelector()
+        selector = pipe_read_selector()
         selector.register(process.stdout, selectors.EVENT_READ)
         selector.register(process.stderr, selectors.EVENT_READ)
         initialized = False
@@ -726,6 +771,7 @@ def _codex_hook_trust_projection(
     payload: dict[str, Any],
     *,
     cwd: Path,
+    trusted_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data = payload.get("data")
     if not isinstance(data, list):
@@ -752,7 +798,19 @@ def _codex_hook_trust_projection(
     plugin_hooks = [
         hook
         for hook in hooks
-        if isinstance(hook, dict) and hook.get("pluginId") == PLUGIN_SELECTOR
+        if isinstance(hook, dict) and hook.get("pluginId") in {PLUGIN_SELECTOR, hook_package.SELECTOR}
+    ]
+    from codex_hook_trust import hash_comparison
+    hook_owners = [
+        {"plugin_id": str(hook.get("pluginId") or "workspace-or-user-hook"),
+         "event_name": str(hook.get("eventName") or "unknown"),
+         "key": str(hook.get("key") or ""), "enabled": hook.get("enabled") is True,
+         "trust_status": str(hook.get("trustStatus") or "unknown"),
+         "current_hash": str(hook.get("currentHash") or ""),
+         "hash_comparison": hash_comparison(hook.get("currentHash"),
+             (trusted_values or {}).get(hook.get("key")),
+             observed=trusted_values is not None and hook.get("key") in trusted_values)}
+        for hook in hooks if isinstance(hook, dict)
     ]
     post_tool_owners = [
         {
@@ -812,7 +870,10 @@ def _codex_hook_trust_projection(
         "schema": "sulde-codex-hook-trust-v1",
         "status": "ready" if ready else "review_required",
         "authority": "codex_hooks_list_no_trust_write",
-        "plugin_id": PLUGIN_SELECTOR,
+        "status_scope": "required Sulde hooks in this native inventory",
+        "historical_session_bound": False,
+        "plugin_id": (hook_package.SELECTOR if any(h.get("pluginId") == hook_package.SELECTOR
+                      for h in plugin_hooks) else PLUGIN_SELECTOR),
         "cwd": str(expected_cwd),
         "required_events": list(REQUIRED_CODEX_HOOK_EVENTS),
         "observed_hooks": observed,
@@ -823,6 +884,10 @@ def _codex_hook_trust_projection(
         "warnings": warnings,
         "post_tool_hook_owners": post_tool_owners,
         "post_tool_hook_owner_count": len(post_tool_owners),
+        "hook_owners": hook_owners,
+        "other_unrunnable_hook_count": sum(1 for hook in hook_owners
+            if hook["plugin_id"] not in {PLUGIN_SELECTOR, hook_package.SELECTOR}
+            and hook["enabled"] and hook["trust_status"] not in {"trusted", "managed"}),
         "trust_write_performed": False,
         "host_state_runtime_may_write": True,
     }
@@ -830,8 +895,35 @@ def _codex_hook_trust_projection(
 
 def _codex_hook_trust_observation(codex: Path, *, cwd: Path) -> dict[str, Any]:
     try:
+        from codex_hook_trust import HASH, NativeClient, TrustError, read_values
+        identity = _codex_command_identity(str(codex))
+        version = run_command([str(codex), "--version"], check=False, timeout=15)
         payload = _app_server_hooks_list(codex, cwd=cwd)
-        return _codex_hook_trust_projection(payload, cwd=cwd)
+        projection = _codex_hook_trust_projection(payload, cwd=cwd)
+        owners = projection["hook_owners"]
+        keys = {hook["key"]: None for hook in owners if hook["key"]}
+        values, approval = None, {"status": "unobserved"}
+        if keys and all(HASH.fullmatch(hook["current_hash"]) for hook in owners):
+            try:
+                with NativeClient(codex) as client:
+                    observed = read_values(client, {"config_file": str((default_codex_home() / "config.toml").resolve()),
+                        "previous": keys}, cwd=cwd)
+                values = observed["values"]
+                approval = {"status": "observed", "source": "native user configuration layer",
+                            "version": observed["version"]}
+            except (TrustError, OSError):
+                approval = {"status": "unavailable", "reason": "native_user_trust_layer_unavailable"}
+        else:
+            approval = {"status": "unobserved", "reason": "no_comparable_native_hashes"}
+        projection = _codex_hook_trust_projection(payload, cwd=cwd, trusted_values=values)
+        projection["native_query"] = {**identity,
+            "version": successful_version_identity(version.returncode, version.stdout),
+            "observed_at": datetime.now(timezone.utc).isoformat(), "method": "hooks/list",
+            "created_business_thread": False, "approval": approval,
+            "same_process_as_historical_session": False}
+        if _codex_command_identity(str(codex)) != identity:
+            raise InstallError("Codex executable changed during Hook inventory")
+        return projection
     except InstallError as error:
         return {
             "schema": "sulde-codex-hook-trust-v1",
@@ -1016,34 +1108,12 @@ def _installed_native_runtime_authority(
     runtime_root = installed_plugin / "runtime"
     agent_runtime = runtime_root / "scripts" / "kb" / "agent-runtime.py"
     codex_cli_contract = runtime_root / "scripts" / "kb" / "codex_cli_contract.py"
-    broker = runtime_root / "scripts" / "kb" / "native_agent_broker.py"
     for label, path in (
         ("agent runtime", agent_runtime),
         ("Codex CLI contract", codex_cli_contract),
-        ("native broker", broker),
     ):
         if path.is_symlink() or not path.is_file():
             raise InstallError(f"installed {label} is not a regular file: {path}")
-    broker_smoke = runner(
-        [sys.executable, str(broker), "--self-check"],
-        check=False,
-        timeout=15,
-    )
-    try:
-        broker_payload = json.loads(broker_smoke.stdout)
-    except json.JSONDecodeError as error:
-        raise InstallError("installed native broker self-check returned invalid JSON") from error
-    broker_sha = hashlib.sha256(broker.read_bytes()).hexdigest()
-    if (
-        broker_smoke.returncode != 0
-        or not isinstance(broker_payload, dict)
-        or broker_payload.get("schema") != "sulde-native-broker-self-check-v1"
-        or broker_payload.get("broker_protocol_spec_version")
-        != BROKER_PROTOCOL_SPEC_VERSION
-        or broker_payload.get("broker_sha256") != broker_sha
-        or Path(str(broker_payload.get("broker_path"))) != broker.resolve()
-    ):
-        raise InstallError("installed native broker executable smoke did not verify")
     if (codex.resolve(strict=True) != resolved_codex
             or hashlib.sha256(resolved_codex.read_bytes()).hexdigest()
             != executable_sha256):
@@ -1064,9 +1134,6 @@ def _installed_native_runtime_authority(
         "permission_profile_spec_sha256": hashlib.sha256(
             _canonical_json_bytes(_permission_profile_spec())
         ).hexdigest(),
-        "broker_protocol_spec_version": BROKER_PROTOCOL_SPEC_VERSION,
-        "broker_path": str(broker.resolve()),
-        "broker_sha256": broker_sha,
         "agent_runtime_path": str(agent_runtime.resolve()),
         "agent_runtime_sha256": hashlib.sha256(agent_runtime.read_bytes()).hexdigest(),
         "codex_cli_contract_path": str(codex_cli_contract.resolve()),
@@ -1333,6 +1400,31 @@ def _lock_owner(lock_dir: Path) -> dict[str, Any] | None:
 def _process_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) is not a read-only POSIX signal probe.
+        # Request only synchronization, never termination or mutation rights.
+        import ctypes
+        from ctypes import wintypes
+        if pid > 0xFFFFFFFF:
+            return True  # Not representable by DWORD: liveness is unknown.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        wait = kernel.WaitForSingleObject
+        wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        wait.restype = wintypes.DWORD
+        close = kernel.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        handle = open_process(0x00100000, False, pid)  # SYNCHRONIZE only.
+        if not handle:
+            # Access denied and all other errors remain conservatively held.
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER.
+        try:
+            return wait(handle, 0) != 0  # Only WAIT_OBJECT_0 proves exit.
+        finally:
+            close(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1473,7 +1565,16 @@ def _deployment_lock(kb_home: Path):
             ).encode("utf-8"),
             0o600,
         )
-        yield token
+        # Cooperating Windows task runners hold a shared lease until their
+        # children finish. Never switch immutable runtime/control state under
+        # them. Legacy runners still require native Running/Queued preflight.
+        if os.name == "nt":
+            from windows_scheduler_admission import admission
+            generation_lease = admission(kb_home.resolve(), deployment=True)
+        else:
+            generation_lease = nullcontext()
+        with generation_lease:
+            yield token
     finally:
         current = _lock_owner(lock_dir)
         if current is not None and current.get("token") == token:
@@ -1560,7 +1661,16 @@ def _installed_sulde_labels() -> tuple[str, ...]:
     return tuple(sorted(labels))
 
 
-def _scheduler_actor_preflight(runtime_root: Path, runner: Runner) -> dict[str, Any]:
+def _scheduler_actor_preflight(runtime_root: Path, runner: Runner, *, platform: str | None = None) -> dict[str, Any]:
+    if platform == "windows":
+        import windows_scheduler as scheduler
+        from windows_scheduler_install import transport_for
+        observed = scheduler.snapshot(transport_for(runner)("inventory"))
+        plan = scheduler.reconciliation_plan(observed)
+        return {"status": "observed_idle", "windows_snapshot": observed,
+                "desired_labels": list(scheduler.DESIRED_LABELS),
+                "loaded_labels_before": [], "loaded_labels": None,
+                "retired_or_unknown_labels": plan["retire_labels"]}
     desired = set(_desired_scheduler_labels(runtime_root))
     loaded = _loaded_sulde_labels(runner)
     if loaded is None:
@@ -1609,6 +1719,8 @@ def _scheduler_actor_preflight(runtime_root: Path, runner: Runner) -> dict[str, 
 def _quiesce_loaded_scheduler_writers(
     actor_preflight: dict[str, Any], runner: Runner
 ) -> None:
+    if "windows_snapshot" in actor_preflight:
+        raise InstallError("Windows legacy data migration requires a separate durable scheduler transaction")
     labels = actor_preflight.get("loaded_labels_before") or []
     launchctl = _launchctl_path()
     if labels and launchctl is None:
@@ -1653,22 +1765,6 @@ def _legacy_memory_database(kb_home: Path) -> Path | None:
     ):
         return legacy.absolute()
     return None
-
-
-def _maintenance_migration_preflight(kb_home: Path) -> None:
-    """Retained archives are allowed; maintenance never acquires migration authority."""
-    if _legacy_home_migration_source(kb_home) is not None:
-        raise InstallError("maintenance cannot silently include home or memory migration")
-    legacy = _legacy_memory_database(kb_home)
-    if legacy is None:
-        return
-    try:
-        memory_plan = plan_memory_reconciliation(legacy, kb_home / "memory.db")
-    except (MemoryReconcileError, OSError, sqlite3.Error, ValueError) as error:
-        raise InstallError("maintenance memory preflight failed: " + str(error)) from error
-    if (not isinstance(memory_plan, dict) or memory_plan.get("ready") is not True
-            or memory_plan.get("reconcile_required") is not False):
-        raise InstallError("maintenance cannot silently include home or memory migration")
 
 
 def _delivery_generation(plugin: Path, *, expected_version: str) -> dict[str, Any]:
@@ -1761,7 +1857,7 @@ def validate_plugin_root(plugin: Path, *, expected_version: str) -> dict[str, An
     runtime = plugin / "runtime"
     required = (
         plugin / ".mcp.json",
-        plugin / "hooks" / "hooks.json",
+        hook_package.hook_config(plugin),
         plugin / "scripts" / "session-start.py",
         plugin / "scripts" / "user-prompt-submit.py",
         plugin / "scripts" / "pre-tool-use.py",
@@ -1770,19 +1866,17 @@ def validate_plugin_root(plugin: Path, *, expected_version: str) -> dict[str, An
         plugin / "scripts" / "record-hook-failure.py",
         plugin / "scripts" / "_hook_observer.py",
         plugin / "scripts" / "stop.py",
-        plugin / "skills" / "dispatch-task" / "SKILL.md",
         plugin / "skills" / "intent-guardian" / "SKILL.md",
         runtime / "scripts" / "kb" / "bootstrap.sh",
         runtime / "scripts" / "kb" / "configure-global.py",
         runtime / "scripts" / "kb" / "launcher_contract.py",
         runtime / "scripts" / "kb" / "model-dispatch.py",
         runtime / "scripts" / "kb" / "intent-guardian.py",
-        runtime / "scripts" / "kb" / "codex_recovery_defer.py",
+        runtime / "scripts" / "kb" / "provider_events.py",
         runtime / "scripts" / "kb" / "agent-runtime.py",
-        runtime / "scripts" / "kb" / "native_agent_broker.py",
         runtime / "scripts" / "kb" / "host_capabilities.py",
-        runtime / "scripts" / "kb" / "session_continuity.py",
         runtime / "scripts" / "kb" / "kb-mcp",
+        runtime / "scripts" / "kb" / "sulde-hygiene",
         runtime / "templates" / "global" / "codex-agents-rules.md",
         runtime / "tools" / "kb-mcp" / "server.py",
         runtime / "knowledge" / "MANIFEST.json",
@@ -1791,6 +1885,12 @@ def validate_plugin_root(plugin: Path, *, expected_version: str) -> dict[str, An
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
         raise InstallError("staged marketplace is incomplete: " + ", ".join(missing))
+    active_dispatch = (plugin / "skills" / "dispatch-task" / "SKILL.md").is_file()
+    parked_dispatch = (plugin / "disabled-skills" / "dispatch-task" / "SKILL.md.disabled").is_file()
+    if active_dispatch == parked_dispatch:
+        raise InstallError(
+            "staged plugin must expose dispatch-task either active in skills/ or parked in disabled-skills/"
+        )
     if descriptor.get("name") != "sulde":
         raise InstallError("staged plugin name is not sulde")
     if descriptor.get("version") != expected_version:
@@ -1820,6 +1920,7 @@ def validate_plugin_root(plugin: Path, *, expected_version: str) -> dict[str, An
     except HostCapabilityError as error:
         raise InstallError(f"staged plugin violates the host capability contract: {error}") from error
     descriptor["host_capability_contract"] = capability_evidence
+    descriptor["task_dispatch_skills_enabled"] = active_dispatch
     return descriptor
 
 
@@ -1827,10 +1928,22 @@ def validate_staged_marketplace(marketplace: Path, *, expected_version: str) -> 
     marketplace_descriptor = marketplace / ".agents" / "plugins" / "marketplace.json"
     if not marketplace_descriptor.is_file():
         raise InstallError(f"staged marketplace descriptor is missing: {marketplace_descriptor}")
-    return validate_plugin_root(
+    descriptor = validate_plugin_root(
         marketplace / "plugins" / "sulde",
         expected_version=expected_version,
     )
+    try:
+        binding = hook_package.read_binding(marketplace / "plugins/sulde")
+        if binding:
+            hook_package.validate(marketplace / "plugins" / hook_package.NAME, binding)
+            rows = _read_json(marketplace_descriptor).get("plugins", [])
+            matching = [r for r in rows if r.get("name") == hook_package.NAME]
+            if len(matching) != 1 or matching[0].get("source") != {
+                    "source": "local", "path": "./plugins/" + hook_package.NAME}:
+                raise ValueError("fixed Hook marketplace registration differs")
+    except (ValueError, OSError) as error:
+        raise InstallError(str(error)) from error
+    return descriptor
 
 
 def _marketplace_root(output: str) -> Path | None:
@@ -1844,99 +1957,84 @@ def _marketplace_root(output: str) -> Path | None:
     return None
 
 
-def current_marketplace_root(codex: str, runner: Runner) -> Path | None:
-    result = runner(
-        [codex, "plugin", "marketplace", "list"],
-        check=False,
-        timeout=30,
-    )
+def _installation_query(query: str, command: Sequence[str], runner: Runner) -> CommandResult:
+    try:
+        result = runner(command, check=False, timeout=30)
+    except (InstallError, OSError, subprocess.TimeoutExpired) as error:
+        raise InstallQueryError(query, "query_unavailable", error=error, command=command) from error
     if result.returncode != 0:
-        raise InstallError("cannot inspect current Codex marketplaces")
+        raise InstallQueryError(query, "query_exit", result=result)
+    return result
+
+
+def current_marketplace_root(codex: str, runner: Runner) -> Path | None:
+    result = _installation_query("marketplaces", [codex, "plugin", "marketplace", "list"], runner)
     return _marketplace_root(result.stdout)
 
 
-def _plugin_installation(output: str) -> tuple[str, Path] | None:
-    """Parse the Sulde row without breaking an installed path that contains spaces."""
-    for raw_line in output.splitlines():
-        columns = re.split(r"\s{2,}", raw_line.strip(), maxsplit=3)
-        if len(columns) != 4 or columns[0] != PLUGIN_SELECTOR:
-            continue
-        version, installed_path = columns[2], columns[3]
-        if version and installed_path:
-            return version, Path(installed_path).expanduser().resolve()
-    return None
-
-
 def current_plugin_installation(codex: str, runner: Runner) -> tuple[str, Path] | None:
-    result = runner(
-        [codex, "plugin", "list"],
-        check=False,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        raise InstallError("cannot inspect the current Codex plugin installation")
-    return _plugin_installation(result.stdout)
+    row = _installed_plugin_registration(codex, runner)
+    return (row["version"], Path(row["source"]["path"]).resolve()) if row else None
+
+
+def _installed_plugin_registration(codex: str, runner: Runner) -> dict[str, Any] | None:
+    """Read installed identities, not the available remote catalog.
+
+    Do not filter by marketplace: that would hide ambiguous Sulde registrations.
+    Each call reads fresh state so transaction/CAS boundaries retain their checks.
+    """
+    result = _installation_query("installed_inventory", [sys.executable, "-B",
+        str(ROOT / "scripts/release/codex_installed_inventory.py"), codex], runner)
+    try:
+        document = json.loads(result.stdout)
+    except (ValueError, TypeError) as error:
+        raise InstallQueryError("installed_inventory", "inventory_json_invalid", result=result) from error
+    if not isinstance(document, dict) or not isinstance(document.get("installed"), list):
+        raise InstallQueryError("installed_inventory", "inventory_schema_invalid", result=result)
+    rows = document["installed"]
+    if any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+           or not isinstance(row.get("pluginId"), str) or row.get("installed") is not True for row in rows):
+        raise InstallQueryError("installed_inventory", "inventory_schema_invalid", result=result)
+    matches = [row for row in rows if row["name"] == "sulde" or row["pluginId"].startswith("sulde@")]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise InstallQueryError("installed_inventory", "inventory_ambiguous", result=result)
+    row = matches[0]
+    source = row.get("source")
+    version = row.get("version")
+    if (row["pluginId"] != "sulde@sulde-local" or row["name"] != "sulde"
+            or row.get("marketplaceName") != MARKETPLACE_NAME
+            or not isinstance(version, str) or not version.strip()
+            or not isinstance(source, dict) or source.get("source") != "local"
+            or not isinstance(source.get("path"), str) or not Path(source["path"]).is_absolute()):
+        raise InstallQueryError("installed_inventory", "inventory_identity_incomplete", result=result)
+    return row
 
 
 def _stable_registry_installation(codex: str, runner: Runner) -> tuple[str, Path] | None:
-    """Strict current CLI JSON protocol; absence is not a text parse failure."""
-    result = runner([codex, "plugin", "list", "--json"], check=False, timeout=30)
-    try:
-        document = json.loads(result.stdout)
-        if result.returncode != 0 or not isinstance(document, dict) or not isinstance(document.get("installed"), list):
-            raise ValueError("invalid installed inventory")
-        rows = document["installed"]
-        if any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
-               or not isinstance(row.get("pluginId"), str) or row.get("installed") is not True for row in rows):
-            raise ValueError("invalid installed row")
-        matches = [row for row in rows if row["name"] == "sulde" or row["pluginId"].startswith("sulde@")]
-        if not matches:
-            return None
-        if len(matches) != 1:
-            raise ValueError("ambiguous Sulde registration")
-        row = matches[0]
-        source = row.get("source")
-        version = row.get("version")
-        if (row["pluginId"] != "sulde@sulde-local" or row["name"] != "sulde"
-                or row.get("marketplaceName") != MARKETPLACE_NAME
-                or not isinstance(version, str) or not version.strip()
-                or not isinstance(source, dict) or source.get("source") != "local"
-                or not isinstance(source.get("path"), str) or not Path(source["path"]).is_absolute()):
-            raise ValueError("incomplete Sulde registration")
-        return version, Path(source["path"])
-    except (ValueError, TypeError) as error:
-        raise InstallError("migration_required: installed registry is not authoritative") from error
+    row = _installed_plugin_registration(codex, runner)
+    return (row["version"], Path(row["source"]["path"])) if row else None
 
 
-def _stable_entry_migration_gate(
-    candidate: Path, kb_home: Path, codex: str, runner: Runner, *, platform: str,
-    maintenance_context=None, maintenance_claimed: bool = False,
-) -> dict[str, Any]:
-    """Prove only the cache paths this installation may prune, not session drain.
+def _verify_enabled_plugin(codex: str, runner: Runner) -> None:
+    row = _installed_plugin_registration(codex, runner)
+    if row is None or row.get("enabled") is not True or row["version"] != plugin_version():
+        raise InstallError("Codex plugin list does not prove the expected enabled version")
 
-    Legacy candidates retain their legacy lifecycle without gaining a stable
-    migration claim. New-protocol candidates may start on an empty cache root
-    or continue an independently verified fresh-origin stable lineage. There is
-    deliberately no force flag, user-authored drain receipt or session-age rule.
-    """
+
+def _stable_entry_migration_gate(candidate: Path, kb_home: Path, codex: str, runner: Runner, *, platform: str) -> dict[str, Any]:
+    """Prove cache paths safe to prune; verify fresh or committed migrated stable lineage."""
     from codex_hook_registration import is_stable_hook_document, validate_registration
-
     if platform != "posix":
-        if maintenance_context is not None:
-            raise InstallError("migration_required: maintenance supports POSIX only")
         return {"status": "legacy_unverified", "coverage": "not_assessed"}
-    manifest = candidate / "hooks/hooks.json"
+    manifest = hook_package.hook_config(candidate)
+    split_candidate = hook_package.read_binding(candidate) is not None if candidate.is_dir() else platform == "posix"
     if manifest.is_file():
         protocol = validate_registration(candidate).get("protocol")
     else:
-        # Direct CLI staging has not happened yet. This read-only template
-        # check is repeated against the exact artifact before active mutation.
-        template = ROOT / "integrations/codex/plugins/sulde/hooks.posix.json"
-        document = _read_json(template)
-        protocol = ("stable-v1" if is_stable_hook_document(document) else
-                    "legacy" if "PLUGIN_ROOT" in json.dumps(document) else "unknown")
-    if maintenance_context is not None and protocol != "stable-v1":
-        raise InstallError("migration_required: maintenance requires a stable-v1 candidate")
+        document = _read_json(ROOT / "integrations/codex/plugins/sulde/hooks.posix.json")
+        protocol = "stable-v1" if is_stable_hook_document(document) else ("legacy" if "PLUGIN_ROOT" in json.dumps(document) else "unknown")
     if protocol == "legacy":
         deployment_path = kb_home / DEPLOYMENT_GENERATION_NAME
         if deployment_path.exists() and _read_json(deployment_path).get("stable_hook_entry") is not None:
@@ -1944,18 +2042,9 @@ def _stable_entry_migration_gate(
         return {"status": "legacy_unverified", "coverage": "not_assessed"}
     if protocol != "stable-v1":
         raise InstallError("migration_required: candidate Hook registration is unknown")
-
-    if maintenance_context is not None:
-        from legacy_maintenance import MaintenanceContext, LiveHandoffContext, TrustedLiveHandoffContext, MaintenanceError
-        if type(maintenance_context) not in {MaintenanceContext, LiveHandoffContext, TrustedLiveHandoffContext}:
-            raise InstallError("migration_required: invalid internal maintenance context")
-        try:
-            return maintenance_context.check(candidate=candidate, kb_home=kb_home,
-                codex=codex, runner=runner, claimed=maintenance_claimed)
-        except (MaintenanceError, OSError, ValueError) as error:
-            raise InstallError("migration_required: " + str(error)) from error
-
     installation = _stable_registry_installation(codex, runner)
+    if split_candidate and installation is not None and hook_package.read_binding(_canonical_cache_path(installation[0])) is None:
+        raise InstallError("migration_required: bundled Hooks require a clean reinstall into the fixed package")
     cache_root = _canonical_cache_root()
     try:
         if cache_root.is_symlink() or (cache_root.exists() and not cache_root.is_dir()):
@@ -1966,67 +2055,59 @@ def _stable_entry_migration_gate(
     if installation is None and not paths:
         public_home = launcher_home(kb_home)
         retirement_root = default_codex_home() / "plugins/retired" / MARKETPLACE_NAME / "sulde"
-        residues = (kb_home / DEPLOYMENT_GENERATION_NAME,
-                    public_home / "bin/sulde-codex-hook")
+        residues = (kb_home / DEPLOYMENT_GENERATION_NAME, public_home / "bin/sulde-codex-hook")
         try:
-            if (any(path.exists() or path.is_symlink() for path in residues)
-                    or retirement_root.is_symlink()
-                    or (retirement_root.exists() and
-                        (not retirement_root.is_dir() or any(retirement_root.iterdir())))
+            if (any(path.exists() or path.is_symlink() for path in residues) or retirement_root.is_symlink()
+                    or (retirement_root.exists() and (not retirement_root.is_dir() or any(retirement_root.iterdir())))
                     or current_marketplace_root(codex, runner) is not None):
                 raise InstallError("migration_required: empty registry cannot erase prior deployment provenance")
             launcher_manifest = public_home / "bin/.sulde-launchers.json"
             if launcher_manifest.exists() or launcher_manifest.is_symlink():
                 launcher = _read_json(launcher_manifest)
                 source = Path(str(launcher.get("source_root") or ""))
-                # Shared Claude launchers are normal, not evidence that Codex
-                # has held a cache command. An unreadable/ambiguous manifest
-                # cannot be silently relabelled as a fresh Codex installation.
                 claude_source = (source / ".claude-plugin/plugin.json").is_file()
-                if launcher.get("provider") == "codex" or not (
-                    launcher.get("provider") == "claude" or
-                    (launcher.get("provider") is None and source.is_absolute() and claude_source)
-                ):
+                if launcher.get("provider") == "codex" or not (launcher.get("provider") == "claude" or (launcher.get("provider") is None and source.is_absolute() and claude_source)):
                     raise InstallError("migration_required: prior launcher Codex provenance is unknown")
+        except InstallQueryError:
+            raise
         except (OSError, InstallError) as error:
             raise InstallError("migration_required: prior deployment provenance cannot be read") from error
-        # This is not proof that all host sessions ended. No existing cache
-        # path is a deletion target in this first-install transaction.
-        return {"status": "fresh_install", "lineage_origin": "fresh-cache-root",
-                "coverage": "cache-paths-only", "cache_paths": [], "cache_bindings": [],
-                "registry_installation": None}
+        return {"status": "fresh_install", "lineage_origin": "fresh-cache-root", "coverage": "cache-paths-only",
+                "cache_paths": [], "cache_bindings": [], "registry_installation": None}
+
+    observed_trees: dict[Path, WarmTreeState] = {}
+
+    def read_tree(path: Path) -> WarmTreeState:
+        if path not in observed_trees:
+            observed_trees[path] = warm_tree_state(path)
+        return observed_trees[path]
 
     try:
+        from codex_hook_entry import MIGRATED_LINEAGE_ORIGINS, STABLE_LINEAGE_ORIGINS, verify, verify_migrated_origin
         deployment = _read_json(kb_home / DEPLOYMENT_GENERATION_NAME)
-        entry = deployment.get("stable_hook_entry")
-        retired_legacy = set()
-        if isinstance(entry, dict) and entry.get("lineage_origin") in {"maintenance-window", "atomic-cache-handoff"}:
-            from legacy_maintenance import verify_origin
-            origin_descriptor = verify_origin(kb_home, entry, deployment.get("maintenance_origin_transaction"))
-            _verify_retirement_descriptors(origin_descriptor["expected_postconditions"].get("retirements", []))
-            retired_legacy = {row["alias"] for row in origin_descriptor["expected_postconditions"].get("retirements", [])}
-        sources = {str(row.target.absolute()): row for row in _legacy_install_sources(())}
+        entry, retired_legacy = deployment.get("stable_hook_entry"), set()
+        if isinstance(entry, dict) and entry.get("lineage_origin") in MIGRATED_LINEAGE_ORIGINS:
+            origin_desc = verify_migrated_origin(kb_home, entry, deployment.get("maintenance_origin_transaction"))
+            re_rows = origin_desc["expected_postconditions"].get("retirements", [])
+            _verify_retirement_descriptors(re_rows, read_tree=read_tree, allow_absent_aliases=True)
+            retired_legacy = {row["alias"] for row in re_rows}
+        sources = {str(row.target.absolute()): row for row in _legacy_install_sources((), read_tree=read_tree)}
         for path in paths:
             source = sources.get(str(path.absolute()))
             if source is None or source.mode not in {"existing_cache", "controlled_retired_alias"}:
                 raise InstallError("migration_required: cached Hook provenance is unknown")
-            if validate_registration(source.source).get("protocol") != "stable-v1":
+            if validate_registration(source.source, allow_previous=True).get("protocol") != "stable-v1":
                 if source.mode != "controlled_retired_alias" or str(path) not in retired_legacy:
                     raise InstallError("migration_required: a legacy cached Hook command remains")
         if installation is None:
             raise InstallError("migration_required: stable registry lineage is missing")
         installed = _canonical_cache_path(installation[0])
-        if validate_registration(installed).get("protocol") != "stable-v1":
+        if validate_registration(installed, allow_previous=True).get("protocol") != "stable-v1":
             raise InstallError("migration_required: active registry is still legacy")
-        if (
-            not isinstance(entry, dict)
-            or entry.get("lineage_origin") not in {"fresh-cache-root", "maintenance-window", "atomic-cache-handoff"}
-            or not isinstance(entry.get("descriptor"), dict)
-            or deployment.get("plugin_tree_sha256") != tree_digest(installed)
-            or deployment.get("installed_plugin") != str(installed.resolve())
-        ):
+        if (not isinstance(entry, dict) or entry.get("lineage_origin") not in STABLE_LINEAGE_ORIGINS
+                or not isinstance(entry.get("descriptor"), dict) or deployment.get("plugin_tree_sha256") != tree_digest(installed)
+                or deployment.get("installed_plugin") not in {str(installed), str(installed.resolve())}):
             raise InstallError("migration_required: no verified fresh-origin stable lineage")
-        from codex_hook_entry import verify
         if verify(launcher_home(kb_home), expected=entry["descriptor"]).get("healthy") is not True:
             raise InstallError("migration_required: stable bootstrap identity is unverified")
         if entry["lineage_origin"] == "atomic-cache-handoff":
@@ -2037,29 +2118,28 @@ def _stable_entry_migration_gate(
     except InstallError as error:
         if str(error).startswith("migration_required:"):
             raise
-        raise InstallError("migration_required: cached Hook provenance cannot be verified") from error
+        raise InstallError(f"migration_required: cached Hook provenance cannot be verified: {error}") from error
     except (OSError, ValueError, RuntimeError) as error:
         raise InstallError("migration_required: stable route coverage is unknown") from error
-    return {"status": "stable_update", "lineage_origin": entry["lineage_origin"],
-            "coverage": "cache-paths-only", "cache_paths": [str(path) for path in paths],
-            "cache_bindings": _stable_cache_bindings(paths),
-            "registry_installation": [installation[0], str(installation[1])],
-            **({"maintenance_origin": entry["maintenance_origin"],
-                "maintenance_origin_transaction": deployment["maintenance_origin_transaction"]}
-               if entry["lineage_origin"] in {"maintenance-window", "atomic-cache-handoff"} else {})}
+    extra = ({"maintenance_origin": entry["maintenance_origin"], "maintenance_origin_transaction": deployment["maintenance_origin_transaction"]}
+             if entry["lineage_origin"] in MIGRATED_LINEAGE_ORIGINS else {})
+    return {"status": "stable_update", "lineage_origin": entry["lineage_origin"], "coverage": "cache-paths-only",
+            "cache_paths": [str(path) for path in paths], "cache_bindings": _stable_cache_bindings(paths, read_tree=read_tree),
+            "registry_installation": [installation[0], str(installation[1])], **extra}
 
 
-def _stable_cache_bindings(paths: Sequence[Path]) -> list[dict[str, str]]:
+def _stable_cache_bindings(
+    paths: Sequence[Path], *, read_tree: Callable[[Path], WarmTreeState] | None = None,
+) -> list[dict[str, str]]:
+    read_tree = read_tree or warm_tree_state
     return [{"path": str(path), "target": str(path.resolve()),
-             "sha256": warm_tree_state(path.resolve()).normalized_tree_sha256}
+             "sha256": read_tree(path.resolve()).normalized_tree_sha256}
             for path in paths]
 
 
 def _recheck_stable_entry_before_prune(
     projection: dict[str, Any], codex: str, runner: Runner,
 ) -> None:
-    if projection.get("status") == "legacy_maintenance":
-        raise InstallError("maintenance prune requires the internal context recheck")
     if projection.get("lineage_origin") not in {"fresh-cache-root", "maintenance-window", "atomic-cache-handoff"}:
         return
     root = _canonical_cache_root()
@@ -2087,8 +2167,12 @@ def deployment_cas_snapshot(
     ledger write. Mutable logs and scheduler counters are intentionally excluded.
     """
 
-    marketplace = current_marketplace_root(codex, runner)
-    installation = current_plugin_installation(codex, runner)
+    try:
+        marketplace = current_marketplace_root(codex, runner)
+        installation = current_plugin_installation(codex, runner)
+    except InstallQueryError as error:
+        install_issue.observe(error, kb_home=kb_home)
+        raise
     installed_version: str | None = None
     installed_path: Path | None = None
     installed_tree_sha256: str | None = None
@@ -2119,6 +2203,11 @@ def deployment_cas_snapshot(
 
     return {
         "schema": "sulde-codex-promotion-prestate-v1",
+        "configuration": {
+            "codex_home": str(default_codex_home().resolve()),
+            "config_file": str((default_codex_home() / "config.toml").resolve()),
+            "sha256": _file_sha256((default_codex_home() / "config.toml").resolve()),
+        },
         "marketplace": str(marketplace.resolve()) if marketplace is not None else None,
         "plugin": {
             "version": installed_version,
@@ -2249,6 +2338,7 @@ def _legacy_install_sources(
     excluded: tuple[Path, ...],
     *,
     artifacts_root: Path | None = None,
+    read_tree: Callable[[Path], WarmTreeState] | None = None,
 ) -> tuple[LegacyPluginSource, ...]:
     """Discover complete caches plus narrowly recoverable partial caches.
 
@@ -2257,6 +2347,7 @@ def _legacy_install_sources(
     recoverable only when it still contains a known Hook bridge and an exact,
     complete, version-matched persistent artifact exists.
     """
+    read_tree = read_tree or warm_tree_state
     complete = _legacy_install_paths(excluded)
     sources = [
         LegacyPluginSource(path, path, "existing_cache") for path in complete
@@ -2276,7 +2367,7 @@ def _legacy_install_sources(
             record_path = target.with_name(f"{target.name}.retirement.json")
             try:
                 record = _read_json(record_path)
-                state = warm_tree_state(target)
+                state = read_tree(target)
                 descriptor = _read_json(target / ".codex-plugin" / "plugin.json")
             except InstallError:
                 record = {}
@@ -2286,7 +2377,7 @@ def _legacy_install_sources(
                 _path_outside_cache_enumeration_root(target)
                 and record.get("schema") == "sulde-retired-codex-cache-v1"
                 and record.get("alias") == str(candidate)
-                and record.get("target") == str(target)
+                and record.get("target") in {str(target), str(target.resolve())}
                 and state is not None
                 and not state.bytecode_inventory
                 and record.get("tree_sha256") == state.tree_sha256
@@ -2460,6 +2551,11 @@ def _deployment_generation(
         registry_codex=codex,
         runner=runner,
     )
+    if sealed["platform"] == "windows":
+        from windows_scheduler import DESIRED_LABELS
+        scheduler_labels = list(DESIRED_LABELS)
+    else:
+        scheduler_labels = list(_desired_scheduler_labels(runtime_root))
     return {
         "schema_version": 1,
         "schema": "sulde-installed-deployment-generation-v1",
@@ -2475,7 +2571,7 @@ def _deployment_generation(
         "artifact": str(artifact.resolve()),
         "installed_plugin": str(installed_plugin.resolve()),
         "runtime_root": str(runtime_root),
-        "managed_labels": list(_desired_scheduler_labels(runtime_root)),
+        "managed_labels": scheduler_labels,
         "native_runtime_authority": native_authority,
         "native_runtime_authority_sha256": native_authority["authority_sha256"],
     }
@@ -2585,6 +2681,8 @@ def _scheduler_generation_projection(
     deployment: dict[str, Any],
     runner: Runner,
 ) -> dict[str, Any]:
+    if deployment.get("platform") == "windows":
+        return _windows_scheduler_projection(kb_home, deployment, runner)
     desired = set(deployment.get("managed_labels", []))
     blockers: list[str] = []
     owner_path = kb_home / RUNTIME_OWNER_NAME
@@ -2647,6 +2745,8 @@ def _scheduler_snapshot_targets(
     kb_home: Path,
     desired_labels: Sequence[str],
 ) -> tuple[Path, ...]:
+    if any(label.startswith("Sulde-") for label in desired_labels):
+        return (kb_home / RUNTIME_OWNER_NAME, kb_home / "bin" / "sulde-windows-task.py")
     launchagents = _launchagents_dir()
     labels = set(desired_labels) | set(_installed_sulde_labels())
     return (
@@ -2657,6 +2757,133 @@ def _scheduler_snapshot_targets(
     )
 
 
+def _prepare_windows_scheduler(descriptor, *, artifact_plugin, kb_home, codex, runner, actor_preflight):
+    from launcher_contract import runtime_interpreter
+    import windows_scheduler_install as windows
+    before = actor_preflight.get("windows_snapshot")
+    if before is None:
+        raise InstallError("Windows scheduler inventory was not captured before the transaction")
+    sealed = _delivery_generation(artifact_plugin, expected_version=plugin_version())
+    authority = _installed_native_runtime_authority(artifact_plugin, sealed, registry_codex=codex, runner=runner)
+    interpreter = runtime_interpreter(kb_home).resolve(strict=True)
+    pythonw = interpreter.with_name("pythonw.exe")
+    if pythonw.is_symlink() or not pythonw.is_file():
+        raise InstallError("Windows scheduler requires a verified adjacent pythonw.exe")
+    runner_source = artifact_plugin / "runtime/scripts/kb/windows-task.py"
+    binding = {"kb_home": str(kb_home.resolve()),
+               "runtime_root": str((_canonical_cache_path(plugin_version()) / "runtime").resolve()),
+               "runner": str((kb_home / "bin/sulde-windows-task.py").resolve()),
+               "runner_sha256": _file_sha256(runner_source), "pythonw": str(pythonw),
+               "provider_executable": authority["production_codex_resolved_executable"],
+               "generation": sealed["generation"]}
+    descriptor["expected_postconditions"]["windows_scheduler_flow"] = windows.prepare(
+        before, binding=binding, user_sid=windows.current_sid(),
+        # The registered Windows service stores local whole seconds, unlike
+        # detached definitions which echo UTC/fractional input unchanged.
+        start_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).astimezone().isoformat(timespec="seconds"),
+        transport=windows.transport_for(runner))
+    descriptor["expected_postconditions"]["windows_scheduler_binding"] = binding
+    descriptor["expected_postconditions"]["scheduler"]["runner"] = binding["runner"]
+
+
+def _windows_scheduler_projection(kb_home, deployment, runner):
+    import windows_scheduler as scheduler
+    import windows_scheduler_native as native
+    import windows_scheduler_install as windows
+    owner = _read_json(kb_home / RUNTIME_OWNER_NAME)
+    observed = scheduler.snapshot(windows.transport_for(runner)("inventory"))
+    blockers = []
+    for field, wanted in {"status": "active", "installation_status": "generation_verified",
+                          "operational_ready": True, "provider": "codex", "scheduler": "windows-task-scheduler",
+                          "runtime_root": deployment["runtime_root"], "generation": deployment["generation"],
+                          "runtime_tree_sha256": deployment["runtime_tree_sha256"],
+                          "scheduler_runner_sha256": deployment.get("scheduler_runner_sha256")}.items():
+        if owner.get(field) != wanted:
+            blockers.append("runtime_owner_" + field + "_mismatch")
+    if (set(row["name"] for row in observed["tasks"]) != set(scheduler.DESIRED_LABELS)
+            or sorted(owner.get("managed_labels", [])) != sorted(scheduler.DESIRED_LABELS)):
+        blockers.append("task_inventory_mismatch")
+    rows = {row["task_name"]: row for row in owner.get("task_readback", [])}
+    for row in observed["tasks"]:
+        identity = native.execution_identity(row["xml"], user_sid=windows.current_sid())
+        expected = rows.get(row["name"], {})
+        if (identity["Command"] != expected.get("action_execute")
+                or identity["Arguments"] != expected.get("action_arguments")
+                or identity["WorkingDirectory"] != str(kb_home.resolve())
+                or row["enabled"] != expected.get("enabled")):
+            blockers.append("task_action_or_enabled_mismatch:" + row["name"])
+    return {"status": "generation_verified" if not blockers else "degraded", "healthy": not blockers,
+            "generation": deployment["generation"], "runtime_owner": str(kb_home / RUNTIME_OWNER_NAME),
+            "owner": owner, "loaded_labels": [row["name"] for row in observed["tasks"]],
+            "retired_or_unknown_labels": [], "missing_labels": [], "blockers": blockers}
+
+
+def _reconcile_windows_scheduler(transaction, *, installed_path, kb_home, runner):
+    import windows_scheduler as scheduler
+    import windows_scheduler_native as native
+    import windows_scheduler_install as windows
+    import windows_scheduler_transaction as participant
+    from windows_scheduler_admission import require_deployment_admission
+    require_deployment_admission(kb_home)
+    participant._bind(transaction, "deployment_published", "reconcile")
+    expected = transaction.descriptor["expected_postconditions"]
+    binding = expected["windows_scheduler_binding"]
+    deployment = _read_json(kb_home / DEPLOYMENT_GENERATION_NAME)
+    source = installed_path / "runtime/scripts/kb/windows-task.py"
+    runner_bytes = source.read_bytes()
+    if (binding["runtime_root"] != str((installed_path / "runtime").resolve())
+            or binding["kb_home"] != str(kb_home.resolve())
+            or binding["runner"] != str((kb_home / "bin/sulde-windows-task.py").resolve())
+            or binding["runner_sha256"] != hashlib.sha256(runner_bytes).hexdigest()
+            or binding["generation"] != deployment["generation"]
+            or binding["provider_executable"] != deployment["native_runtime_authority"]["production_codex_resolved_executable"]):
+        raise InstallError("Windows scheduler installed binding differs from sealed plan")
+    # The new runner denies all jobs while the parent journal/deployment lease
+    # is active. Thus task preference restoration cannot launch a background job
+    # before complete documents and independent validation below are committed.
+    _atomic_bytes(Path(binding["runner"]), runner_bytes, 0o600)
+    transport = windows.transport_for(runner)
+    windows.advance(transaction, "reconcile", transport=transport, failpoint=_failure_boundary)
+    windows.advance(transaction, "activate", transport=transport, failpoint=_failure_boundary)
+    observed = windows.verify_final(transaction.descriptor, transport=transport)
+    readback = []
+    for row in observed["tasks"]:
+        identity = native.execution_identity(row["xml"], user_sid=windows.current_sid())
+        readback.append({"task_name": row["name"], "action_execute": identity["Command"],
+                         "action_arguments": identity["Arguments"], "runtime_root": binding["runtime_root"],
+                         "generation": binding["generation"], "runner_sha256": binding["runner_sha256"],
+                         "enabled": row["enabled"], "LastTaskResult": None})
+    owner = {"schema_version": 2, "status": "active", "installation_status": "installed_degraded",
+             "operational_ready": False, "provider": "codex", "executable": binding["provider_executable"],
+             "source_root": binding["runtime_root"], "runtime_root": binding["runtime_root"],
+             "runtime_tree_sha256": deployment["runtime_tree_sha256"], "generation": binding["generation"],
+             "scheduler_runner_sha256": binding["runner_sha256"], "managed_labels": list(scheduler.DESIRED_LABELS),
+             "retired_labels": sorted(scheduler.RETIRED_LABELS),
+             "disabled_labels": [row["name"] for row in observed["tasks"] if not row["enabled"]],
+             "task_readback": readback, "scheduler": "windows-task-scheduler",
+             "installed_at": datetime.now(timezone.utc).isoformat()}
+    launcher_path = Path(expected["launcher"])
+    launcher = _read_json(launcher_path)
+    for document in (deployment, launcher):
+        document.update(scheduler_runner=binding["runner"], scheduler_runner_sha256=binding["runner_sha256"])
+    deployment.update(status="installed_degraded", operational_ready=False, managed_labels=list(scheduler.DESIRED_LABELS))
+    _atomic_bytes(launcher_path, _canonical_json_bytes(launcher) + b"\n", 0o600)
+    _write_deployment_generation(kb_home, deployment)
+    _atomic_bytes(kb_home / RUNTIME_OWNER_NAME, _canonical_json_bytes(owner) + b"\n", 0o600)
+    # This is a read-only runner entrypoint; it never starts harvest/embed/distill.
+    runner([binding["pythonw"], "-B", binding["runner"], "--kb-home", binding["kb_home"],
+            "--runtime-root", binding["runtime_root"], "--generation", binding["generation"],
+            "--runner-sha256", binding["runner_sha256"], "verify-installed"], timeout=60)
+    deployment.update(status="generation_verified", operational_ready=True)
+    owner.update(installation_status="generation_verified", operational_ready=True)
+    _write_deployment_generation(kb_home, deployment)
+    _atomic_bytes(kb_home / RUNTIME_OWNER_NAME, _canonical_json_bytes(owner) + b"\n", 0o600)
+    projection = _windows_scheduler_projection(kb_home, deployment, runner)
+    if not projection["healthy"]:
+        raise InstallError("Windows scheduler independent readback differs")
+    return projection
+
+
 def _scheduler_reconcile_installed_generation(
     *,
     installed_path: Path,
@@ -2664,7 +2891,12 @@ def _scheduler_reconcile_installed_generation(
     codex: str,
     deployment_lock_token: str,
     runner: Runner,
+    transaction: Transaction | None = None,
 ) -> dict[str, Any]:
+    if _read_json(kb_home / DEPLOYMENT_GENERATION_NAME).get("platform") == "windows":
+        if transaction is None or "windows_scheduler_flow" not in transaction.descriptor["expected_postconditions"]:
+            raise InstallError("Windows scheduler requires the parent three-phase transaction")
+        return _reconcile_windows_scheduler(transaction, installed_path=installed_path, kb_home=kb_home, runner=runner)
     script = installed_path / "runtime" / "scripts" / "kb" / "install-agents.sh"
     if script.is_symlink() or not script.is_file():
         raise InstallError(f"installed scheduler reconciler is unavailable: {script}")
@@ -2672,6 +2904,8 @@ def _scheduler_reconcile_installed_generation(
     environment["SULDE_HOME"] = str(launcher_home(kb_home))
     environment["SULDE_KB_HOME"] = str(kb_home.expanduser().resolve())
     environment["SULDE_DEPLOYMENT_LOCK_DIR"] = str(deployment_lock_dir(kb_home))
+    from launcher_contract import runtime_interpreter
+    environment.setdefault("SULDE_SCHEDULER_PYTHON", str(runtime_interpreter(kb_home)))
     environment["SULDE_CODEX_EXE"] = _codex_command_identity(codex)[
         "codex_command"
     ]
@@ -2828,10 +3062,10 @@ def _snapshot_plugin_trees(
     snapshot_root.mkdir(parents=True, exist_ok=True)
     snapshots: list[tuple[Path, Path]] = []
     for index, target in enumerate(paths):
-        if target.is_symlink() or not target.is_dir():
+        if bridge_migration.is_reparse_or_symlink(target) or not target.is_dir():
             raise InstallError(f"legacy Codex plugin path is unsafe: {target}")
-        if any(path.is_symlink() for path in target.rglob("*")):
-            raise InstallError(f"legacy Codex plugin tree contains a symlink: {target}")
+        if bridge_migration.has_reparse_or_symlink_in_tree(target):
+            raise InstallError(f"legacy Codex plugin tree contains a symlink or reparse point: {target}")
         snapshot = snapshot_root / f"{index}-{target.name}"
         shutil.copytree(target, snapshot, symlinks=False)
         if warm_tree_state(snapshot) != warm_tree_state(target):
@@ -2854,65 +3088,87 @@ def _prepare_cache_retirements(
     *,
     current_install: Path,
     preparation_root: Path,
+    retain_directories: bool = False,
+    bridge_migration_policy: str = bridge_migration.DEFAULT_BRIDGE_MIGRATION_POLICY,
 ) -> tuple[CacheRetirement, ...]:
     """Prepare normalized old static trees without mutating live cache paths."""
-
     plans: list[CacheRetirement] = []
     seen: set[Path] = set()
+    bridges: dict[Path, tuple[bytes, int]] | None = None
     active = _canonical_cache_path(plugin_version())
     retirement_root = default_codex_home() / "plugins" / "retired" / MARKETPLACE_NAME / "sulde"
     for index, (raw_alias, snapshot) in enumerate(snapshots):
         preexisting_target = raw_alias.resolve() if raw_alias.is_symlink() else None
         alias = Path(os.path.abspath(str(raw_alias.expanduser())))
-        if not _is_cache_enumeration_child(alias) or alias == active:
-            continue
-        if alias in seen:
+        if not _is_cache_enumeration_child(alias) or alias == active or alias in seen:
             continue
         seen.add(alias)
         prestate = warm_tree_state(snapshot)
-        prepared = preparation_root / f"{index}-{alias.name}"
-        shutil.copytree(snapshot, prepared, symlinks=False)
-        _remove_derived_bytecode(prepared)
-        _install_live_session_bridges((prepared,), current_install)
-        normalized = warm_tree_state(prepared)
+        if bridges is None:
+            bridges = {}
+            for relative in LIVE_SESSION_BRIDGE_FILES:
+                value = _snapshot_file(current_install / relative)
+                if value is None:
+                    raise InstallError(f"current live-session bridge is missing: {current_install / relative}")
+                bridges[relative] = value
+        if _read_json(snapshot / ".codex-plugin/plugin.json").get("name") != "sulde":
+            raise InstallError(f"legacy bridge target is not a Sulde plugin: {snapshot}")
+        if prestate.tree_sha256 == prestate.normalized_tree_sha256 and all(
+            _snapshot_file(snapshot / relative) == value for relative, value in bridges.items()
+        ):
+            prepared, normalized = snapshot, prestate
+        else:
+            prepared = preparation_root / f"{index}-{alias.name}"
+            shutil.copytree(snapshot, prepared, symlinks=False)
+            if warm_tree_state(prepared) != prestate:
+                raise InstallError(f"retired cache source changed during preparation: {alias}")
+            _remove_derived_bytecode(prepared)
+            _install_live_session_bridges((prepared,), current_install)
+            normalized = warm_tree_state(prepared)
         if normalized.bytecode_inventory:
             raise InstallError(f"retired cache normalization retained bytecode: {alias}")
+        retain_directory = os.name == "nt" and retain_directories and preexisting_target is None
+        migration_files: tuple[dict[str, Any], ...] = ()
+        if retain_directory and prestate != normalized:
+            planned = bridge_migration.plan_retained_bridge_migration(
+                alias=alias, snapshot=snapshot, prepared=prepared,
+                prestate_bytecode=prestate.bytecode_inventory, prestate_sha256=prestate.tree_sha256,
+                prestate_normalized_sha256=prestate.normalized_tree_sha256,
+                bridge_relatives=LIVE_SESSION_BRIDGE_FILES, target_bridges=bridges,
+                policy=bridge_migration_policy,
+            )
+            if planned is None:
+                raise InstallError(f"occupied Windows cache requires different retirement bytes: {alias}")
+            migration_files = planned
         safe_version = re.sub(r"[^0-9A-Za-z._-]+", "-", alias.name)
         target = retirement_root / f"{safe_version}-{normalized.tree_sha256[:20]}"
         if not _path_outside_cache_enumeration_root(target):
             raise InstallError(f"retired cache target remains enumerable: {target}")
-        plans.append(
-            CacheRetirement(
-                alias=alias,
-                target=target,
-                source=prepared,
-                prestate=prestate,
-                expected_tree_sha256=normalized.tree_sha256,
-                record=target.with_name(f"{target.name}.retirement.json"),
-                alias_preexisting=raw_alias.is_symlink(),
-                preexisting_target=preexisting_target,
-            )
-        )
+        plans.append(CacheRetirement(
+            alias=alias, target=target, source=prepared, prestate=prestate,
+            expected_tree_sha256=normalized.tree_sha256,
+            record=target.with_name(f"{target.name}.retirement.json"),
+            alias_preexisting=raw_alias.is_symlink(), preexisting_target=preexisting_target,
+            retain_directory=retain_directory, migration_files=migration_files,
+        ))
     return tuple(plans)
 
 
-def _retirement_descriptors(
-    plans: Sequence[CacheRetirement],
-) -> list[dict[str, Any]]:
+def _retirement_descriptors(plans: Sequence[CacheRetirement]) -> list[dict[str, Any]]:
     return [
         {
-            "alias": str(plan.alias),
-            "target": str(plan.target),
-            "record": str(plan.record),
+            "alias": str(plan.alias), "target": str(plan.target), "record": str(plan.record),
             "version": plan.alias.name,
             "prestate_tree_sha256": plan.prestate.tree_sha256,
             "prestate_normalized_tree_sha256": plan.prestate.normalized_tree_sha256,
             "prestate_bytecode_inventory": list(plan.prestate.bytecode_inventory),
             "retired_tree_sha256": plan.expected_tree_sha256,
             "alias_preexisting": plan.alias_preexisting,
-            "preexisting_target": str(plan.preexisting_target)
-            if plan.preexisting_target is not None
-            else None,
+            **({"alias_mode": plan.alias_mode} if plan.alias_mode is not None else {}),
+            **({"migration_schema": bridge_migration.MIGRATION_SCHEMA,
+                "migration_schema_version": bridge_migration.MIGRATION_SCHEMA_VERSION,
+                "migrated_bridge_files": [dict(row) for row in plan.migration_files]} if plan.migration_files else {}),
+            "preexisting_target": str(plan.preexisting_target) if plan.preexisting_target is not None else None,
         }
         for plan in plans
     ]
@@ -2924,9 +3180,11 @@ def _retained_output_identities(plans: Sequence[CacheRetirement]) -> dict[str, s
     identities = {}
     for plan in plans:
         identities[str(plan.target)] = content_identity(plan.source)
-        record = {"schema": "sulde-retired-codex-cache-v1", "schema_version": 1,
-            "alias": str(plan.alias), "target": str(plan.target.resolve()),
-            "version": plan.alias.name, "tree_sha256": plan.expected_tree_sha256}
+        record = bridge_migration.retirement_record_payload(
+            alias=plan.alias, target=plan.target, version=plan.alias.name,
+            tree_sha256=plan.expected_tree_sha256, alias_mode=plan.alias_mode,
+            prestate_tree_sha256=plan.prestate.tree_sha256, migrated_bridge_files=plan.migration_files,
+        )
         raw = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
         identities[str(plan.record)] = hashlib.sha256(_canonical({"state": "file",
             "mode": 0o600, "sha256": hashlib.sha256(raw).hexdigest()})).hexdigest()
@@ -2951,9 +3209,35 @@ def _publish_retirement_targets(plans: Sequence[CacheRetirement]) -> None:
         _failure_boundary("retirement.after_publish")
 
 
-def _publish_retirement_aliases(plans: Sequence[CacheRetirement], *, gap_free=False) -> None:
+def _publish_retirement_aliases(plans: Sequence[CacheRetirement], *, gap_free=False,
+                                transaction: Transaction | None = None) -> None:
     for plan in plans:
         _failure_boundary("alias.before_publish")
+        if plan.retain_directory:
+            if (os.name != "nt" or gap_free or transaction is None
+                    or plan.alias not in transaction.in_place_caches()):
+                raise InstallError("retained cache lacks matching Windows transaction authority")
+            transaction.restore_in_place_cache(plan.alias)
+            if warm_tree_state(plan.alias) != plan.prestate:
+                raise InstallError(f"retained cache did not verify: {plan.alias}")
+            if plan.migration_files:
+                bridge_migration.apply_retained_bridge_migration(
+                    plan.alias, source=plan.source, migrated_bridge_files=plan.migration_files,
+                    staging_dir=plan.target.parent, error_cls=InstallError,
+                )
+                _failure_boundary("alias.after_bridge_migrate")
+                migrated_state = warm_tree_state(plan.alias)
+                if migrated_state.bytecode_inventory or migrated_state.tree_sha256 != plan.expected_tree_sha256:
+                    raise InstallError(f"migrated retained cache did not verify: {plan.alias}")
+            _failure_boundary("alias.after_exchange")
+            record = bridge_migration.retirement_record_payload(
+                alias=plan.alias, target=plan.target, version=plan.alias.name,
+                tree_sha256=plan.expected_tree_sha256, alias_mode=plan.alias_mode,
+                prestate_tree_sha256=plan.prestate.tree_sha256, migrated_bridge_files=plan.migration_files,
+            )
+            _atomic_bytes(plan.record, (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+            _failure_boundary("alias.after_publish")
+            continue
         if plan.alias.is_symlink():
             permitted_targets = {plan.target.resolve()}
             if plan.alias_preexisting and plan.preexisting_target is not None:
@@ -3007,7 +3291,16 @@ def _publish_retirement_aliases(plans: Sequence[CacheRetirement], *, gap_free=Fa
         _failure_boundary("alias.after_publish")
 
 
-def _verify_retirement_descriptors(rows: object) -> None:
+def _verify_retirement_descriptors(
+    rows: object, *, read_tree: Callable[[Path], WarmTreeState] | None = None,
+    allow_absent_aliases: bool = False,
+) -> None:
+    """Verify retirement bytes; only committed history permits an evicted alias.
+
+    Current publication/recovery postconditions remain strict. Historical
+    absence never substitutes for the committed journal or retained tree proof.
+    """
+    read_tree = read_tree or warm_tree_state
     if not isinstance(rows, list):
         raise InstallError("retired cache postconditions are malformed")
     for row in rows:
@@ -3016,15 +3309,50 @@ def _verify_retirement_descriptors(rows: object) -> None:
         alias = Path(str(row.get("alias")))
         target = Path(str(row.get("target")))
         record_path = Path(str(row.get("record")))
+        try:
+            alias_metadata = alias.lstat()
+            alias_mode = alias_metadata.st_mode
+        except FileNotFoundError:
+            alias_mode = None
+        alias_mode_val = row.get("alias_mode")
+        is_migrated = alias_mode_val == bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION
+        retained_directory = alias_mode_val in {
+            bridge_migration.ALIAS_MODE_RETAINED_DIRECTORY,
+            bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION,
+        }
+        if alias_mode_val not in {
+            None,
+            bridge_migration.ALIAS_MODE_RETAINED_DIRECTORY,
+            bridge_migration.ALIAS_MODE_RETAINED_BRIDGE_MIGRATION,
+        }:
+            raise InstallError(f"retired cache mode is unsupported: {alias}")
+        if is_migrated:
+            if os.name != "nt":
+                raise InstallError(f"retained cache authority differs: {alias}")
+            bridge_migration.validate_migration_row(row, error_cls=InstallError)
+        else:
+            bridge_migration.assert_no_smuggled_migration_fields(row, error_cls=InstallError)
+            if retained_directory and (os.name != "nt" or row.get("alias_preexisting") is not False
+                    or row.get("prestate_tree_sha256") != row.get("retired_tree_sha256")):
+                raise InstallError(f"retained cache authority differs: {alias}")
+        alias_kind_ok = alias_mode is None or (
+            stat.S_ISDIR(alias_mode)
+            and not getattr(alias_metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if retained_directory else stat.S_ISLNK(alias_mode))
         if (
-            not alias.is_symlink()
+            (alias_mode is None and not allow_absent_aliases)
+            or not alias_kind_ok
             or not _is_cache_enumeration_child(alias)
             or not _path_outside_cache_enumeration_root(target)
         ):
             raise InstallError(f"retired cache alias authority differs: {alias}")
-        if alias.resolve() != target.resolve():
+        if alias_mode is not None and not retained_directory and alias.resolve() != target.resolve():
             raise InstallError(f"retired cache alias target differs: {alias}")
-        state = warm_tree_state(target)
+        if retained_directory and alias_mode is not None:
+            alias_state = read_tree(alias)
+            if alias_state.bytecode_inventory or alias_state.tree_sha256 != row.get("retired_tree_sha256"):
+                raise InstallError(f"retained cache tree differs: {alias}")
+        state = read_tree(target)
         if state.bytecode_inventory or state.tree_sha256 != row.get("retired_tree_sha256"):
             raise InstallError(f"retired cache tree differs: {target}")
         descriptor = _read_json(target / ".codex-plugin" / "plugin.json")
@@ -3034,10 +3362,18 @@ def _verify_retirement_descriptors(rows: object) -> None:
         if (
             record.get("schema") != "sulde-retired-codex-cache-v1"
             or record.get("alias") != str(alias)
-            or record.get("target") != str(target.resolve())
+            or record.get("target") not in {str(target), str(target.resolve())}
             or record.get("tree_sha256") != row.get("retired_tree_sha256")
+            or record.get("alias_mode") != alias_mode_val
         ):
             raise InstallError(f"retired cache record differs: {record_path}")
+        if is_migrated:
+            bridge_migration.verify_retirement_migration_row(
+                row, alias=alias, target=target, record=record,
+                alias_present=alias_mode is not None, error_cls=InstallError,
+            )
+        else:
+            bridge_migration.assert_no_smuggled_migration_fields(record, error_cls=InstallError)
 
 
 def _remove_transaction_aliases(descriptor: dict[str, Any]) -> None:
@@ -3127,23 +3463,24 @@ def _stage_artifact(
     *,
     platform: str,
     runner: Runner,
+    task_dispatch: str = "auto",
 ) -> PreparedArtifact:
     artifact.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".sulde-stage-", dir=artifact.parent))
     try:
-        runner(
-            [
-                sys.executable,
-                str(STAGER),
-                "--target",
-                "codex",
-                "--platform",
-                platform,
-                "--output",
-                str(temporary),
-            ],
-            timeout=300,
-        )
+        stage_cmd = [
+            sys.executable,
+            str(STAGER),
+            "--target",
+            "codex",
+            "--platform",
+            platform,
+            "--output",
+            str(temporary),
+        ]
+        if task_dispatch != "auto":
+            stage_cmd.extend(["--task-dispatch", task_dispatch])
+        runner(stage_cmd, timeout=300)
         _complete_staged_native_runtime(temporary, platform=platform)
         staged_descriptor = validate_staged_marketplace(
             temporary,
@@ -3343,9 +3680,45 @@ def _registry_remove(codex: str, runner: Runner) -> None:
 
 
 def _registry_detach_marketplace(codex: str, runner: Runner) -> None:
-    """Keep cache aliases: plugin remove recursively deletes the cache root."""
+    """Keep cache aliases and user settings; plugin remove deletes both."""
     runner([codex, "plugin", "marketplace", "remove", MARKETPLACE_NAME, "--json"],
            check=True, timeout=60)
+
+
+def _registry_detach_for_transaction(descriptor: dict[str, Any], *, codex: str,
+                                     runner: Runner) -> None:
+    """Registry update semantics are independent of historical cache lineage.
+
+    Older sealed transactions retain their original recovery algorithm. New
+    install transactions preserve plugin-scoped user settings even when their
+    cache protocol is not atomic-v1. Explicit uninstall remains separate.
+    """
+    if (descriptor["expected_postconditions"].get("plugin_configuration") is not None
+            or _gap_free_transaction(descriptor)):
+        if current_marketplace_root(codex, runner) is not None:
+            _registry_detach_marketplace(codex, runner)
+    else:
+        _registry_remove(codex, runner)
+
+
+def _exact_windows_registration(descriptor: dict[str, Any], *, runner: Runner) -> Path:
+    """Read back an exact same-version binding; never substitute a native add."""
+    registry, expected = descriptor["registry"], descriptor["expected_postconditions"]
+    marketplace = Path(registry["new_marketplace"])
+    version = registry["new_version"]
+    codex = registry["codex_command"]
+    current = current_marketplace_root(codex, runner)
+    row = _installed_plugin_registration(codex, runner)
+    cache = _canonical_cache_path(version)
+    if (registry.get("old_version") != version or current is None or current.resolve() != marketplace.resolve()
+            or registry.get("old_marketplace") != str(marketplace)
+            or row is None or row.get("version") != version or row.get("enabled") is not True
+            or Path(row["source"]["path"]).resolve() not in {(marketplace / "plugins/sulde").resolve(), cache.resolve()}
+            or cache.is_symlink() or not cache.is_dir() or cache.resolve() != cache
+            or getattr(cache.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or tree_digest(cache) != expected["plugin_tree_sha256"]):
+        raise InstallError("same-version Windows registration/cache differs; refusing destructive reinstall")
+    return cache.resolve()
 
 
 def _gap_free_transaction(descriptor: dict[str, Any]) -> bool:
@@ -3391,8 +3764,15 @@ def _registry_add(
     runner: Runner,
     *,
     expected_version: str | None,
+    transaction: Transaction | None = None,
+    fixed_plan: dict | None = None,
 ) -> Path:
     _registry_add_marketplace(codex, marketplace, runner)
+    from fixed_codex_hooks import prepare, install as install_fixed
+    if fixed_plan is None:
+        fixed_plan = prepare(codex=codex, content=marketplace / "plugins/sulde",
+                             codex_home=default_codex_home(), cwd=ROOT)
+    install_fixed(fixed_plan, codex=codex, cwd=ROOT, runner=runner, transaction=transaction)
     return _registry_add_plugin(
         codex,
         runner,
@@ -3455,6 +3835,13 @@ def _registry_add_plugin(
             f"{reported} != {canonical_readback}"
         )
     return canonical_readback
+
+
+def _native_hook_root(content: Path) -> Path:
+    binding = hook_package.read_binding(content)
+    if binding is None:
+        return content
+    return hook_package.validate(hook_package.installed_root(default_codex_home(), binding), binding)
 
 
 def _restore_registry(
@@ -3559,11 +3946,34 @@ def _install_launchers(
     return payload
 
 
+def _dispatch_toggle():
+    mod = sys.modules.get("_sulde_codex_install_dispatch_toggle")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(
+            "_sulde_codex_install_dispatch_toggle",
+            ROOT / "sulde" / "advisory" / "dispatch_toggle.py",
+        )
+        if spec is None or spec.loader is None:
+            raise InstallError("dispatch_toggle module not found")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
 def _install_global_rules(
     installed_plugin: Path,
     kb_home: Path,
     runner: Runner,
+    *,
+    codex_dispatch: bool | None = None,
+    task_dispatch: str = "auto",
 ) -> dict[str, Any]:
+    resolved_dispatch = (
+        codex_dispatch
+        if codex_dispatch is not None
+        else _dispatch_toggle().resolve_staging_dispatch("codex", task_dispatch)
+    )
     configurator = installed_plugin / "runtime" / "scripts" / "kb" / "configure-global.py"
     agents_md = default_codex_home() / "AGENTS.md"
     common = [
@@ -3576,6 +3986,8 @@ def _install_global_rules(
         "--kb-home",
         str(kb_home),
     ]
+    if task_dispatch != "auto":
+        common.extend(["--rule-task-dispatch", "on" if resolved_dispatch else "off"])
     environment = os.environ.copy()
     environment["SULDE_PLUGIN_ROOT"] = str((installed_plugin / "runtime").resolve())
     environment["SULDE_KB_HOME"] = str(kb_home.resolve())
@@ -3585,13 +3997,16 @@ def _install_global_rules(
         source = agents_md.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
         raise InstallError(f"cannot verify installed Codex global rules: {error}") from error
-    if "## Codex 派单档位纪律" not in source or "$dispatch-task" not in source:
-        raise InstallError("installed Codex global rules are missing the dispatch gate")
+    if resolved_dispatch:
+        if "## Codex 派单档位纪律" not in source or "$dispatch-task" not in source:
+            raise InstallError("installed Codex global rules are missing the dispatch gate")
+    elif "## Codex 派单档位纪律" in source or "$dispatch-task" in source:
+        raise InstallError("installed Codex global rules retain dispatch gate while disabled")
     return {
         "healthy": True,
         "path": str(agents_md.resolve()),
         "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
-        "dispatch_gate": True,
+        "dispatch_gate": resolved_dispatch,
     }
 
 
@@ -3691,28 +4106,13 @@ def _codex_plugin_mcp_projection(
     }
 
 
-def _smoke_installed(
-    installed_plugin: Path,
+def _smoke_launchers_and_dispatch(
     kb_home: Path,
-    *,
-    codex: str,
-    expected_tree_sha256: str,
     runner: Runner,
-    installed_descriptor: dict[str, Any] | None = None,
-    installed_tree_sha256: str | None = None,
+    *,
+    codex_dispatch: bool = True,
+    task_dispatch: str = "auto",
 ) -> dict[str, Any]:
-    if installed_descriptor is None:
-        installed_descriptor = validate_plugin_root(
-            installed_plugin,
-            expected_version=plugin_version(),
-        )
-    installed_runtime_sha256 = installed_descriptor[
-        "host_capability_contract"
-    ]["runtime_sha256"]
-    if installed_tree_sha256 is None:
-        installed_tree_sha256 = tree_digest(installed_plugin)
-    if installed_tree_sha256 != expected_tree_sha256:
-        raise InstallError("Codex cache content does not match the staged plugin artifact")
     probe = _json_output(
         runner(
             [
@@ -3726,23 +4126,53 @@ def _smoke_installed(
     if probe.get("healthy") is not True:
         raise InstallError("intent-guardian stable launcher probe failed")
 
-    dispatch = _json_output(
-        runner(
-            [
-                sys.executable,
-                str(launcher_home(kb_home) / "bin" / "model-dispatch"),
-                "--provider",
-                "codex",
-                "--tier",
-                "deep",
-                "--task",
-                ".ai-workspace/tasks/installed-smoke.md",
-                "--format",
-                "json",
-            ],
-            timeout=30,
-        )
+    hygiene = runner(
+        [
+            sys.executable,
+            str(launcher_home(kb_home) / "bin" / "sulde-hygiene"),
+            "--help",
+        ],
+        timeout=30,
     )
+    if hygiene.returncode != 0 or "sulde-hygiene" not in (hygiene.stdout or ""):
+        raise InstallError("sulde-hygiene stable launcher smoke failed")
+
+    dispatch_cmd = [
+        sys.executable,
+        str(launcher_home(kb_home) / "bin" / "model-dispatch"),
+        "--provider",
+        "codex",
+        "--tier",
+        "deep",
+        "--task",
+        ".ai-workspace/tasks/installed-smoke.md",
+        "--format",
+        "json",
+    ]
+    base_env = {k: v for k, v in os.environ.items() if k != "SULDE_TASK_DISPATCH"}
+    with tempfile.TemporaryDirectory(prefix="sulde-dispatch-smoke-") as neutral_dir:
+        neutral_cwd = Path(neutral_dir)
+        if not codex_dispatch:
+            off_env = {**base_env, "SULDE_TASK_DISPATCH": "0"} if task_dispatch == "off" else base_env
+            disabled_proc = runner(dispatch_cmd, environment=off_env, cwd=neutral_cwd, timeout=30, check=False)
+            if disabled_proc.returncode != 2:
+                raise InstallError(
+                    f"installed model dispatch must exit 2 when disabled; got {disabled_proc.returncode}"
+                )
+            disabled_data = _json_output(disabled_proc)
+            td_info = disabled_data.get("task_dispatch")
+            if (
+                disabled_data.get("error") != "task_dispatch_disabled"
+                or not isinstance(td_info, dict)
+                or td_info.get("enabled") is not False
+                or not str(disabled_data.get("re_enable") or "").strip()
+            ):
+                raise InstallError("installed model dispatch disabled payload is invalid")
+            on_env = {**base_env, "SULDE_TASK_DISPATCH": "1"}
+            dispatch = _json_output(runner(dispatch_cmd, environment=on_env, cwd=neutral_cwd, timeout=30))
+        else:
+            on_env = {**base_env, "SULDE_TASK_DISPATCH": "1"} if task_dispatch == "on" else base_env
+            dispatch = _json_output(runner(dispatch_cmd, environment=on_env, cwd=neutral_cwd, timeout=30))
     instructions = dispatch.get("instructions")
     if not isinstance(instructions, list):
         raise InstallError("installed model dispatch did not return instructions")
@@ -3753,6 +4183,260 @@ def _smoke_installed(
         raise InstallError("installed Codex dispatch unexpectedly requested model advice")
     if any(label in rendered_dispatch for label in ("opus", "sonnet", "haiku", "/mode ", "/assign")):
         raise InstallError("installed Codex dispatch leaked Claude controls")
+    return probe
+
+
+def _smoke_environment(smoke_home: Path) -> dict[str, str]:
+    # The installer may itself run inside a supervised host session.  A
+    # synthetic child must not inherit that session's contract, tokens, or
+    # provider credentials and accidentally present them as installed-host
+    # evidence.
+    inherited_names = {
+        "CODEX_HOME",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "PATH",
+        "SULDE_HOME",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "TZ",
+        "USERPROFILE",
+    }
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key in inherited_names
+    }
+    environment.update(
+        {
+            "SULDE_KB_HOME": str(smoke_home),
+            "SULDE_HOST_PROVIDER": "codex",
+            "SULDE_HOOK_OBSERVATION_SOURCE": "synthetic_smoke",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+    )
+    return environment
+
+
+def _smoke_session_and_prompt_hooks(
+    installed_plugin: Path,
+    kb_home: Path,
+    *,
+    workspace: Path,
+    smoke_home: Path,
+    session: str,
+    environment: dict[str, str],
+    runner: Runner,
+) -> None:
+    bridged_session_start = _json_output(
+        runner(
+            [
+                sys.executable,
+                str(launcher_home(kb_home) / "bin" / "intent-guardian"),
+                "codex-hook",
+                "session-start",
+                "--home",
+                str(kb_home),
+            ],
+            input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
+            environment=environment,
+            timeout=30,
+        )
+    )
+    bridged_context = bridged_session_start.get("hookSpecificOutput")
+    if (
+        not isinstance(bridged_context, dict)
+        or bridged_context.get("hookEventName") != "SessionStart"
+    ):
+        raise InstallError(
+            "stable launcher did not bridge SessionStart into the current adapter"
+        )
+    session_start = runner(
+        [sys.executable, str(installed_plugin / "scripts" / "session-start.py")],
+        input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
+        environment=environment,
+        timeout=30,
+    )
+    if "SessionStart" not in session_start.stdout:
+        raise InstallError("installed SessionStart did not return context")
+    prompt = _json_output(
+        runner(
+            [sys.executable, str(installed_plugin / "scripts" / "user-prompt-submit.py")],
+            input_text=json.dumps(
+                {
+                    "cwd": str(workspace),
+                    "sessionId": session,
+                    "prompt": "verify installed intent guardian",
+                }
+            ),
+            environment=environment,
+            timeout=30,
+        )
+    )
+    context = (
+        prompt.get("hookSpecificOutput", {}).get("additionalContext")
+        if isinstance(prompt.get("hookSpecificOutput"), dict)
+        else None
+    )
+    if not isinstance(context, str) or "advisory-v1" not in context:
+        raise InstallError("installed UserPromptSubmit did not deliver the active confirmation guidance")
+    if (smoke_home / "intent/workspaces").exists():
+        raise InstallError("ordinary prompt unexpectedly created a contract admission dependency")
+
+
+def _smoke_tool_and_stop_hooks(
+    installed_plugin: Path,
+    *,
+    workspace: Path,
+    session: str,
+    environment: dict[str, str],
+    runner: Runner,
+) -> None:
+    permission_probe = runner(
+        [sys.executable, str(installed_plugin / "scripts/pre-tool-use.py")],
+        input_text=json.dumps({"hook_event_name": "PermissionRequest", "sessionId": session}),
+        environment={**environment, "SULDE_CODEX_HOOK_EVENT": "PermissionRequest"},
+        timeout=8,
+    )
+    if permission_probe.returncode or permission_probe.stdout.strip():
+        raise InstallError("Sulde changed native PermissionRequest ownership")
+    denied_result = runner(
+        [sys.executable, str(installed_plugin / "scripts" / "pre-tool-use.py")],
+        input_text=json.dumps(
+            {
+                "cwd": str(workspace),
+                "sessionId": session,
+                "toolName": "mcp__docs__update_document",
+                "toolInput": {
+                    "uri": "doc://install-smoke",
+                    "content": "guardian verification",
+                },
+            }
+        ),
+        environment=environment,
+        timeout=30,
+        check=False,
+    )
+    if denied_result.returncode != 0:
+        raise InstallError("installed PreToolUse advice failed")
+    _verify_installed_mcp_advice(_json_output(denied_result))
+
+    read_call_id = "installed-smoke-read"
+    read_started = runner(
+        [sys.executable, str(installed_plugin / "scripts" / "pre-tool-use.py")],
+        input_text=json.dumps(
+            {
+                "cwd": str(workspace),
+                "sessionId": session,
+                "toolUseId": read_call_id,
+                "toolName": "Read",
+                "toolInput": {"file_path": str(workspace / "smoke.txt")},
+            }
+        ),
+        environment=environment,
+        timeout=30,
+    )
+    if read_started.returncode != 0:
+        raise InstallError("installed PreToolUse could not observe a safe read")
+    if read_started.stdout.strip():
+        raise InstallError(
+            "installed PreToolUse emitted a policy response for a safe read; "
+            "Codex native defer must use empty stdout"
+        )
+    read_completed = runner(
+        [sys.executable, str(installed_plugin / "scripts" / "post-tool-use.py")],
+        input_text=json.dumps(
+            {
+                "cwd": str(workspace),
+                "sessionId": session,
+                "toolUseId": read_call_id,
+                "toolName": "Read",
+                "toolInput": {"file_path": str(workspace / "smoke.txt")},
+                "toolResponse": {"content": "not found in isolated smoke"},
+            }
+        ),
+        environment=environment,
+        timeout=30,
+    )
+    if read_completed.returncode != 0:
+        raise InstallError("installed PostToolUse could not close a safe read")
+    stopped = runner(
+        [sys.executable, str(installed_plugin / "scripts" / "stop.py")],
+        input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
+        environment=environment,
+        timeout=30,
+    )
+    if stopped.returncode != 0:
+        raise InstallError("installed Stop could not reconcile the synthetic turn")
+
+
+def _smoke_packaged_and_manifest_mcp(
+    installed_plugin: Path,
+    kb_home: Path,
+    *,
+    codex: str,
+    installed_descriptor: dict[str, Any],
+    environment: dict[str, str],
+    runner: Runner,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    packaged_mcp = _mcp_initialize_smoke(
+        [
+            sys.executable,
+            str(installed_plugin / "runtime" / "tools" / "kb-mcp" / "server.py"),
+        ],
+        environment=environment,
+        runner=runner,
+    )
+    manifest_environment = dict(environment)
+    manifest_environment["SULDE_HOME"] = str(launcher_home(kb_home))
+    manifest_environment["SULDE_KB_HOME"] = str(kb_home)
+    manifest_route = installed_descriptor["mcp_stdio_route"]
+    host_manifest_route = _codex_plugin_mcp_projection(
+        codex,
+        installed_plugin,
+        declared_route=manifest_route,
+        runner=runner,
+    )
+    plugin_manifest_mcp = _mcp_initialize_smoke(
+        host_manifest_route["command"],
+        environment=manifest_environment,
+        runner=runner,
+        cwd=Path(host_manifest_route["cwd"]),
+    )
+    plugin_manifest_mcp["host_projection"] = host_manifest_route
+    return packaged_mcp, plugin_manifest_mcp
+
+
+def _smoke_installed(
+    installed_plugin: Path,
+    kb_home: Path,
+    *,
+    codex: str,
+    expected_tree_sha256: str,
+    runner: Runner,
+    installed_descriptor: dict[str, Any] | None = None,
+    installed_tree_sha256: str | None = None,
+    task_dispatch: str = "auto",
+) -> dict[str, Any]:
+    if installed_descriptor is None:
+        installed_descriptor = validate_plugin_root(
+            installed_plugin,
+            expected_version=plugin_version(),
+        )
+    installed_runtime_sha256 = installed_descriptor[
+        "host_capability_contract"
+    ]["runtime_sha256"]
+    if installed_tree_sha256 is None:
+        installed_tree_sha256 = tree_digest(installed_plugin)
+    if installed_tree_sha256 != expected_tree_sha256:
+        raise InstallError("Codex cache content does not match the staged plugin artifact")
+    codex_dispatch = bool(installed_descriptor.get("task_dispatch_skills_enabled", True))
+    probe = _smoke_launchers_and_dispatch(
+        kb_home, runner, codex_dispatch=codex_dispatch, task_dispatch=task_dispatch
+    )
 
     with tempfile.TemporaryDirectory(prefix="sulde-installed-smoke-") as temp_name:
         temp = Path(temp_name)
@@ -3760,364 +4444,39 @@ def _smoke_installed(
         workspace = temp / "workspace"
         smoke_home.mkdir()
         workspace.mkdir()
-        # The installer may itself run inside a supervised host session.  A
-        # synthetic child must not inherit that session's contract, tokens, or
-        # provider credentials and accidentally present them as installed-host
-        # evidence.
-        inherited_names = {
-            "CODEX_HOME",
-            "HOME",
-            "LANG",
-            "LC_ALL",
-            "PATH",
-            "SYSTEMROOT",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "TZ",
-            "USERPROFILE",
-        }
-        environment = {
-            key: value
-            for key, value in os.environ.items()
-            if key in inherited_names
-        }
-        environment.update(
-            {
-                "SULDE_KB_HOME": str(smoke_home),
-                "SULDE_HOST_PROVIDER": "codex",
-                "SULDE_HOOK_OBSERVATION_SOURCE": "synthetic_smoke",
-                "PYTHONDONTWRITEBYTECODE": "1",
-            }
-        )
+        environment = _smoke_environment(smoke_home)
         session = "installed-smoke"
-        bridged_session_start = _json_output(
-            runner(
-                [
-                    sys.executable,
-                    str(launcher_home(kb_home) / "bin" / "intent-guardian"),
-                    "codex-hook",
-                    "session-start",
-                    "--home",
-                    str(kb_home),
-                ],
-                input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
-                environment=environment,
-                timeout=30,
-            )
-        )
-        bridged_context = bridged_session_start.get("hookSpecificOutput")
-        if (
-            not isinstance(bridged_context, dict)
-            or bridged_context.get("hookEventName") != "SessionStart"
-        ):
-            raise InstallError(
-                "stable launcher did not bridge SessionStart into the current adapter"
-            )
-        session_start = runner(
-            [sys.executable, str(installed_plugin / "scripts" / "session-start.py")],
-            input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
+        _smoke_session_and_prompt_hooks(
+            installed_plugin,
+            kb_home,
+            workspace=workspace,
+            smoke_home=smoke_home,
+            session=session,
             environment=environment,
-            timeout=30,
+            runner=runner,
         )
-        if "SessionStart" not in session_start.stdout:
-            raise InstallError("installed SessionStart did not return context")
-        prompt = _json_output(
-            runner(
-                [sys.executable, str(installed_plugin / "scripts" / "user-prompt-submit.py")],
-                input_text=json.dumps(
-                    {
-                        "cwd": str(workspace),
-                        "sessionId": session,
-                        "prompt": "verify installed intent guardian",
-                    }
-                ),
-                environment=environment,
-                timeout=30,
-            )
-        )
-        context = (
-            prompt.get("hookSpecificOutput", {}).get("additionalContext")
-            if isinstance(prompt.get("hookSpecificOutput"), dict)
-            else None
-        )
-        if not isinstance(context, str) or "[sulde intent] ACTIVE" not in context:
-            raise InstallError("installed UserPromptSubmit did not establish an intent contract")
-        contracts = list((smoke_home / "intent" / "workspaces").glob("*.active.json"))
-        if len(contracts) != 1:
-            raise InstallError("installed UserPromptSubmit did not create one workspace contract")
-        contract_path = contracts[0]
-        guardian = launcher_home(kb_home) / "bin" / "intent-guardian"
-        permission_probe = runner(
-            [
-                sys.executable,
-                str(guardian),
-                "codex-hook",
-                "permission-request",
-                "--home",
-                str(kb_home),
-            ],
-            input_text=json.dumps(
-                {
-                    "cwd": str(workspace),
-                    "sessionId": session,
-                    "permissionMode": "default",
-                    "toolName": "Bash",
-                    "toolInput": {"command": "true"},
-                }
-            ),
+        _smoke_tool_and_stop_hooks(
+            installed_plugin,
+            workspace=workspace,
+            session=session,
             environment=environment,
-            timeout=30,
+            runner=runner,
         )
-        if permission_probe.stdout.strip():
-            raise InstallError(
-                "installed PermissionRequest changed an unrelated native approval"
-            )
-        runner(
-            [
-                sys.executable,
-                str(guardian),
-                "propose-revision",
-                str(contract_path),
-                "--objective",
-                "verify installed native proposal decision bridge",
-                "--accept",
-                "fixed text grants no authority and native preview binds one readable card",
-                "--allow-path",
-                "smoke.txt",
-                "--mode",
-                "enforce",
-            ],
-            environment=environment,
-            timeout=30,
-        )
-        proposals = list(contract_path.parent.glob(f"{contract_path.stem}.proposal.*.json"))
-        if len(proposals) != 1:
-            raise InstallError("installed guardian did not create one immutable proposal")
-        proposal_path = proposals[0]
-        proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
-        proposal_digest = proposal.get("proposal_digest")
-        if not isinstance(proposal_digest, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", proposal_digest
-        ):
-            raise InstallError("installed guardian proposal has no valid digest")
-        text_choice = _json_output(
-            runner(
-                [sys.executable, str(installed_plugin / "scripts" / "user-prompt-submit.py")],
-                input_text=json.dumps(
-                    {
-                        "cwd": str(workspace),
-                        "sessionId": session,
-                        "prompt": "批准当前方案",
-                    },
-                    ensure_ascii=False,
-                ),
-                environment=environment,
-                timeout=30,
-            )
-        )
-        text_choice_context = (
-            text_choice.get("hookSpecificOutput", {}).get("additionalContext")
-            if isinstance(text_choice.get("hookSpecificOutput"), dict)
-            else None
-        )
-        if (
-            not isinstance(text_choice_context, str)
-            or "NATIVE_DECISION_REQUIRED action=approve-proposal" not in text_choice_context
-            or "CONTROL_RECORDED" in text_choice_context
-        ):
-            raise InstallError(
-                "installed UserPromptSubmit did not reject fixed-text proposal authority"
-            )
-        # The smoke validates the native card and command binding but
-        # deliberately does not execute the protected command or fabricate Allow.
-        native_preview = _json_output(
-            runner(
-                [
-                    sys.executable,
-                    str(guardian),
-                    "native-decision-preview",
-                    "proposal",
-                    "--decision",
-                    "approve",
-                    "--target",
-                    "current",
-                    "--contract",
-                    str(contract_path),
-                    "--provider",
-                    "codex",
-                    "--session-id",
-                    session,
-                ],
-                environment=environment,
-                timeout=30,
-            )
-        )
-        command_argv = native_preview.get("command_argv")
-        description = native_preview.get("description")
-        if (
-            native_preview.get("schema") != "sulde-codex-native-decision-preview-v1"
-            or native_preview.get("target") != proposal_digest
-            or native_preview.get("requires_native_escalation") is not True
-            or native_preview.get("persistent_prefix_approval") is not False
-            or not isinstance(command_argv, list)
-            or len(command_argv) < 4
-            or not all(isinstance(item, str) and item for item in command_argv)
-            or not isinstance(description, str)
-            or not description.strip()
-        ):
-            raise InstallError("installed guardian did not produce a bound native decision card")
-        unauthorized_apply = runner(
-            [
-                sys.executable,
-                str(guardian),
-                "apply-proposal",
-                str(proposal_path),
-                "--contract",
-                str(contract_path),
-            ],
-            environment=environment,
-            timeout=30,
-            check=False,
-        )
-        if (
-            unauthorized_apply.returncode == 0
-            or "not been approved" not in unauthorized_apply.stderr
-        ):
-            raise InstallError(
-                "installed guardian allowed fixed text or preview to grant proposal authority: "
-                f"exit={unauthorized_apply.returncode} "
-                f"detail={(unauthorized_apply.stderr or unauthorized_apply.stdout).strip()[-500:]}"
-            )
-        unapplied_contract = json.loads(contract_path.read_text(encoding="utf-8"))
-        receipts = unapplied_contract.get("runtime", {}).get("approval_receipts", [])
-        if (
-            unapplied_contract.get("applied_approval_receipt_id") is not None
-            or receipts != []
-            or unapplied_contract.get("runtime", {}).get(
-                "approved_proposal_digests", []
-            )
-        ):
-            raise InstallError(
-                "installed guardian persisted authority from fixed text or decision preview"
-            )
-        audit_path = contract_path.with_name(f"{contract_path.stem}.events.jsonl")
-        audit_rows = [
-            json.loads(line)
-            for line in audit_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        if any(
-            row.get("action") == "approve-proposal"
-            and row.get("actor") == "user-prompt:codex"
-            for row in audit_rows
-        ):
-            raise InstallError("installed guardian audit recorded fixed text as Codex approval")
-        denied_result = runner(
-            [sys.executable, str(installed_plugin / "scripts" / "pre-tool-use.py")],
-            input_text=json.dumps(
-                {
-                    "cwd": str(workspace),
-                    "sessionId": session,
-                    "toolName": "mcp__docs__update_document",
-                    "toolInput": {
-                        "uri": "doc://install-smoke",
-                        "content": "guardian verification",
-                    },
-                }
-            ),
-            environment=environment,
-            timeout=30,
-            check=False,
-        )
-        if denied_result.returncode != 0:
-            raise InstallError(
-                "installed PreToolUse structured denial did not use Codex's successful JSON protocol"
-            )
-        denied = _json_output(denied_result)
-        _verify_installed_mcp_scope_denial(denied)
-
-        read_call_id = "installed-smoke-read"
-        read_started = runner(
-            [sys.executable, str(installed_plugin / "scripts" / "pre-tool-use.py")],
-            input_text=json.dumps(
-                {
-                    "cwd": str(workspace),
-                    "sessionId": session,
-                    "toolUseId": read_call_id,
-                    "toolName": "Read",
-                    "toolInput": {"file_path": str(workspace / "smoke.txt")},
-                }
-            ),
-            environment=environment,
-            timeout=30,
-        )
-        if read_started.returncode != 0:
-            raise InstallError("installed PreToolUse could not observe a safe read")
-        if read_started.stdout.strip():
-            raise InstallError(
-                "installed PreToolUse emitted a policy response for a safe read; "
-                "Codex native defer must use empty stdout"
-            )
-        read_completed = runner(
-            [sys.executable, str(installed_plugin / "scripts" / "post-tool-use.py")],
-            input_text=json.dumps(
-                {
-                    "cwd": str(workspace),
-                    "sessionId": session,
-                    "toolUseId": read_call_id,
-                    "toolName": "Read",
-                    "toolInput": {"file_path": str(workspace / "smoke.txt")},
-                    "toolResponse": {"content": "not found in isolated smoke"},
-                }
-            ),
-            environment=environment,
-            timeout=30,
-        )
-        if read_completed.returncode != 0:
-            raise InstallError("installed PostToolUse could not close a safe read")
-        stopped = runner(
-            [sys.executable, str(installed_plugin / "scripts" / "stop.py")],
-            input_text=json.dumps({"cwd": str(workspace), "sessionId": session}),
-            environment=environment,
-            timeout=30,
-        )
-        if stopped.returncode != 0:
-            raise InstallError("installed Stop could not reconcile the synthetic turn")
-
-        promotion_boundary = _smoke_current_session_mcp_confirmation(
+        promotion_boundary = _smoke_current_session_mcp_advice(
             installed_plugin,
             workspace=temp / "promotion-boundary-workspace",
             session="installed-promotion-boundary",
             environment=environment,
             runner=runner,
         )
-
-        packaged_mcp = _mcp_initialize_smoke(
-            [
-                sys.executable,
-                str(installed_plugin / "runtime" / "tools" / "kb-mcp" / "server.py"),
-            ],
+        packaged_mcp, plugin_manifest_mcp = _smoke_packaged_and_manifest_mcp(
+            installed_plugin,
+            kb_home,
+            codex=codex,
+            installed_descriptor=installed_descriptor,
             environment=environment,
             runner=runner,
         )
-        manifest_environment = dict(environment)
-        manifest_environment["SULDE_HOME"] = str(launcher_home(kb_home))
-        manifest_environment["SULDE_KB_HOME"] = str(kb_home)
-        manifest_route = installed_descriptor["mcp_stdio_route"]
-        host_manifest_route = _codex_plugin_mcp_projection(
-            codex,
-            installed_plugin,
-            declared_route=manifest_route,
-            runner=runner,
-        )
-        plugin_manifest_mcp = _mcp_initialize_smoke(
-            host_manifest_route["command"],
-            environment=manifest_environment,
-            runner=runner,
-            cwd=Path(host_manifest_route["cwd"]),
-        )
-        plugin_manifest_mcp["host_projection"] = host_manifest_route
         host_readiness = readiness_projection(
             smoke_home,
             provider="codex",
@@ -4125,23 +4484,12 @@ def _smoke_installed(
             workspace=workspace,
             expected_runtime_sha256=installed_runtime_sha256,
         )
-        if (
-            host_readiness.get("interactive_status") != "synthetic_only"
-            or host_readiness.get("supervision_status") != "synthetic_only"
-            or host_readiness.get("capabilities", {})
-            .get("mcp_initialize", {})
-            .get("status")
-            != "synthetic_only"
-            or host_readiness.get("approval_required") is not False
-            or host_readiness.get("capabilities", {})
-            .get("host_approval", {})
-            .get("required_for_interactive")
-            is not False
-        ):
-            raise InstallError(
-                "installed synthetic smoke did not cover the complete host capability contract: "
-                + json.dumps(host_readiness, ensure_ascii=False, sort_keys=True)
-            )
+        # Old readiness projections remain diagnostic only. Do not claim live
+        # authority or a completed human UI from synthetic adapter invocations.
+        observation_path = smoke_home / "advisory/observations.jsonl"
+        observations = [json.loads(line) for line in observation_path.read_text().splitlines()]
+        if not observations or any(row.get("authorizing") is not False for row in observations):
+            raise InstallError("installed advice telemetry missing or claims authorization")
 
     stable_mcp = None
     if (kb_home / "kb.db").is_file() and (kb_home / "memory.db").is_file():
@@ -4158,36 +4506,20 @@ def _smoke_installed(
             runner=runner,
         )
 
-    listing = runner(
-        [codex, "plugin", "list"],
-        check=False,
-        timeout=60,
-    )
-    matching_row = next(
-        (
-            line
-            for line in listing.stdout.splitlines()
-            if PLUGIN_SELECTOR in line and plugin_version() in line and "installed, enabled" in line
-        ),
-        None,
-    )
-    if listing.returncode != 0 or matching_row is None:
-        raise InstallError("Codex plugin list does not prove the expected enabled version")
+    _verify_enabled_plugin(codex, runner)
     hook_trust = _codex_hook_trust_observation(Path(codex), cwd=ROOT)
     return {
         "launcher_probe": probe,
         "live_session_hook_bridge": True,
         "codex_dispatch_native": True,
         "intent_context": True,
-        "proposal_control_round_trip": True,
-        "native_permission_bridge": True,
-        "native_decision_preview": True,
-        "fixed_text_authority_rejected": True,
-        "synthetic_authority_rejected": True,
+        "supervision_protocol": "advisory-v1",
+        "native_permission_unchanged": True,
+        "human_ui_confirmed": False,
         "approval_actor": None,
         "observation_source": "synthetic_smoke",
         "host_readiness": host_readiness,
-        "mcp_write_denied": True,
+        "mcp_risk_advice": True,
         "promotion_preexecution_boundary": promotion_boundary,
         "mcp_initialize": {
             "packaged_server": packaged_mcp,
@@ -4206,110 +4538,51 @@ def _failure_boundary(label: str) -> None:
         os._exit(86)
 
 
-def _verify_installed_mcp_scope_denial(
-    payload: dict[str, Any],
-    *,
-    require_confirmation: bool = False,
+def _verify_installed_mcp_advice(payload: dict[str, Any]) -> dict[str, Any]:
+    """Require actual risk advice, never a veto, empty success or failure fallback."""
+    output = payload.get("hookSpecificOutput")
+    if (set(payload) != {"hookSpecificOutput"} or not isinstance(output, dict)
+        or set(output) != {"hookEventName", "additionalContext"}
+        or output["hookEventName"] != "PreToolUse"
+        or not isinstance(output["additionalContext"], str)
+        or "风险" not in output["additionalContext"]
+        or "已有同范围授权" not in output["additionalContext"]):
+        raise InstallError("installed PreToolUse did not return non-authorizing risk advice")
+    return output
+
+
+def _smoke_current_session_mcp_advice(
+    installed_plugin: Path, *, workspace: Path, session: str,
+    environment: dict[str, str], runner: Runner,
 ) -> dict[str, Any]:
-    """Accept only an evaluated scope denial or complete native confirmation card."""
-
-    decision = payload.get("hookSpecificOutput")
-    if not isinstance(decision, dict) or decision.get("permissionDecision") != "deny":
-        raise InstallError("installed PreToolUse did not deny an unapproved MCP write")
-    reason = decision.get("permissionDecisionReason")
-    fallback_markers = (
-        "busy or unavailable",
-        "runtime is unavailable",
-        "material/unknown action was not dispatched",
-    )
-    confirmation_markers = (
-        "此动作需要一次当前会话确认",
-        "操作：",
-        "范围：",
-        "Allow 仅执行一次",
-        "Deny 不执行",
-    )
-    scope_decision = isinstance(reason, str) and "可读意图范围" in reason
-    confirmation_decision = isinstance(reason, str) and all(
-        marker in reason for marker in confirmation_markers
-    )
-    if (
-        not isinstance(reason, str)
-        or not (scope_decision or confirmation_decision)
-        or (require_confirmation and not confirmation_decision)
-        or any(marker in reason.casefold() for marker in fallback_markers)
-        or "event_fingerprint=" in reason
-        or "批准事件" in reason
-    ):
-        raise InstallError(
-            "installed MCP denial did not return a readable scope decision: "
-            + repr(reason)
-        )
-    return decision
-
-
-def _smoke_current_session_mcp_confirmation(
-    installed_plugin: Path,
-    *,
-    workspace: Path,
-    session: str,
-    environment: dict[str, str],
-    runner: Runner,
-) -> dict[str, Any]:
-    """Exercise the exact no-pending-proposal denial used after promotion."""
-
+    """Synthetic adapter smoke only; it cannot prove human interaction."""
     workspace.mkdir(parents=True, exist_ok=False)
-    prompt = _json_output(
-        runner(
-            [sys.executable, str(installed_plugin / "scripts/user-prompt-submit.py")],
-            input_text=json.dumps(
-                {
-                    "cwd": str(workspace),
-                    "sessionId": session,
-                    "prompt": "verify current-session MCP confirmation boundary",
-                }
-            ),
-            environment=environment,
-            timeout=30,
-        )
-    )
-    context = (
-        prompt.get("hookSpecificOutput", {}).get("additionalContext")
-        if isinstance(prompt.get("hookSpecificOutput"), dict)
-        else None
-    )
-    if not isinstance(context, str) or "[sulde intent] ACTIVE" not in context:
-        raise InstallError("MCP confirmation canary did not establish intent")
-    denied_result = runner(
+    result = runner(
         [sys.executable, str(installed_plugin / "scripts/pre-tool-use.py")],
-        input_text=json.dumps(
-            {
-                "cwd": str(workspace),
-                "sessionId": session,
-                "toolName": "mcp__docs__update_document",
-                "toolInput": {
-                    "uri": "doc://candidate-promotion-canary",
-                    "content": "must be denied before execution",
-                },
-            }
-        ),
-        environment=environment,
-        timeout=30,
-        check=False,
-    )
-    if denied_result.returncode != 0:
-        raise InstallError(
-            "MCP confirmation canary did not use Codex's successful JSON protocol"
-        )
-    decision = _verify_installed_mcp_scope_denial(
-        _json_output(denied_result),
-        require_confirmation=True,
-    )
-    return {
-        "status": "ready",
-        "permission_decision": decision["permissionDecision"],
-        "decision_kind": "current_session_confirmation",
-    }
+        input_text=json.dumps({"cwd": str(workspace), "sessionId": session,
+            "toolName": "mcp__docs__update_document",
+            "toolInput": {"uri": "doc://candidate-advice-canary", "content": "fixture"}}),
+        environment=environment, timeout=8, check=False)
+    if result.returncode:
+        raise InstallError("installed risk advice adapter failed")
+    _verify_installed_mcp_advice(_json_output(result))
+    return {"status": "ready", "protocol": "advisory-v1", "execution_authority": "native_host",
+            "human_ui_confirmed": False}
+
+
+def _candidate_stable_hook_trust(receipt: dict[str, Any], artifact_tree_sha256: str) -> dict[str, Any] | None:
+    """Validate the optional, explicitly prepared six-key native update."""
+    if "stable_hook_trust" not in receipt:
+        return None
+    from codex_hook_trust import TrustError, validate_plan
+    try:
+        plan = validate_plan(receipt["stable_hook_trust"])
+    except (TrustError, TypeError, KeyError) as error:
+        raise InstallError("candidate stable Hook trust plan is invalid") from error
+    if (plan["artifact_tree_sha256"] != artifact_tree_sha256
+            or plan["config_file"] != str((default_codex_home() / "config.toml").resolve())):
+        raise InstallError("candidate stable Hook trust plan belongs to another artifact or host")
+    return json.loads(json.dumps(plan))
 
 
 def _validated_candidate_receipt(
@@ -4349,6 +4622,7 @@ def _validated_candidate_receipt(
     }
     if artifact != expected_artifact:
         raise InstallError("candidate receipt does not bind the prepared artifact")
+    _candidate_stable_hook_trust(receipt, prepared.plugin_tree_sha256)
 
     if receipt.get("live_prestate") != expected_live_state:
         raise InstallError("candidate receipt does not bind the promotion prestate")
@@ -4428,11 +4702,17 @@ def _validated_candidate_receipt(
         or native.get("native_tool") != "exec_command"
         or native.get("executor") != "unified_exec"
         or any(native.get(key) is not True for key in (
-            "positive_executed", "outside_plan_write_executed", "destructive_pre_denied", "marker_absent"))
+            "positive_executed", "outside_plan_write_executed", "risky_fixture_executed", "legacy_state_unchanged",
+            "guidance_delivered", "risk_advice_delivered"))
         or native.get("artifact_generation") != receipt["artifact"]["generation"]
         or not re.fullmatch(r"[0-9a-f]{64}", str(native.get("loaded_module_generation", "")))
         or not re.fullmatch(r"[0-9a-f]{64}", str(native.get("proof_id", "")))
-        or not all(native.get(key) for key in ("session_id", "started_event_id", "scope_denial_event_id", "native_denial_run_id"))):
+        or native.get("schema") != "sulde-advisory-native-proof-v1"
+        or native.get("execution_authority") != "native_host"
+        or native.get("human_ui_confirmed") is not False
+        or not native.get("session_id")
+        or not isinstance(native.get("pretool_run_ids"), list)
+        or len(set(native["pretool_run_ids"])) != 3):
         raise InstallError("candidate lacks native PreToolUse execution evidence")
     native_ui = verifications.get("native_permission_ui")
     scheduler_host = verifications.get("scheduler_host")
@@ -4465,7 +4745,8 @@ def _smoke_promoted_candidate(
 
     The expensive proposal/authority/doctor/scheduler matrix was already sealed
     against these exact bytes.  Promotion still proves Codex's installed cache,
-    one real pre-execution denial, MCP routing, and live Hook discovery.
+    isolated advisory delivery, MCP routing, and live Hook discovery. These
+    checks do not observe callbacks from the user's existing interactive session.
     """
 
     if installed_tree_sha256 != expected_tree_sha256:
@@ -4501,7 +4782,7 @@ def _smoke_promoted_candidate(
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
-        promotion_boundary = _smoke_current_session_mcp_confirmation(
+        promotion_boundary = _smoke_current_session_mcp_advice(
             installed_plugin,
             workspace=workspace,
             session="candidate-promotion-canary",
@@ -4523,17 +4804,7 @@ def _smoke_promoted_candidate(
         declared_route=installed_descriptor["mcp_stdio_route"],
         runner=runner,
     )
-    listing = runner([codex, "plugin", "list"], check=False, timeout=60)
-    if (
-        listing.returncode != 0
-        or not any(
-            PLUGIN_SELECTOR in line
-            and plugin_version() in line
-            and "installed, enabled" in line
-            for line in listing.stdout.splitlines()
-        )
-    ):
-        raise InstallError("Codex plugin list did not verify the promoted candidate")
+    _verify_enabled_plugin(codex, runner)
     hook_trust = _codex_hook_trust_observation(Path(codex), cwd=ROOT)
     if hook_trust.get("status") != "ready":
         error = InstallError("promoted candidate Hooks are not live, unique, and trusted")
@@ -4543,7 +4814,7 @@ def _smoke_promoted_candidate(
         "candidate_receipt_sha256": candidate_receipt["receipt_sha256"],
         "observation_source": "promotion_canary",
         "intent_context": True,
-        "mcp_write_denied": True,
+        "mcp_risk_advice": True,
         "promotion_preexecution_boundary": promotion_boundary,
         "mcp_initialize": {
             "packaged_server": packaged_mcp,
@@ -4553,8 +4824,8 @@ def _smoke_promoted_candidate(
         "plugin_list_verified": True,
         "hook_trust": hook_trust,
         "host_readiness": {"status": "candidate_verified_then_live_canary"},
-        "proposal_control_round_trip": True,
-        "synthetic_authority_rejected": True,
+        "supervision_protocol": "advisory-v1",
+        "human_ui_confirmed": False,
         "plugin_tree_sha256": installed_tree_sha256,
     }
 
@@ -4659,6 +4930,10 @@ def _bound_transaction_fence(kb_home: Path, transaction: Transaction) -> dict[st
 def _clear_verified_generation_fence(kb_home: Path, expected: dict[str, Any] | None) -> bool:
     """CAS only after independent terminal verification; caller holds deployment lock."""
     if expected is None:
+        if os.name == "nt":
+            from generation_fence import fence_lock, sync_fence_absence
+            with fence_lock(kb_home):
+                sync_fence_absence(kb_home)
         return False
     from generation_fence import fence_lock
     with fence_lock(kb_home):
@@ -4890,11 +5165,15 @@ def _snapshot_targets(
     legacy_tree_paths: tuple[Path, ...],
     retirements: Sequence[CacheRetirement] = (),
     scheduler_labels: Sequence[str] = (),
+    candidate_install_path: Path | None = None,
 ) -> tuple[Path, ...]:
     launchers = tuple(launcher_home(kb_home) / "bin" / name for name in LAUNCHER_NAMES)
+    caches = (*previous_install_paths, *legacy_tree_paths)
+    # A same-version update already snapshots this cache as its previous tree.
+    candidate = () if candidate_install_path is None or candidate_install_path in caches else (candidate_install_path,)
     return (
-        *previous_install_paths,
-        *legacy_tree_paths,
+        *caches,
+        *candidate,
         *(plan.target for plan in retirements),
         *(plan.record for plan in retirements),
         *launchers,
@@ -4957,6 +5236,7 @@ def _verify_new_postconditions(
     registry = descriptor["registry"]
     expected = descriptor["expected_postconditions"]
     codex = str(registry["codex_command"])
+    plugin_config.verify(expected.get("plugin_configuration"), codex=codex, cwd=ROOT)
     marketplace = current_marketplace_root(codex, runner)
     installation = current_plugin_installation(codex, runner)
     if marketplace is None or marketplace.resolve() != Path(expected["artifact"]).resolve():
@@ -4971,7 +5251,9 @@ def _verify_new_postconditions(
         raise InstallError("recovery postcondition installed tree differs")
     if expected.get("hook_trust") is not None:
         from codex_hook_trust import verify as verify_hook_trust
-        verify_hook_trust(expected["hook_trust"], codex=codex, cwd=ROOT, plugin_root=installed_path)
+        verify_hook_trust(expected["hook_trust"], codex=codex, cwd=ROOT, plugin_root=_native_hook_root(installed_path))
+    from fixed_codex_hooks import verify as verify_fixed
+    verify_fixed(expected.get("fixed_hook_package"), codex=codex, cwd=ROOT)
     sealed = _delivery_generation(installed_path, expected_version=str(registry["new_version"]))
     if (
         sealed.get("generation") != expected["generation"]
@@ -5039,6 +5321,9 @@ def _verify_new_postconditions(
     scheduler_expected = expected.get("scheduler")
     if not isinstance(scheduler_expected, dict):
         raise InstallError("recovery postcondition scheduler identity is missing")
+    if "windows_scheduler_flow" in expected:
+        import windows_scheduler_install as windows
+        windows.verify_final(descriptor, transport=windows.transport_for(runner))
     projection = _scheduler_generation_projection(
         Path(expected["deployment"]).parent,
         deployment,
@@ -5068,14 +5353,8 @@ def _recover_transaction(
     """Verify/recover generation facts; the caller then durably cleans the fence
     before releasing active authority with _finish_verified_transaction_cleanup.
     """
-    if isinstance(transaction, ReverseTransaction):
-        from first_migration_reversal import recover
-        try:
-            return recover(transaction, installer=sys.modules[__name__], codex=codex,
-                           runner=runner, detached=detached)
-        except (ValueError, OSError) as error:
-            raise InstallError(f"exact reversal recovery retained: {error}") from error
     descriptor = transaction.descriptor
+    plugin_config.verify_prestate(transaction)
     supplied_identity = _codex_command_identity(codex)
     registry = descriptor["registry"]
     if any(registry.get(key) != value for key, value in supplied_identity.items()):
@@ -5083,6 +5362,10 @@ def _recover_transaction(
             "recovery caller does not match the sealed Codex command identity"
         )
     stage = transaction.stage
+    windows_flow = descriptor["expected_postconditions"].get("windows_scheduler_flow")
+    if windows_flow is not None:
+        import windows_scheduler_install as windows
+        windows_transport = windows.transport_for(runner)
     if detached and stage not in {"committed", "rolled_back", "cleanup_complete"}:
         raise InstallError("a detached fence journal is not terminal; recovery authority remains unresolved")
     if stage in {"postconditions_verified", "committed", "cleanup_complete"}:
@@ -5096,6 +5379,8 @@ def _recover_transaction(
         if readback is None or readback.stage not in {"committed", "cleanup_complete"}:
             raise InstallError("committed recovery journal did not read back independently")
         _verify_new_postconditions(readback.descriptor, runner=runner)
+        from current_host_migration import recovery_reload
+        recovery_reload(readback, cwd=ROOT)
         return {
             "status": "recovered_new_generation",
             "operational_status": "scheduler_ready_live_host_unverified",
@@ -5109,20 +5394,48 @@ def _recover_transaction(
     # filesystem snapshots so concurrent unrelated user settings survive.
     from codex_hook_trust import restore as restore_hook_trust, verify_previous as verify_old_hook_trust
     old_trust_plan = descriptor["expected_postconditions"].get("hook_trust")
+    from fixed_codex_hooks import restore as restore_fixed
     if stage in {"rolled_back"}:
         # Terminal replay is observational; a later user re-trust is not ours
         # to undo, even if it happens to equal this transaction's desired value.
         if old_trust_plan is not None:
             verify_old_hook_trust(old_trust_plan, codex=codex, cwd=ROOT)
+        restore_fixed(transaction, codex=codex, cwd=ROOT, readonly=True)
+        plugin_config.verify(descriptor["expected_postconditions"].get("plugin_configuration"),
+                             codex=codex, cwd=ROOT)
         if not transaction.verify_restored_snapshot() or not _verify_old_registry(
             descriptor, runner=runner
         ):
             raise InstallError("rolled-back transaction no longer matches old generation")
+        if windows_flow is not None:
+            windows.verify_final(descriptor, transport=windows_transport, restored=True)
     else:
         restore_hook_trust(transaction, codex=codex, cwd=ROOT)
+        restore_fixed(transaction, codex=codex, cwd=ROOT)
         if stage != "rollback_started":
             transaction.append("rollback_started")
+        if windows_flow is not None:
+            scheduler_rollback = windows.restore_before_files(transaction, transport=windows_transport,
+                verify_old_state=lambda: transaction.verify_restored_snapshot() and _verify_old_registry(descriptor, runner=runner))
+            if scheduler_rollback["files_untouched"]:
+                # Before verified quiescence no registry/runtime writes may
+                # occur. Do not overwrite later user edits with a snapshot.
+                if not transaction.verify_restored_snapshot() or not _verify_old_registry(descriptor, runner=runner):
+                    raise InstallError("Windows pre-switch rollback found unexpected file or registry changes")
+                transaction.append("rolled_back")
+                windows.verify_final(descriptor, transport=windows_transport, restored=True)
+                return {"status": "recovered_old_generation", "operational_status": "degraded",
+                        "operational_ready": False, "generation": descriptor["old_generation"],
+                        "transaction_id": transaction.transaction_id,
+                        "recovery_evidence": str(transaction.transaction_root)}
         gap_free = _gap_free_transaction(descriptor)
+        cache_restored = not gap_free and bool(transaction.in_place_caches())
+        if cache_restored:
+            # Native inventory alone still names an emptied cache. Restore its
+            # sealed bytes before deciding whether the registry needs repair;
+            # plugin add would otherwise collide with the same held directory.
+            _remove_transaction_aliases(descriptor)
+            transaction.restore_snapshot()
         if gap_free:
             _retain_failed_candidate_path(descriptor)
             # Restore identities while aliases are still valid, before the
@@ -5141,43 +5454,37 @@ def _recover_transaction(
                 atomic_directories=[Path(row["alias"]) for row in rows if not row["alias_preexisting"]]
                     + [Path(row["target"]) for row in rows],
                 staging_parent=default_codex_home() / "plugins")
+        registry_repaired = False
         if not _verify_old_registry(descriptor, runner=runner):
+            registry_repaired = True
             sealed_codex = str(registry["codex_command"])
-            if gap_free:
-                if current_marketplace_root(sealed_codex, runner) is not None:
-                    _registry_detach_marketplace(sealed_codex, runner)
-            else:
-                _registry_remove(sealed_codex, runner)
-            old_marketplace = registry.get("old_marketplace")
-            old_version = registry.get("old_version")
+            _registry_detach_for_transaction(descriptor, codex=sealed_codex, runner=runner)
+            old_marketplace, old_version = registry.get("old_marketplace"), registry.get("old_version")
             if isinstance(old_marketplace, str):
                 old_marketplace_digest = registry.get("old_marketplace_tree_sha256")
-                if (
-                    not isinstance(old_marketplace_digest, str)
-                    or tree_digest(Path(old_marketplace)) != old_marketplace_digest
-                ):
-                    raise InstallError(
-                        "sealed old marketplace bytes drifted before registry recovery"
-                    )
+                if not isinstance(old_marketplace_digest, str) or tree_digest(Path(old_marketplace)) != old_marketplace_digest:
+                    raise InstallError("sealed old marketplace bytes drifted before registry recovery")
                 if gap_free:
                     _registry_add_marketplace(sealed_codex, Path(old_marketplace), runner)
                 else:
-                    _restore_registry(
-                        sealed_codex,
-                        Path(old_marketplace),
-                        str(old_version) if old_version is not None else None,
-                        runner,
-                    )
-        if not gap_free:
+                    _restore_registry(sealed_codex, Path(old_marketplace), str(old_version) if old_version is not None else None, runner)
+        if not gap_free and (not cache_restored or registry_repaired):
             _remove_transaction_aliases(descriptor)
             transaction.restore_snapshot()
-        _restore_scheduler_process_state(descriptor, runner=runner)
+        if windows_flow is None:
+            _restore_scheduler_process_state(descriptor, runner=runner)
         if not gap_free:
             _restore_preexisting_retirement_aliases(descriptor)
         if not _verify_old_registry(descriptor, runner=runner):
             raise InstallError("old registry generation did not verify after recovery")
         if old_trust_plan is not None:
             verify_old_hook_trust(old_trust_plan, codex=codex, cwd=ROOT)
+        plugin_config.verify(descriptor["expected_postconditions"].get("plugin_configuration"),
+                             codex=codex, cwd=ROOT)
+        if windows_flow is not None:
+            if not transaction.verify_restored_snapshot():
+                raise InstallError("Windows scheduler cannot resume before old files verify")
+            windows.restore_after_files(transaction, transport=windows_transport)
         transaction.append("rolled_back")
         readback = load_active_transaction(transaction.recovery_root)
         if (
@@ -5190,6 +5497,11 @@ def _recover_transaction(
         if old_trust_plan is not None:
             verify_old_hook_trust(readback.descriptor["expected_postconditions"]["hook_trust"],
                 codex=codex, cwd=ROOT)
+        restore_fixed(readback, codex=codex, cwd=ROOT, readonly=True)
+        if windows_flow is not None:
+            windows.verify_final(readback.descriptor, transport=windows_transport, restored=True)
+    from current_host_migration import recovery_reload
+    recovery_reload(transaction, cwd=ROOT)
     return {
         "status": "recovered_old_generation",
         "operational_status": "degraded",
@@ -5198,6 +5510,926 @@ def _recover_transaction(
         "transaction_id": transaction.transaction_id,
         "recovery_evidence": str(transaction.transaction_root),
     }
+
+
+def _prepare_locked_descriptor(
+    *,
+    artifact: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    artifact_prepared: bool,
+    prepared_artifact: PreparedArtifact | None,
+    candidate_evidence: PreparedArtifact | None,
+    candidate_receipt: dict[str, Any] | None,
+    expected_live_state: dict[str, Any] | None,
+    previous_marketplace: Path | None,
+    previous_installation: Any,
+    previous_snapshots: list[tuple[Path, Path]],
+    legacy_sources: Any,
+    legacy_prestate_snapshots: list[tuple[Path, Path]],
+    previous_snapshot_root: Path,
+    actor_preflight: dict[str, Any],
+    runner: Runner,
+    bridge_migration_policy: str = bridge_migration.DEFAULT_BRIDGE_MIGRATION_POLICY,
+    task_dispatch: str = "auto",
+) -> dict[str, Any]:
+    if not artifact_prepared:
+        prepared_artifact = _stage_artifact(
+            artifact,
+            platform=platform,
+            runner=runner,
+            task_dispatch=task_dispatch,
+        )
+    artifact_plugin = artifact / "plugins" / "sulde"
+    if (
+        prepared_artifact is not None
+        and prepared_artifact.marketplace.resolve() != artifact.resolve()
+    ):
+        raise InstallError("prepared artifact evidence belongs to another marketplace")
+    if prepared_artifact is None:
+        artifact_descriptor = validate_plugin_root(
+            artifact_plugin,
+            expected_version=plugin_version(),
+        )
+        staged_tree_sha256 = tree_digest(artifact_plugin)
+    else:
+        artifact_descriptor = prepared_artifact.descriptor
+        staged_tree_sha256 = prepared_artifact.plugin_tree_sha256
+    sealed_generation = artifact_descriptor["delivery_generation"]
+    if candidate_receipt is not None:
+        receipt_evidence = candidate_evidence or prepared_artifact
+        if receipt_evidence is None or expected_live_state is None:
+            raise InstallError(
+                "candidate promotion requires prepared artifact and live prestate"
+            )
+        _validated_candidate_receipt(
+            candidate_receipt,
+            prepared=receipt_evidence,
+            expected_live_state=expected_live_state,
+            codex=codex,
+            runner=runner,
+        )
+    legacy_prestate = {
+        path.expanduser(): snapshot for path, snapshot in legacy_prestate_snapshots
+    }
+    retirement_inputs: list[tuple[Path, Path]] = list(previous_snapshots)
+    for legacy in legacy_sources:
+        if legacy.mode == "existing_cache":
+            retirement_inputs.append(
+                (legacy.target, legacy_prestate[legacy.target.expanduser()])
+            )
+        elif legacy.mode == "controlled_retired_alias":
+            # Retired targets live outside native cache pruning. They are
+            # never normalized in place; changed bridges get a private copy
+            # and the existing journal still captures every rollback target.
+            retirement_inputs.append((legacy.target, legacy.source))
+        elif platform == "windows" and legacy.mode == "persistent_artifact_recovery":
+            # Retained-directory publication restores the captured live
+            # snapshot, not a reconstructed artifact. Do not enter that
+            # profile with two different byte authorities and fail later
+            # after native registry/launcher mutations.
+            observed = legacy_prestate[legacy.target.expanduser()]
+            if warm_tree_state(observed) != warm_tree_state(legacy.source):
+                raise InstallError(
+                    f"Windows retained cache requires reconstruction before switching: {legacy.target}"
+                )
+            retirement_inputs.append((legacy.target, legacy.source))
+        else:
+            retirement_inputs.append((legacy.target, legacy.source))
+    retirements = _prepare_cache_retirements(
+        retirement_inputs,
+        current_install=artifact_plugin,
+        preparation_root=previous_snapshot_root / "normalized-retirements",
+        retain_directories=platform == "windows",
+        bridge_migration_policy=bridge_migration_policy,
+    )
+    descriptor = _transaction_descriptor(
+        transaction_id=uuid.uuid4().hex,
+        artifact=artifact,
+        kb_home=kb_home,
+        codex=codex,
+        platform=platform,
+        previous_marketplace=previous_marketplace,
+        previous_installation=previous_installation,
+        sealed_generation=sealed_generation,
+        staged_tree_sha256=staged_tree_sha256,
+        retirements=retirements,
+        actor_preflight=actor_preflight,
+    )
+    if platform == "windows":
+        _prepare_windows_scheduler(descriptor, artifact_plugin=artifact_plugin, kb_home=kb_home,
+            codex=codex, runner=runner, actor_preflight=actor_preflight)
+    return {
+        "prepared_artifact": prepared_artifact,
+        "artifact_plugin": artifact_plugin,
+        "artifact_descriptor": artifact_descriptor,
+        "staged_tree_sha256": staged_tree_sha256,
+        "sealed_generation": sealed_generation,
+        "retirements": retirements,
+        "descriptor": descriptor,
+    }
+
+
+def _begin_locked_install_transaction(
+    state: dict[str, Any],
+    *,
+    artifact_plugin: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    descriptor: dict[str, Any],
+    stable_migration: dict[str, Any],
+    candidate_receipt: dict[str, Any] | None,
+    staged_tree_sha256: str,
+    previous_installation: Any,
+    previous_install_paths: Any,
+    legacy_tree_paths: Any,
+    retirements: tuple[CacheRetirement, ...],
+    actor_preflight: dict[str, Any],
+    runner: Runner,
+) -> dict[str, Any]:
+    stable_entry: dict[str, Any] | None = None
+    stable_interpreter: Path | None = None
+    prepared_entry: Any = None
+    if stable_migration.get("lineage_origin") in {"fresh-cache-root", "maintenance-window", "atomic-cache-handoff"}:
+        from codex_hook_entry import MIGRATED_LINEAGE_ORIGINS, describe
+        from launcher_contract import runtime_interpreter
+        stable_interpreter = runtime_interpreter(kb_home).absolute()
+        stable_entry = {"descriptor": describe(artifact_plugin, launcher_home(kb_home), interpreter=stable_interpreter),
+                        "lineage_origin": stable_migration["lineage_origin"], "coverage": "cache-paths-only"}
+        if stable_migration["lineage_origin"] in MIGRATED_LINEAGE_ORIGINS:
+            stable_entry["maintenance_origin"] = stable_migration["maintenance_origin"]
+        descriptor["expected_postconditions"]["stable_hook_entry"] = stable_entry
+    if stable_migration.get("lineage_origin") == "atomic-cache-handoff":
+        descriptor["expected_postconditions"].update(cache_handoff="atomic-v1", retained_outputs=_retained_output_identities(retirements))
+    if candidate_receipt is not None and "stable_hook_trust" in candidate_receipt:
+        plan = _candidate_stable_hook_trust(candidate_receipt, staged_tree_sha256)
+        fixed = hook_package.read_binding(artifact_plugin)
+        if fixed is None and stable_migration.get("status") != "stable_update":
+            raise InstallError("bundled Hook trust update requires an established stable installation")
+        if plan.get("plugin_id", PLUGIN_SELECTOR) != (hook_package.SELECTOR if fixed else PLUGIN_SELECTOR):
+            raise InstallError("candidate trust plan selects a different Hook package")
+        descriptor["expected_postconditions"]["hook_trust"] = plan
+    from fixed_codex_hooks import prepare as prepare_fixed
+    fixed_plan = prepare_fixed(codex=codex, content=artifact_plugin,
+                               codex_home=default_codex_home(), cwd=ROOT)
+    if fixed_plan is not None:
+        descriptor["expected_postconditions"]["fixed_hook_package"] = fixed_plan
+    config_plan, config_snapshot = plugin_config.prepare(
+        codex=codex, codex_home=default_codex_home(), cwd=ROOT)
+    descriptor["expected_postconditions"]["plugin_configuration"] = config_plan
+    reuse_registration = platform == "windows" and previous_installation is not None and previous_installation[0] == plugin_version()
+    if reuse_registration:
+        _exact_windows_registration(descriptor, runner=runner)
+        descriptor["expected_postconditions"]["registry_update"] = "reuse-exact-v1"
+    transaction = begin_transaction(
+        kb_home / INSTALL_RECOVERY_NAME,
+        descriptor,
+        snapshot_paths=_snapshot_targets(
+            kb_home=kb_home,
+            previous_install_paths=previous_install_paths,
+            legacy_tree_paths=legacy_tree_paths,
+            retirements=retirements,
+            scheduler_labels=tuple(str(value) for value in actor_preflight.get("desired_labels", [])),
+            # Non-atomic rollback removes/restores only this transaction's
+            # content cache, never native plugin remove (which clears user
+            # settings). Atomic handoff retains its separately sealed alias.
+            candidate_install_path=(None if _gap_free_transaction(descriptor)
+                                    else _canonical_cache_path(plugin_version())),
+        ),
+        failpoint=_failure_boundary,
+    )
+    state["transaction"] = transaction
+    plugin_config.retain_prestate(transaction, config_snapshot)
+    transaction.append("prepared")
+    if platform == "windows":
+        import windows_scheduler_install as windows
+        windows.advance(transaction, "quiesce", transport=windows.transport_for(runner),
+                        failpoint=_failure_boundary)
+    if stable_entry is not None:
+        from codex_hook_entry import prepare, publish, verify
+        prepared_entry = prepare(artifact_plugin, launcher_home(kb_home),
+                                 interpreter=stable_interpreter)
+        if prepared_entry != stable_entry["descriptor"]:
+            raise InstallError("stable Hook bundle drifted after transaction sealing")
+    return {
+        "transaction": transaction,
+        "stable_entry": stable_entry,
+        "prepared_entry": prepared_entry,
+        "fixed_plan": fixed_plan,
+        "config_plan": config_plan,
+        "reuse_registration": reuse_registration,
+    }
+
+
+def _publish_generation_fence_and_recheck(
+    state: dict[str, Any],
+    *,
+    kb_home: Path,
+    transaction: Transaction,
+    descriptor: dict[str, Any],
+    sealed_generation: dict[str, Any],
+    generation_switch_gate: dict[str, Any] | None,
+) -> dict[str, Any]:
+    # Fence publication and the final lease recheck remain one critical
+    # section, excluding admission until both have completed.
+    from generation_fence import fence_lock
+
+    previous_generation = None
+    try:
+        deployment = _read_json(kb_home / DEPLOYMENT_GENERATION_NAME)
+        previous_generation = deployment.get("generation")
+    except InstallError:
+        previous_generation = None
+    with fence_lock(kb_home):
+        # R3 closeout A2: only a BLOCK-policy switch publishes the
+        # admission fence.  Observe records the re-check evidence and
+        # never creates a blocking marker, so ordinary old-generation
+        # admission is not obstructed by an observe-mode install.
+        block_policy = (
+            generation_switch_gate is not None
+            and generation_switch_gate.get("policy") == "block"
+        )
+        if block_policy:
+            _write_generation_fence(
+                kb_home,
+                from_generation=(
+                    str(previous_generation)
+                    if previous_generation is not None
+                    else None
+                ),
+                to_generation=str(sealed_generation["generation"]),
+                transaction_id=str(descriptor["transaction_id"]),
+                transaction_descriptor_sha256=transaction.descriptor_sha256,
+            )
+            published_fence = _bound_transaction_fence(kb_home, transaction)
+            state["published_fence"] = published_fence
+            if published_fence is None:
+                raise InstallError("new generation fence did not bind its durable transaction")
+            _failure_boundary("fence.after_publish")
+        generation_switch_recheck = _generation_switch_projection(
+            str(sealed_generation["generation"])
+        )
+        fence_state = None
+        fence_file = _generation_fence_path(kb_home)
+        if fence_file.is_file():
+            try:
+                fence_state = json.loads(
+                    fence_file.read_text(encoding="utf-8")
+                ).get("state")
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                fence_state = "damaged"
+    generation_switch_recheck["fence_state_at_recheck"] = fence_state
+    generation_switch_recheck["fence_transaction_id"] = str(
+        descriptor["transaction_id"]
+    )
+    if (
+        generation_switch_recheck.get("policy") == "block"
+        and generation_switch_recheck.get("compatible") is not True
+    ):
+        raise InstallError(
+            "generation switch blocked at re-check before the first "
+            "production mutation: a new incompatible managed run "
+            "appeared or coverage became unproven"
+        )
+    return generation_switch_recheck
+
+
+def _execute_locked_registry_and_smoke(
+    state: dict[str, Any],
+    *,
+    artifact: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    transaction: Transaction,
+    descriptor: dict[str, Any],
+    retirements: tuple[CacheRetirement, ...],
+    stable_migration: dict[str, Any],
+    stable_entry: dict[str, Any] | None,
+    prepared_entry: Any,
+    reuse_registration: bool,
+    fixed_plan: Any,
+    config_plan: Any,
+    staged_tree_sha256: str,
+    candidate_receipt: dict[str, Any] | None,
+    runner: Runner,
+    finish_phase: Any,
+    task_dispatch: str = "auto",
+) -> dict[str, Any]:
+    if stable_entry is not None:
+        from codex_hook_entry import publish, verify
+    _failure_boundary("normalization.before_publish")
+    _publish_retirement_targets(retirements)
+    _failure_boundary("normalization.after_publish")
+    _recheck_stable_entry_before_prune(stable_migration, codex, runner)
+    if stable_entry is not None:
+        _failure_boundary("hook_entry.before_publish")
+        publish(launcher_home(kb_home), prepared_entry)
+        if verify(launcher_home(kb_home), expected=prepared_entry).get("healthy") is not True:
+            raise InstallError("stable Hook entry did not verify before registry mutation")
+        _failure_boundary("hook_entry.after_publish")
+    transaction.append("registry_remove_started")
+    _failure_boundary("registry.before_remove")
+    if _gap_free_transaction(descriptor):
+        _publish_retirement_aliases(retirements, gap_free=True)
+        _verify_retirement_descriptors(descriptor["expected_postconditions"]["retirements"])
+    if not reuse_registration:
+        _registry_detach_for_transaction(descriptor, codex=codex, runner=runner)
+    _failure_boundary("registry.after_remove")
+    state["switched"] = True
+    transaction.append("registry_removed")
+    transaction.append("registry_add_started")
+    _failure_boundary("registry.before_add")
+    if reuse_registration:
+        # Recheck after failure hooks/callbacks and any external state
+        # changes. A mismatch is not permission to fall back to remove/add.
+        installed_path = _exact_windows_registration(descriptor, runner=runner)
+    else:
+        installed_path = _registry_add(
+            codex,
+            artifact,
+            runner,
+            expected_version=plugin_version(),
+            transaction=transaction,
+            fixed_plan=fixed_plan,
+        )
+    _failure_boundary("registry.after_add")
+    transaction.append("registry_added")
+    configuration_continuity = plugin_config.verify(config_plan, codex=codex, cwd=ROOT)
+    if not installed_path.is_dir():
+        raise InstallError(f"Codex installed path does not exist: {installed_path}")
+    installed_descriptor = validate_plugin_root(
+        installed_path,
+        expected_version=plugin_version(),
+    )
+    installed_tree_sha256 = tree_digest(installed_path)
+    if installed_tree_sha256 != staged_tree_sha256:
+        raise InstallError("Codex cache content does not match the staged plugin artifact")
+    artifact_capabilities = installed_descriptor["host_capability_contract"]
+    finish_phase("registry_switch_and_readback")
+    transaction.append("launcher_publish_started")
+    _failure_boundary("launcher.before_publish")
+    launcher_evidence = _install_launchers(
+        installed_path,
+        kb_home,
+        runner,
+        platform=platform,
+    )
+    _failure_boundary("launcher.after_publish")
+    transaction.append("launcher_published")
+    sealed_generation = installed_descriptor["delivery_generation"]
+    if (
+        launcher_evidence.get("generation") != sealed_generation["generation"]
+        or launcher_evidence.get("runtime_tree_sha256")
+        != sealed_generation["runtime_tree_sha256"]
+    ):
+        raise InstallError(
+            "stable launcher is not bound to the installed delivery generation"
+        )
+    codex_dispatch = bool(installed_descriptor.get("task_dispatch_skills_enabled", True))
+    global_rules_evidence = _install_global_rules(
+        installed_path,
+        kb_home,
+        runner,
+        codex_dispatch=codex_dispatch,
+        task_dispatch=task_dispatch,
+    )
+    if transaction.descriptor["expected_postconditions"].get("hook_trust") is not None:
+        from codex_hook_trust import apply as apply_hook_trust
+        apply_hook_trust(transaction, codex=codex, cwd=ROOT, plugin_root=_native_hook_root(installed_path))
+    if candidate_receipt is None:
+        smoke = _smoke_installed(
+            installed_path,
+            kb_home,
+            codex=codex,
+            expected_tree_sha256=staged_tree_sha256,
+            runner=runner,
+            installed_descriptor=installed_descriptor,
+            installed_tree_sha256=installed_tree_sha256,
+            task_dispatch=task_dispatch,
+        )
+    else:
+        smoke = _smoke_promoted_candidate(
+            installed_path,
+            kb_home,
+            codex=codex,
+            expected_tree_sha256=staged_tree_sha256,
+            runner=runner,
+            installed_descriptor=installed_descriptor,
+            installed_tree_sha256=installed_tree_sha256,
+            candidate_receipt=candidate_receipt,
+        )
+    _failure_boundary("bridge.before_publish")
+    _publish_retirement_aliases(retirements, transaction=transaction)
+    _failure_boundary("bridge.after_publish")
+    return {
+        "installed_path": installed_path,
+        "installed_descriptor": installed_descriptor,
+        "installed_tree_sha256": installed_tree_sha256,
+        "artifact_capabilities": artifact_capabilities,
+        "configuration_continuity": configuration_continuity,
+        "launcher_evidence": launcher_evidence,
+        "sealed_generation": sealed_generation,
+        "global_rules_evidence": global_rules_evidence,
+        "smoke": smoke,
+    }
+
+
+def _publish_deployment_and_scheduler(
+    *,
+    artifact: Path,
+    installed_path: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    transaction: Transaction,
+    previous_snapshots: list[tuple[Path, Path]],
+    retirements: tuple[CacheRetirement, ...],
+    staged_tree_sha256: str,
+    launcher_evidence: dict[str, Any],
+    stable_entry: dict[str, Any] | None,
+    sealed_generation: dict[str, Any],
+    smoke: dict[str, Any],
+    deployment_lock_token: str,
+    runner: Runner,
+) -> dict[str, Any]:
+    preserved_previous_paths = [
+        {"path": str(path), "mode": "current_install"}
+        for path, _snapshot in previous_snapshots
+        if path.resolve() == installed_path.resolve()
+    ]
+    legacy_cache_restorations = [
+        {
+            "path": str(plan.alias),
+            "mode": plan.alias_mode or "controlled_retired_alias",
+            "retired_target": str(plan.target),
+            "restored_tree_sha256": plan.expected_tree_sha256,
+            "derived_bytecode_removed": list(plan.prestate.bytecode_inventory),
+            **({"migration_schema": bridge_migration.MIGRATION_SCHEMA,
+                "migrated_bridge_files": [dict(r) for r in plan.migration_files]} if plan.migration_files else {}),
+        }
+        for plan in retirements
+    ]
+    live_session_bridges = [
+        {
+            "path": str(plan.alias),
+            "target": str(plan.target),
+            "version": plan.alias.name,
+            "mode": "stable_current_runtime_bridge",
+            "entrypoints": {
+                relative.as_posix(): hashlib.sha256(
+                    (plan.target / relative).read_bytes()
+                ).hexdigest()
+                for relative in LIVE_SESSION_BRIDGE_FILES
+            },
+        }
+        for plan in retirements
+    ]
+    deployment_generation = _deployment_generation(
+        installed_path,
+        artifact,
+        plugin_tree_sha256=staged_tree_sha256,
+        codex=codex,
+        runner=runner,
+    )
+    if deployment_generation["generation"] != launcher_evidence["generation"]:
+        raise InstallError("deployment descriptor and stable launcher generations differ")
+    transaction.append("deployment_publish_started")
+    _failure_boundary("deployment.before_publish")
+    if stable_entry is not None:
+        deployment_generation["stable_hook_entry"] = stable_entry
+        if stable_entry["lineage_origin"] in {"maintenance-window", "atomic-cache-handoff"}:
+            deployment_generation["maintenance_origin_transaction"] = {
+                "transaction_id": transaction.transaction_id,
+                "descriptor_sha256": transaction.descriptor_sha256}
+    _write_deployment_generation(kb_home, deployment_generation)
+    _failure_boundary("deployment.after_publish")
+    transaction.append("deployment_published")
+    smoke["native_runtime_authority_load"] = (
+        _installed_native_authority_load_smoke(
+            installed_path,
+            kb_home,
+            sealed_generation,
+            deployment_generation["native_runtime_authority"],
+            runner=runner,
+        )
+    )
+    if platform != "windows":
+        transaction.append("scheduler_reconcile_started")
+    _failure_boundary("scheduler.before_reconcile")
+    scheduler_generation = _scheduler_reconcile_installed_generation(
+        installed_path=installed_path,
+        kb_home=kb_home,
+        codex=codex,
+        deployment_lock_token=deployment_lock_token,
+        runner=runner,
+        **({"transaction": transaction} if platform == "windows" else {}),
+    )
+    _failure_boundary("scheduler.after_reconcile")
+    if platform != "windows":
+        transaction.append("scheduler_reconciled")
+    return {
+        "preserved_previous_paths": preserved_previous_paths,
+        "legacy_cache_restorations": legacy_cache_restorations,
+        "live_session_bridges": live_session_bridges,
+        "deployment_generation": deployment_generation,
+        "scheduler_generation": scheduler_generation,
+    }
+
+
+def _build_install_result(
+    *,
+    artifact: Path,
+    installed_path: Path,
+    kb_home: Path,
+    generation_path: Path,
+    reuse_registration: bool,
+    previous_marketplace: Path | None,
+    previous_installation: Any,
+    preserved_previous_paths: list[dict[str, Any]],
+    legacy_cache_restorations: list[dict[str, Any]],
+    live_session_bridges: list[dict[str, Any]],
+    peer_session_observation: Any,
+    stable_migration: dict[str, Any],
+    generation_switch_gate: dict[str, Any] | None,
+    generation_switch_recheck: dict[str, Any],
+    actor_preflight: dict[str, Any],
+    host_preflight: dict[str, Any],
+    scheduler_generation: Any,
+    launcher_evidence: dict[str, Any],
+    global_rules_evidence: Any,
+    staged_tree_sha256: str,
+    smoke: dict[str, Any],
+    artifact_capabilities: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    deployment_generation = _read_json(generation_path)
+    kb_initialized = (kb_home / "kb.db").is_file() and (kb_home / "memory.db").is_file()
+    bootstrap_command = (
+        f'"{installed_path / "runtime" / "scripts" / "kb" / "bootstrap.sh"}" '
+        "--host codex"
+    )
+    hook_trust = smoke["hook_trust"]
+    hook_trust_ready = hook_trust.get("status") == "ready"
+    hook_trust_reason = (
+        "Codex reports every required Sulde Hook as enabled and trusted; "
+        "advisory delivery and generation in the current interactive session "
+        "remain unobserved; verify them on a natural Hook callback"
+        if hook_trust_ready
+        else "Codex has not reported every required Sulde Hook as runnable; "
+        "review the host Hook discovery and trust diagnostics; a session restart "
+        "does not establish native trust or prove advisory delivery"
+    )
+    live_status = (
+        "live_unverified" if hook_trust_ready else "hook_trust_review_required"
+    )
+    result = {
+        "status": "generation_verified",
+        "registry_update": {"status": "reused_exact_registration" if reuse_registration else "registered",
+                            "native_registry_write": not reuse_registration},
+        "operational_status": (
+            "scheduler_ready_live_host_unverified"
+            if hook_trust_ready
+            else "scheduler_ready_hook_trust_review_required"
+        ),
+        "operational_ready": False,
+        "ready_scope": (
+            "atomic_generation_ready_live_host_unverified"
+            if hook_trust_ready
+            else "atomic_generation_ready_hook_trust_review_required"
+        ),
+        "artifact": str(artifact.resolve()),
+        "installed_path": str(installed_path),
+        "plugin_version": plugin_version(),
+        "previous_marketplace": str(previous_marketplace) if previous_marketplace else None,
+        "previous_plugin_version": previous_installation[0] if previous_installation else None,
+        "preserved_previous_paths": preserved_previous_paths,
+        "legacy_cache_restorations": legacy_cache_restorations,
+        "live_session_bridges": live_session_bridges,
+        "peer_session_observation": peer_session_observation,
+        "hook_entry_migration": stable_migration,
+        "generation_switch": {
+            "gate": generation_switch_gate,
+            "recheck": generation_switch_recheck,
+        },
+        "deployment_generation": deployment_generation,
+        "scheduler_actor_preflight": actor_preflight,
+        "codex_host_preflight": host_preflight,
+        "scheduler_generation": scheduler_generation,
+        "scheduler_reconciliation_command": None,
+        "launcher_contract": launcher_evidence,
+        "claude_statusline": claude_statusline.observe_claude_statusline(kb_home, run_probe=False),
+        "global_rules": global_rules_evidence,
+        "staged_plugin_tree_sha256": staged_tree_sha256,
+        "smoke": smoke,
+        "host_capabilities": {
+            "artifact": artifact_capabilities,
+            "synthetic": smoke["host_readiness"],
+            "live": {
+                "status": live_status,
+                "hook_trust": hook_trust,
+                "reason": (
+                    hook_trust_reason
+                    + "; isolated observations do not prove current-session delivery; "
+                    "execution authority remains with the native host"
+                ),
+            },
+        },
+        "interactive_supervision": {
+            "status": live_status,
+            "live_host_hook_verified": False,
+            "hook_trust": hook_trust,
+            "supervision_protocol": smoke["supervision_protocol"],
+            "human_ui_confirmed": False,
+            "reason": hook_trust_reason,
+            "verification_command": (
+                f'"{launcher_home(kb_home) / "bin" / "intent-guardian"}" doctor '
+                "--workspace <project-path> --provider codex"
+            ),
+        },
+        "kb_initialized": kb_initialized,
+        "kb_initialization_command": None if kb_initialized else bootstrap_command,
+        # Retain the aggregate field for static-catalog refresh only. The
+        # installer has no session callback evidence to infer a Hook restart.
+        "restart_required": True,
+        "restart_scope": "static_skill_catalog",
+        "hook_restart_required": None,
+        "hook_hot_rebind_available": bool(live_session_bridges),
+        "hook_restart_reason": (
+            "a stable bridge can refresh code only for Hook subscriptions the host "
+            "still dispatches; Hook restart need is unknown, not required merely "
+            "because live delivery is unobserved; "
+            + hook_trust_reason
+        ),
+        "skill_catalog_restart_required": True,
+        "skill_catalog_restart_reason": (
+            "a new session is needed to load the updated static Skill catalog; "
+            "existing business sessions need not be closed for this diagnostic"
+        ),
+    }
+    return result, deployment_generation
+
+
+def _commit_and_refresh_locked_install(
+    state: dict[str, Any],
+    *,
+    installed_path: Path,
+    kb_home: Path,
+    platform: str,
+    transaction: Transaction,
+    deployment_generation: dict[str, Any],
+    configuration_continuity: Any,
+    result: dict[str, Any],
+    refresh_windows_host: bool,
+    runner: Runner,
+    finish_phase: Any,
+    phase_timings: dict[str, float],
+    previous_snapshot_root: Path,
+) -> dict[str, Any]:
+    published_fence = state["published_fence"]
+    _verify_new_postconditions(transaction.descriptor, runner=runner)
+    transaction.append("postconditions_verified")
+    # Codex may refresh its built-in system skills while registry and Hook
+    # postconditions are being read.  Those helpers are inputs to the
+    # command-effect allowlist, so the launcher snapshot created before
+    # the smoke can become stale inside the same otherwise-successful
+    # transaction.  Re-pin only after the last Codex host read, while the
+    # deployment lock and rollback snapshot are still active.
+    _failure_boundary("launcher.final_repin.before_publish")
+    launcher_evidence = _install_launchers(
+        installed_path,
+        kb_home,
+        runner,
+        platform=platform,
+    )
+    _failure_boundary("launcher.final_repin.after_publish")
+    if (
+        launcher_evidence.get("generation")
+        != deployment_generation["generation"]
+        or launcher_evidence.get("runtime_tree_sha256")
+        != deployment_generation["runtime_tree_sha256"]
+    ):
+        raise InstallError(
+            "final launcher snapshot and deployment generation differ"
+        )
+    result["launcher_contract"] = launcher_evidence
+    result["configuration_continuity"] = configuration_continuity
+    transaction.append("committed")
+    committed = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
+    if committed is None or committed.stage != "committed":
+        raise InstallError("committed install journal did not read back independently")
+    if committed.descriptor != transaction.descriptor:
+        raise InstallError("committed install journal descriptor changed on readback")
+    state["commit_verified"] = True
+    if "current_host_reload" in committed.descriptor["expected_postconditions"]:
+        from current_host_migration import recovery_reload
+        _failure_boundary("current_host.before_reload")
+        result["current_host_reload"] = recovery_reload(committed, cwd=ROOT, required=True)
+        _failure_boundary("current_host.after_reload")
+    if platform == "windows" and refresh_windows_host:
+        # Refresh the daemon that owns existing conversations, not one of
+        # the short-lived CLI/readback clients used by installation smoke.
+        # This is post-commit best effort, never a rollback/restart trigger.
+        from install_windows_notify import refresh as refresh_notification
+        result["windows_notification"] = refresh_notification(
+            codex_home=default_codex_home(), cwd=ROOT,
+            thread_id=os.environ.get("CODEX_THREAD_ID") or None,
+        )
+        from windows_host_refresh import refresh
+        result["current_host_reload"] = ({
+            "status": "skipped_after_notification_uncertainty", "live_execution": "unobserved",
+            "host_restarted": False, "automatic_retry": False,
+        } if result["windows_notification"]["status"] == "repair_unconfirmed" else refresh(
+            codex_home=default_codex_home(), cwd=ROOT, installed_path=installed_path,
+            thread_id=os.environ.get("CODEX_THREAD_ID") or None,
+        ))
+        # Native discovery may refresh Codex's bundled helper scripts.
+        # Rebind after this asynchronous state boundary, while committed
+        # recovery evidence is still retained. No native reads follow it.
+        _failure_boundary("current_host.before_final_repin")
+        launcher_evidence = _install_launchers(installed_path, kb_home, runner, platform=platform)
+        if any(launcher_evidence.get(key) != deployment_generation[key]
+               for key in ("generation", "runtime_tree_sha256")):
+            raise InstallError("post-refresh launcher snapshot and deployment generation differ")
+        result["launcher_contract"] = launcher_evidence
+        _failure_boundary("current_host.after_final_repin")
+        # Discovery refresh and the model's already-delivered static catalog
+        # are different lifetimes. Neither absence of a callback nor a
+        # catalog read establishes a need to close conversations/reboot.
+        result.update(
+            restart_required=None,
+            restart_scope="live_callback_and_static_catalog_unverified",
+            skill_catalog_restart_required=None,
+            skill_catalog_restart_reason=(
+                "the existing native host was offered an in-place runtime/catalog refresh; "
+                "current-session catalog adoption remains unobserved, not a prescribed "
+                "conversation, host or computer restart"
+            ),
+        )
+    elif platform == "windows":
+        result["windows_notification"] = {
+            "status": "deferred_by_caller_scope", "live_execution": "unobserved",
+            "config_edits": 0, "trust_writes": 0,
+            "host_restarted": False, "automatic_retry": False,
+        }
+        result["current_host_reload"] = {
+            "status": "deferred_by_caller_scope", "live_execution": "unobserved",
+            "host_restarted": False, "automatic_retry": False,
+            "reason": "caller did not authorize a global native runtime refresh",
+        }
+        result.update(restart_required=None,
+            restart_scope="live_callback_and_static_catalog_unverified",
+            skill_catalog_restart_required=None,
+            skill_catalog_restart_reason="discovery/adoption unverified; no session exit or restart requested")
+    finish_phase("postconditions_and_commit")
+    # R3 closeout A2: commit complete — release the admission fence ONLY
+    # when it belongs to this transaction.  An observe install writes no
+    # fence, and a pre-existing historical fence (unrecovered protection)
+    # must survive an observe install.
+    _finish_verified_transaction_cleanup(kb_home, committed, published_fence)
+    result["install_timings_seconds"] = {
+        **phase_timings,
+        "locked_total": round(sum(phase_timings.values()), 3),
+    }
+    shutil.rmtree(previous_snapshot_root, ignore_errors=True)
+    result["snapshot_refresh"] = plugin_install_common.refresh_status_snapshot(kb_home, installed_path / "runtime")
+    return result
+
+
+def _rollback_locked_install(
+    error: Exception,
+    state: dict[str, Any],
+    *,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    previous_marketplace: Path | None,
+    previous_installation: Any,
+    previous_snapshots: list[tuple[Path, Path]],
+    legacy_prestate_snapshots: list[tuple[Path, Path]],
+    launcher_snapshot: Any,
+    agents_md: Path,
+    agents_snapshot: Any,
+    generation_path: Path,
+    generation_snapshot: Any,
+    previous_snapshot_root: Path,
+    runner: Runner,
+) -> None:
+    transaction = state["transaction"]
+    switched = state["switched"]
+    published_fence = state["published_fence"]
+    commit_verified = state["commit_verified"]
+    rollback_errors: list[str] = []
+    install_issue.observe(error, kb_home=kb_home, transaction=transaction)
+    if transaction is not None and getattr(error, "hook_trust", None) is not None:
+        from codex_hook_trust import record as record_hook_trust
+        record_hook_trust(transaction, "readiness-failure", error.hook_trust)
+    if commit_verified:
+        # This is a cleanup failure, not permission for an unfenced reverse
+        # generation switch. The outer home-migration handler must preserve
+        # the same committed generation as well.
+        raise CommittedCleanupError(
+            f"installation committed but post-commit cleanup incomplete; "
+            f"transaction={transaction.transaction_id}; operational readiness not claimed; "
+            f"run --recover-only: {error}"
+        ) from error
+    if transaction is None and platform == "windows":
+        # Pre-journal preparation has not mutated production. A refused
+        # same-version reuse must not run a destructive cache "rollback".
+        shutil.rmtree(previous_snapshot_root, ignore_errors=True)
+        raise
+    if transaction is not None and (
+        _gap_free_transaction(transaction.descriptor)
+        or transaction.descriptor["expected_postconditions"].get("plugin_configuration") is not None
+        or transaction.descriptor["expected_postconditions"].get("hook_trust") is not None
+        or transaction.descriptor["expected_postconditions"].get("fixed_hook_package") is not None
+        or transaction.descriptor["expected_postconditions"].get("windows_scheduler_flow") is not None
+    ):
+        # Native trust is outside the filesystem snapshot. Every lineage
+        # that changes it needs acknowledged per-key compensation before
+        # restoring the plugin; an unknown write must retain recovery.
+        try:
+            recovered = _recover_transaction(transaction, codex=codex, runner=runner)
+            readback = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
+            _finish_verified_transaction_cleanup(kb_home, readback, published_fence)
+        except Exception as recovery_error:
+            raise InstallError(
+                f"live install failed; recovery retained: {error}; {recovery_error}"
+            ) from error
+        if recovered["status"] == "recovered_new_generation":
+            raise CommittedCleanupError(
+                f"live installation independently recovered new generation after: {error}"
+            ) from error
+        raise InstallError(f"install did not verify and was rolled back; restored old generation: {error}") from error
+    if transaction is not None and transaction.stage not in {
+        "rollback_started",
+        "rolled_back",
+        "committed",
+        "cleanup_complete",
+    }:
+        try:
+            transaction.append("rollback_started")
+        except Exception as rollback_error:
+            rollback_errors.append(f"journal rollback start: {rollback_error}")
+    if switched:
+        try:
+            _registry_remove(codex, runner)
+            if previous_marketplace is not None:
+                _restore_registry(
+                    codex,
+                    previous_marketplace,
+                    previous_installation[0]
+                    if previous_installation is not None
+                    else None,
+                    runner,
+                )
+        except Exception as rollback_error:
+            rollback_errors.append(f"registry rollback: {rollback_error}")
+    for previous_path, snapshot in previous_snapshots:
+        try:
+            _restore_previous_install_path(previous_path, snapshot)
+        except Exception as rollback_error:
+            rollback_errors.append(
+                f"previous runtime rollback {previous_path}: {rollback_error}"
+            )
+    for legacy_path, snapshot in legacy_prestate_snapshots:
+        try:
+            _restore_previous_install_path(legacy_path, snapshot)
+        except Exception as rollback_error:
+            rollback_errors.append(
+                f"legacy runtime rollback {legacy_path}: {rollback_error}"
+            )
+    rollback_errors.extend(_restore_launchers(kb_home, launcher_snapshot))
+    rollback_errors.extend(_restore_file(agents_md, agents_snapshot))
+    rollback_errors.extend(_restore_file(generation_path, generation_snapshot))
+    if transaction is not None:
+        try:
+            _remove_transaction_aliases(transaction.descriptor)
+            transaction.restore_snapshot()
+            _restore_scheduler_process_state(
+                transaction.descriptor,
+                runner=runner,
+            )
+            _restore_preexisting_retirement_aliases(transaction.descriptor)
+            if not _verify_old_registry(transaction.descriptor, runner=runner):
+                raise InstallError("old registry generation did not verify")
+            if not rollback_errors:
+                transaction.append("rolled_back")
+                readback = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
+                if (
+                    readback is None
+                    or readback.stage != "rolled_back"
+                    or not readback.verify_restored_snapshot()
+                    or not _verify_old_registry(readback.descriptor, runner=runner)
+                ):
+                    raise InstallError("rollback journal did not read back independently")
+                _finish_verified_transaction_cleanup(kb_home, readback, published_fence)
+        except Exception as rollback_error:
+            rollback_errors.append(f"durable transaction rollback: {rollback_error}")
+    shutil.rmtree(previous_snapshot_root, ignore_errors=True)
+    detail = f"; rollback issues: {'; '.join(rollback_errors)}" if rollback_errors else ""
+    raise InstallError(f"install did not verify and was rolled back: {error}{detail}") from error
 
 
 def _install_locked(
@@ -5216,17 +6448,14 @@ def _install_locked(
     expected_live_state: dict[str, Any] | None = None,
     runner: Runner = run_command,
     generation_switch_gate: dict[str, Any] | None = None,
-    maintenance_context=None,
+    refresh_windows_host: bool = True,
+    bridge_migration_policy: str = bridge_migration.DEFAULT_BRIDGE_MIGRATION_POLICY,
+    task_dispatch: str = "auto",
 ) -> dict[str, Any]:
     if expected_live_state is not None:
         # Close the gap between the outer locked CAS and the actual transaction.
         # This is still read-only and precedes snapshots or live mutation.
-        _assert_deployment_cas(
-            expected_live_state,
-            kb_home=kb_home,
-            codex=codex,
-            runner=runner,
-        )
+        _assert_deployment_cas(expected_live_state, kb_home=kb_home, codex=codex, runner=runner)
     phase_started = time.perf_counter()
     phase_timings: dict[str, float] = {}
 
@@ -5236,15 +6465,18 @@ def _install_locked(
         phase_timings[name] = round(now - phase_started, 3)
         phase_started = now
 
-    stable_migration = _stable_entry_migration_gate(
-        artifact / "plugins/sulde", kb_home, codex, runner, platform=platform,
-        maintenance_context=maintenance_context, maintenance_claimed=maintenance_context is not None,
-    )
-    stable_entry: dict[str, Any] | None = None
-    stable_interpreter: Path | None = None
-    peer_session_observation = _observe_peer_session_safety()
-    previous_marketplace = current_marketplace_root(codex, runner)
-    previous_installation = current_plugin_installation(codex, runner)
+    try:
+        stable_migration = _stable_entry_migration_gate(
+            artifact / "plugins/sulde", kb_home, codex, runner, platform=platform,
+        )
+        stable_entry: dict[str, Any] | None = None
+        stable_interpreter: Path | None = None
+        peer_session_observation = _observe_peer_session_safety()
+        previous_marketplace = current_marketplace_root(codex, runner)
+        previous_installation = current_plugin_installation(codex, runner)
+    except InstallError as error:
+        install_issue.observe(error, kb_home=kb_home)
+        raise
     previous_install_paths = _previous_install_paths(previous_installation)
     legacy_sources = _legacy_install_sources(previous_install_paths)
     legacy_tree_paths = tuple(
@@ -5264,13 +6496,18 @@ def _install_locked(
     )
     previous_snapshots: list[tuple[Path, Path]] = []
     legacy_prestate_snapshots: list[tuple[Path, Path]] = []
-    controlled_target_snapshots: list[tuple[Path, Path]] = []
     retirements: tuple[CacheRetirement, ...] = ()
     transaction: Transaction | None = None
     switched = False
     rollback_errors: list[str] = []
     published_fence: dict[str, Any] | None = None
     commit_verified = False
+    state: dict[str, Any] = {
+        "transaction": None,
+        "switched": False,
+        "published_fence": None,
+        "commit_verified": False,
+    }
     try:
         previous_snapshots = _snapshot_previous_install_paths(
             previous_install_paths,
@@ -5280,621 +6517,164 @@ def _install_locked(
             legacy_tree_paths,
             previous_snapshot_root / "legacy-prestate",
         )
-        controlled_sources = tuple(
-            row.source for row in legacy_sources if row.mode == "controlled_retired_alias"
+        prep = _prepare_locked_descriptor(
+            artifact=artifact, kb_home=kb_home, codex=codex, platform=platform,
+            artifact_prepared=artifact_prepared, prepared_artifact=prepared_artifact,
+            candidate_evidence=candidate_evidence, candidate_receipt=candidate_receipt,
+            expected_live_state=expected_live_state, previous_marketplace=previous_marketplace,
+            previous_installation=previous_installation, previous_snapshots=previous_snapshots,
+            legacy_sources=legacy_sources, legacy_prestate_snapshots=legacy_prestate_snapshots,
+            previous_snapshot_root=previous_snapshot_root, actor_preflight=actor_preflight,
+            runner=runner, bridge_migration_policy=bridge_migration_policy,
+            task_dispatch=task_dispatch,
         )
-        controlled_target_snapshots = _snapshot_plugin_trees(
-            controlled_sources,
-            previous_snapshot_root / "controlled-retired-prestate",
+        tx = _begin_locked_install_transaction(
+            state, artifact_plugin=prep["artifact_plugin"], kb_home=kb_home, codex=codex,
+            platform=platform, descriptor=prep["descriptor"], stable_migration=stable_migration,
+            candidate_receipt=candidate_receipt, staged_tree_sha256=prep["staged_tree_sha256"],
+            previous_installation=previous_installation, previous_install_paths=previous_install_paths,
+            legacy_tree_paths=legacy_tree_paths, retirements=prep["retirements"],
+            actor_preflight=actor_preflight, runner=runner,
         )
-        if not artifact_prepared:
-            prepared_artifact = _stage_artifact(
-                artifact,
-                platform=platform,
-                runner=runner,
-            )
-        artifact_plugin = artifact / "plugins" / "sulde"
-        if (
-            prepared_artifact is not None
-            and prepared_artifact.marketplace.resolve() != artifact.resolve()
-        ):
-            raise InstallError("prepared artifact evidence belongs to another marketplace")
-        if prepared_artifact is None:
-            artifact_descriptor = validate_plugin_root(
-                artifact_plugin,
-                expected_version=plugin_version(),
-            )
-            staged_tree_sha256 = tree_digest(artifact_plugin)
-        else:
-            artifact_descriptor = prepared_artifact.descriptor
-            staged_tree_sha256 = prepared_artifact.plugin_tree_sha256
-        sealed_generation = artifact_descriptor["delivery_generation"]
-        if candidate_receipt is not None:
-            receipt_evidence = candidate_evidence or prepared_artifact
-            if receipt_evidence is None or expected_live_state is None:
-                raise InstallError(
-                    "candidate promotion requires prepared artifact and live prestate"
-                )
-            _validated_candidate_receipt(
-                candidate_receipt,
-                prepared=receipt_evidence,
-                expected_live_state=expected_live_state,
-                codex=codex,
-                runner=runner,
-            )
-        legacy_prestate = {
-            path.expanduser(): snapshot for path, snapshot in legacy_prestate_snapshots
-        }
-        controlled_prestate = {
-            path.expanduser(): snapshot for path, snapshot in controlled_target_snapshots
-        }
-        retirement_inputs: list[tuple[Path, Path]] = list(previous_snapshots)
-        for legacy in legacy_sources:
-            if legacy.mode == "existing_cache":
-                retirement_inputs.append(
-                    (legacy.target, legacy_prestate[legacy.target.expanduser()])
-                )
-            elif legacy.mode == "controlled_retired_alias":
-                retirement_inputs.append(
-                    (legacy.target, controlled_prestate[legacy.source.expanduser()])
-                )
-            else:
-                retirement_inputs.append((legacy.target, legacy.source))
-        retirements = _prepare_cache_retirements(
-            retirement_inputs,
-            current_install=artifact_plugin,
-            preparation_root=previous_snapshot_root / "normalized-retirements",
+        finish_phase("snapshot_and_prepare")
+        generation_switch_recheck = _publish_generation_fence_and_recheck(
+            state,
+            kb_home=kb_home,
+            transaction=tx["transaction"],
+            descriptor=prep["descriptor"],
+            sealed_generation=prep["sealed_generation"],
+            generation_switch_gate=generation_switch_gate,
         )
-        descriptor = _transaction_descriptor(
-            transaction_id=maintenance_context.operation_id if maintenance_context is not None else uuid.uuid4().hex,
+        reg = _execute_locked_registry_and_smoke(
+            state,
             artifact=artifact,
+            kb_home=kb_home,
+            codex=codex,
+            platform=platform,
+            transaction=tx["transaction"],
+            descriptor=prep["descriptor"],
+            retirements=prep["retirements"],
+            stable_migration=stable_migration,
+            stable_entry=tx["stable_entry"],
+            prepared_entry=tx["prepared_entry"],
+            reuse_registration=tx["reuse_registration"],
+            fixed_plan=tx["fixed_plan"],
+            config_plan=tx["config_plan"],
+            staged_tree_sha256=prep["staged_tree_sha256"],
+            candidate_receipt=candidate_receipt,
+            runner=runner,
+            finish_phase=finish_phase,
+            task_dispatch=task_dispatch,
+        )
+        finish_phase("launcher_rules_and_smoke")
+        dep = _publish_deployment_and_scheduler(
+            artifact=artifact,
+            installed_path=reg["installed_path"],
+            kb_home=kb_home,
+            codex=codex,
+            platform=platform,
+            transaction=tx["transaction"],
+            previous_snapshots=previous_snapshots,
+            retirements=prep["retirements"],
+            staged_tree_sha256=prep["staged_tree_sha256"],
+            launcher_evidence=reg["launcher_evidence"],
+            stable_entry=tx["stable_entry"],
+            sealed_generation=reg["sealed_generation"],
+            smoke=reg["smoke"],
+            deployment_lock_token=deployment_lock_token,
+            runner=runner,
+        )
+        finish_phase("deployment_and_scheduler")
+        result, deployment_generation = _build_install_result(
+            artifact=artifact,
+            installed_path=reg["installed_path"],
+            kb_home=kb_home,
+            generation_path=generation_path,
+            reuse_registration=tx["reuse_registration"],
+            previous_marketplace=previous_marketplace,
+            previous_installation=previous_installation,
+            preserved_previous_paths=dep["preserved_previous_paths"],
+            legacy_cache_restorations=dep["legacy_cache_restorations"],
+            live_session_bridges=dep["live_session_bridges"],
+            peer_session_observation=peer_session_observation,
+            stable_migration=stable_migration,
+            generation_switch_gate=generation_switch_gate,
+            generation_switch_recheck=generation_switch_recheck,
+            actor_preflight=actor_preflight,
+            host_preflight=host_preflight,
+            scheduler_generation=dep["scheduler_generation"],
+            launcher_evidence=reg["launcher_evidence"],
+            global_rules_evidence=reg["global_rules_evidence"],
+            staged_tree_sha256=prep["staged_tree_sha256"],
+            smoke=reg["smoke"],
+            artifact_capabilities=reg["artifact_capabilities"],
+        )
+        return _commit_and_refresh_locked_install(
+            state,
+            installed_path=reg["installed_path"],
+            kb_home=kb_home,
+            platform=platform,
+            transaction=tx["transaction"],
+            deployment_generation=deployment_generation,
+            configuration_continuity=reg["configuration_continuity"],
+            result=result,
+            refresh_windows_host=refresh_windows_host,
+            runner=runner,
+            finish_phase=finish_phase,
+            phase_timings=phase_timings,
+            previous_snapshot_root=previous_snapshot_root,
+        )
+    except Exception as error:
+        _rollback_locked_install(
+            error,
+            state,
             kb_home=kb_home,
             codex=codex,
             platform=platform,
             previous_marketplace=previous_marketplace,
             previous_installation=previous_installation,
-            sealed_generation=sealed_generation,
-            staged_tree_sha256=staged_tree_sha256,
-            retirements=retirements,
-            actor_preflight=actor_preflight,
-        )
-        if stable_migration.get("lineage_origin") in {"fresh-cache-root", "maintenance-window", "atomic-cache-handoff"}:
-            from codex_hook_entry import describe
-            from launcher_contract import runtime_interpreter
-            stable_interpreter = runtime_interpreter(kb_home).absolute()
-            stable_entry = {"descriptor": describe(artifact_plugin, launcher_home(kb_home),
-                                                    interpreter=stable_interpreter),
-                            "lineage_origin": stable_migration["lineage_origin"],
-                            "coverage": "cache-paths-only"}
-            if stable_migration["lineage_origin"] in {"maintenance-window", "atomic-cache-handoff"}:
-                stable_entry["maintenance_origin"] = (
-                    maintenance_context.claim_record() if maintenance_context is not None
-                    else stable_migration["maintenance_origin"])
-            descriptor["expected_postconditions"]["stable_hook_entry"] = stable_entry
-        if stable_migration.get("lineage_origin") == "atomic-cache-handoff":
-            descriptor["expected_postconditions"]["cache_handoff"] = "atomic-v1"
-            descriptor["expected_postconditions"]["retained_outputs"] = _retained_output_identities(retirements)
-        if maintenance_context is not None:
-            from legacy_maintenance import TrustedLiveHandoffContext
-            if type(maintenance_context) is TrustedLiveHandoffContext:
-                descriptor["expected_postconditions"]["hook_trust"] = maintenance_context.plan["hook_trust"]
-        # Publish complete rollback authority before any admission fence or
-        # production mutation. Snapshot work deliberately stays outside the
-        # short fence lock. A pre-journal crash therefore cannot strand a fence;
-        # an active/prepared crash has durable positive recovery evidence.
-        if maintenance_context is not None:
-            maintenance_context.check(candidate=artifact_plugin, kb_home=kb_home,
-                codex=codex, runner=runner, claimed=True)
-        transaction = begin_transaction(
-            kb_home / INSTALL_RECOVERY_NAME,
-            descriptor,
-            snapshot_paths=_snapshot_targets(
-                kb_home=kb_home,
-                previous_install_paths=previous_install_paths,
-                legacy_tree_paths=legacy_tree_paths,
-                retirements=retirements,
-                scheduler_labels=tuple(str(value) for value in actor_preflight.get("desired_labels", [])),
-            ),
-            failpoint=_failure_boundary,
-        )
-        transaction.append("prepared")
-        if stable_entry is not None:
-            from codex_hook_entry import prepare, publish, verify
-            prepared_entry = prepare(artifact_plugin, launcher_home(kb_home),
-                                     interpreter=stable_interpreter)
-            if prepared_entry != stable_entry["descriptor"]:
-                raise InstallError("stable Hook bundle drifted after transaction sealing")
-        finish_phase("snapshot_and_prepare")
-        # Fence publication and the final lease recheck remain one critical
-        # section, excluding admission until both have completed.
-        from generation_fence import fence_lock
-
-        previous_generation = None
-        try:
-            deployment = _read_json(kb_home / DEPLOYMENT_GENERATION_NAME)
-            previous_generation = deployment.get("generation")
-        except InstallError:
-            previous_generation = None
-        with fence_lock(kb_home):
-            # R3 closeout A2: only a BLOCK-policy switch publishes the
-            # admission fence.  Observe records the re-check evidence and
-            # never creates a blocking marker, so ordinary old-generation
-            # admission is not obstructed by an observe-mode install.
-            block_policy = (
-                generation_switch_gate is not None
-                and generation_switch_gate.get("policy") == "block"
-            )
-            if block_policy:
-                _write_generation_fence(
-                    kb_home,
-                    from_generation=(
-                        str(previous_generation)
-                        if previous_generation is not None
-                        else None
-                    ),
-                    to_generation=str(sealed_generation["generation"]),
-                    transaction_id=str(descriptor["transaction_id"]),
-                    transaction_descriptor_sha256=transaction.descriptor_sha256,
-                )
-                published_fence = _bound_transaction_fence(kb_home, transaction)
-                if published_fence is None:
-                    raise InstallError("new generation fence did not bind its durable transaction")
-                _failure_boundary("fence.after_publish")
-            generation_switch_recheck = _generation_switch_projection(
-                str(sealed_generation["generation"])
-            )
-            fence_state = None
-            fence_file = _generation_fence_path(kb_home)
-            if fence_file.is_file():
-                try:
-                    fence_state = json.loads(
-                        fence_file.read_text(encoding="utf-8")
-                    ).get("state")
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    fence_state = "damaged"
-        generation_switch_recheck["fence_state_at_recheck"] = fence_state
-        generation_switch_recheck["fence_transaction_id"] = str(
-            descriptor["transaction_id"]
-        )
-        if (
-            generation_switch_recheck.get("policy") == "block"
-            and generation_switch_recheck.get("compatible") is not True
-        ):
-            raise InstallError(
-                "generation switch blocked at re-check before the first "
-                "production mutation: a new incompatible managed run "
-                "appeared or coverage became unproven"
-            )
-        _failure_boundary("normalization.before_publish")
-        _publish_retirement_targets(retirements)
-        _failure_boundary("normalization.after_publish")
-        if maintenance_context is not None:
-            maintenance_context.check(candidate=artifact_plugin, kb_home=kb_home,
-                codex=codex, runner=runner, claimed=True)
-        else:
-            _recheck_stable_entry_before_prune(stable_migration, codex, runner)
-        if stable_entry is not None:
-            _failure_boundary("hook_entry.before_publish")
-            publish(launcher_home(kb_home), prepared_entry)
-            if verify(launcher_home(kb_home), expected=prepared_entry).get("healthy") is not True:
-                raise InstallError("stable Hook entry did not verify before registry mutation")
-            _failure_boundary("hook_entry.after_publish")
-        transaction.append("registry_remove_started")
-        _failure_boundary("registry.before_remove")
-        if _gap_free_transaction(descriptor):
-            _publish_retirement_aliases(retirements, gap_free=True)
-            _verify_retirement_descriptors(descriptor["expected_postconditions"]["retirements"])
-            _registry_detach_marketplace(codex, runner)
-        else:
-            _registry_remove(codex, runner)
-        _failure_boundary("registry.after_remove")
-        switched = True
-        transaction.append("registry_removed")
-        transaction.append("registry_add_started")
-        _failure_boundary("registry.before_add")
-        installed_path = _registry_add(
-            codex,
-            artifact,
-            runner,
-            expected_version=plugin_version(),
-        )
-        _failure_boundary("registry.after_add")
-        transaction.append("registry_added")
-        if not installed_path.is_dir():
-            raise InstallError(f"Codex installed path does not exist: {installed_path}")
-        installed_descriptor = validate_plugin_root(
-            installed_path,
-            expected_version=plugin_version(),
-        )
-        installed_tree_sha256 = tree_digest(installed_path)
-        if installed_tree_sha256 != staged_tree_sha256:
-            raise InstallError("Codex cache content does not match the staged plugin artifact")
-        artifact_capabilities = installed_descriptor["host_capability_contract"]
-        finish_phase("registry_switch_and_readback")
-        transaction.append("launcher_publish_started")
-        _failure_boundary("launcher.before_publish")
-        launcher_evidence = _install_launchers(
-            installed_path,
-            kb_home,
-            runner,
-            platform=platform,
-        )
-        _failure_boundary("launcher.after_publish")
-        transaction.append("launcher_published")
-        sealed_generation = installed_descriptor["delivery_generation"]
-        if (
-            launcher_evidence.get("generation") != sealed_generation["generation"]
-            or launcher_evidence.get("runtime_tree_sha256")
-            != sealed_generation["runtime_tree_sha256"]
-        ):
-            raise InstallError(
-                "stable launcher is not bound to the installed delivery generation"
-            )
-        global_rules_evidence = _install_global_rules(installed_path, kb_home, runner)
-        if transaction.descriptor["expected_postconditions"].get("hook_trust") is not None:
-            from codex_hook_trust import apply as apply_hook_trust
-            apply_hook_trust(transaction, codex=codex, cwd=ROOT, plugin_root=installed_path)
-        if candidate_receipt is None:
-            smoke = _smoke_installed(
-                installed_path,
-                kb_home,
-                codex=codex,
-                expected_tree_sha256=staged_tree_sha256,
-                runner=runner,
-                installed_descriptor=installed_descriptor,
-                installed_tree_sha256=installed_tree_sha256,
-            )
-        else:
-            smoke = _smoke_promoted_candidate(
-                installed_path,
-                kb_home,
-                codex=codex,
-                expected_tree_sha256=staged_tree_sha256,
-                runner=runner,
-                installed_descriptor=installed_descriptor,
-                installed_tree_sha256=installed_tree_sha256,
-                candidate_receipt=candidate_receipt,
-            )
-        _failure_boundary("bridge.before_publish")
-        _publish_retirement_aliases(retirements)
-        _failure_boundary("bridge.after_publish")
-        finish_phase("launcher_rules_and_smoke")
-        preserved_previous_paths = [
-            {"path": str(path), "mode": "current_install"}
-            for path, _snapshot in previous_snapshots
-            if path.resolve() == installed_path.resolve()
-        ]
-        legacy_cache_restorations = [
-            {
-                "path": str(plan.alias),
-                "mode": "controlled_retired_alias",
-                "retired_target": str(plan.target),
-                "restored_tree_sha256": plan.expected_tree_sha256,
-                "derived_bytecode_removed": list(plan.prestate.bytecode_inventory),
-            }
-            for plan in retirements
-        ]
-        live_session_bridges = [
-            {
-                "path": str(plan.alias),
-                "target": str(plan.target),
-                "version": plan.alias.name,
-                "mode": "stable_current_runtime_bridge",
-                "entrypoints": {
-                    relative.as_posix(): hashlib.sha256(
-                        (plan.target / relative).read_bytes()
-                    ).hexdigest()
-                    for relative in LIVE_SESSION_BRIDGE_FILES
-                },
-            }
-            for plan in retirements
-        ]
-        deployment_generation = _deployment_generation(
-            installed_path,
-            artifact,
-            plugin_tree_sha256=staged_tree_sha256,
-            codex=codex,
+            previous_snapshots=previous_snapshots,
+            legacy_prestate_snapshots=legacy_prestate_snapshots,
+            launcher_snapshot=launcher_snapshot,
+            agents_md=agents_md,
+            agents_snapshot=agents_snapshot,
+            generation_path=generation_path,
+            generation_snapshot=generation_snapshot,
+            previous_snapshot_root=previous_snapshot_root,
             runner=runner,
         )
-        if deployment_generation["generation"] != launcher_evidence["generation"]:
-            raise InstallError("deployment descriptor and stable launcher generations differ")
-        transaction.append("deployment_publish_started")
-        _failure_boundary("deployment.before_publish")
-        if stable_entry is not None:
-            deployment_generation["stable_hook_entry"] = stable_entry
-            if stable_entry["lineage_origin"] in {"maintenance-window", "atomic-cache-handoff"}:
-                deployment_generation["maintenance_origin_transaction"] = {
-                    "transaction_id": transaction.transaction_id,
-                    "descriptor_sha256": transaction.descriptor_sha256}
-        _write_deployment_generation(kb_home, deployment_generation)
-        _failure_boundary("deployment.after_publish")
-        transaction.append("deployment_published")
-        smoke["native_runtime_authority_load"] = (
-            _installed_native_authority_load_smoke(
-                installed_path,
-                kb_home,
-                sealed_generation,
-                deployment_generation["native_runtime_authority"],
-                runner=runner,
-            )
-        )
-        transaction.append("scheduler_reconcile_started")
-        _failure_boundary("scheduler.before_reconcile")
-        scheduler_generation = _scheduler_reconcile_installed_generation(
-            installed_path=installed_path,
-            kb_home=kb_home,
-            codex=codex,
-            deployment_lock_token=deployment_lock_token,
-            runner=runner,
-        )
-        _failure_boundary("scheduler.after_reconcile")
-        transaction.append("scheduler_reconciled")
-        finish_phase("deployment_and_scheduler")
-        deployment_generation = _read_json(generation_path)
-        kb_initialized = (kb_home / "kb.db").is_file() and (kb_home / "memory.db").is_file()
-        bootstrap_command = (
-            f'"{installed_path / "runtime" / "scripts" / "kb" / "bootstrap.sh"}" '
-            "--host codex"
-        )
-        hook_trust = smoke["hook_trust"]
-        hook_trust_ready = hook_trust.get("status") == "ready"
-        hook_trust_reason = (
-            "Codex reports every required Sulde Hook as enabled and trusted; "
-            "a fresh session must still prove live pre-execution denial"
-            if hook_trust_ready
-            else "Codex has not reported every required Sulde Hook as runnable; "
-            "review the host Hook trust card, then start a fresh session"
-        )
-        live_status = (
-            "live_unverified" if hook_trust_ready else "hook_trust_review_required"
-        )
-        result = {
-            "status": "generation_verified",
-            "operational_status": (
-                "scheduler_ready_live_host_unverified"
-                if hook_trust_ready
-                else "scheduler_ready_hook_trust_review_required"
-            ),
-            "operational_ready": False,
-            "ready_scope": (
-                "atomic_generation_ready_live_host_unverified"
-                if hook_trust_ready
-                else "atomic_generation_ready_hook_trust_review_required"
-            ),
-            "artifact": str(artifact.resolve()),
-            "installed_path": str(installed_path),
-            "plugin_version": plugin_version(),
-            "previous_marketplace": str(previous_marketplace) if previous_marketplace else None,
-            "previous_plugin_version": previous_installation[0] if previous_installation else None,
-            "preserved_previous_paths": preserved_previous_paths,
-            "legacy_cache_restorations": legacy_cache_restorations,
-            "live_session_bridges": live_session_bridges,
-            "peer_session_observation": peer_session_observation,
-            "hook_entry_migration": stable_migration,
-            "generation_switch": {
-                "gate": generation_switch_gate,
-                "recheck": generation_switch_recheck,
-            },
-            "deployment_generation": deployment_generation,
-            "scheduler_actor_preflight": actor_preflight,
-            "codex_host_preflight": host_preflight,
-            "scheduler_generation": scheduler_generation,
-            "scheduler_reconciliation_command": None,
-            "launcher_contract": launcher_evidence,
-            "global_rules": global_rules_evidence,
-            "staged_plugin_tree_sha256": staged_tree_sha256,
-            "smoke": smoke,
-            "host_capabilities": {
-                "artifact": artifact_capabilities,
-                "synthetic": smoke["host_readiness"],
-                "live": {
-                    "status": live_status,
-                    "hook_trust": hook_trust,
-                    "reason": (
-                        hook_trust_reason
-                        + "; synthetic observations never grant authority"
-                    ),
-                },
-            },
-            "interactive_supervision": {
-                "status": live_status,
-                "live_host_hook_verified": False,
-                "hook_trust": hook_trust,
-                "synthetic_round_trip": smoke["proposal_control_round_trip"],
-                "synthetic_authority_rejected": smoke["synthetic_authority_rejected"],
-                "reason": (
-                    hook_trust_reason
-                ),
-                "verification_command": (
-                    f'"{launcher_home(kb_home) / "bin" / "intent-guardian"}" doctor '
-                    "--workspace <project-path> --provider codex"
-                ),
-            },
-            "kb_initialized": kb_initialized,
-            "kb_initialization_command": None if kb_initialized else bootstrap_command,
-            "restart_required": True,
-            "hook_restart_required": True,
-            "hook_hot_rebind_available": bool(live_session_bridges),
-            "hook_restart_reason": (
-                "a stable bridge can refresh code only for Hook subscriptions the host "
-                "still dispatches; "
-                + hook_trust_reason
-            ),
-            "skill_catalog_restart_required": True,
-        }
-        _verify_new_postconditions(transaction.descriptor, runner=runner)
-        transaction.append("postconditions_verified")
-        # Codex may refresh its built-in system skills while registry and Hook
-        # postconditions are being read.  Those helpers are inputs to the
-        # command-effect allowlist, so the launcher snapshot created before
-        # the smoke can become stale inside the same otherwise-successful
-        # transaction.  Re-pin only after the last Codex host read, while the
-        # deployment lock and rollback snapshot are still active.
-        _failure_boundary("launcher.final_repin.before_publish")
-        launcher_evidence = _install_launchers(
-            installed_path,
-            kb_home,
-            runner,
-            platform=platform,
-        )
-        _failure_boundary("launcher.final_repin.after_publish")
-        if (
-            launcher_evidence.get("generation")
-            != deployment_generation["generation"]
-            or launcher_evidence.get("runtime_tree_sha256")
-            != deployment_generation["runtime_tree_sha256"]
-        ):
-            raise InstallError(
-                "final launcher snapshot and deployment generation differ"
-            )
-        result["launcher_contract"] = launcher_evidence
-        transaction.append("committed")
-        committed = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
-        if committed is None or committed.stage != "committed":
-            raise InstallError("committed install journal did not read back independently")
-        if committed.descriptor != transaction.descriptor:
-            raise InstallError("committed install journal descriptor changed on readback")
-        commit_verified = True
-        finish_phase("postconditions_and_commit")
-        # R3 closeout A2: commit complete — release the admission fence ONLY
-        # when it belongs to this transaction.  An observe install writes no
-        # fence, and a pre-existing historical fence (unrecovered protection)
-        # must survive an observe install.
-        _finish_verified_transaction_cleanup(kb_home, committed, published_fence)
-        result["install_timings_seconds"] = {
-            **phase_timings,
-            "locked_total": round(sum(phase_timings.values()), 3),
-        }
-        shutil.rmtree(previous_snapshot_root, ignore_errors=True)
-        return result
-    except Exception as error:
-        if transaction is not None and getattr(error, "hook_trust", None) is not None:
-            from codex_hook_trust import record as record_hook_trust
-            record_hook_trust(transaction, "readiness-failure", error.hook_trust)
-        if commit_verified:
-            # This is a cleanup failure, not permission for an unfenced reverse
-            # generation switch. The outer home-migration handler must preserve
-            # the same committed generation as well.
-            raise CommittedCleanupError(
-                f"installation committed but post-commit cleanup incomplete; "
-                f"transaction={transaction.transaction_id}; operational readiness not claimed; "
-                f"run --recover-only: {error}"
-            ) from error
-        if transaction is not None and _gap_free_transaction(transaction.descriptor):
-            try:
-                recovered = _recover_transaction(transaction, codex=codex, runner=runner)
-                readback = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
-                _finish_verified_transaction_cleanup(kb_home, readback, published_fence)
-            except Exception as recovery_error:
-                raise InstallError(
-                    f"live install failed; recovery retained: {error}; {recovery_error}"
-                ) from error
-            if recovered["status"] == "recovered_new_generation":
-                raise CommittedCleanupError(
-                    f"live installation independently recovered new generation after: {error}"
-                ) from error
-            raise InstallError(f"live install failed and atomically restored old generation: {error}") from error
-        if transaction is not None and transaction.stage not in {
-            "rollback_started",
-            "rolled_back",
-            "committed",
-            "cleanup_complete",
-        }:
-            try:
-                transaction.append("rollback_started")
-            except Exception as rollback_error:
-                rollback_errors.append(f"journal rollback start: {rollback_error}")
-        if switched:
-            try:
-                _registry_remove(codex, runner)
-                if previous_marketplace is not None:
-                    _restore_registry(
-                        codex,
-                        previous_marketplace,
-                        previous_installation[0]
-                        if previous_installation is not None
-                        else None,
-                        runner,
-                    )
-            except Exception as rollback_error:
-                rollback_errors.append(f"registry rollback: {rollback_error}")
-        for previous_path, snapshot in previous_snapshots:
-            try:
-                _restore_previous_install_path(previous_path, snapshot)
-            except Exception as rollback_error:
-                rollback_errors.append(
-                    f"previous runtime rollback {previous_path}: {rollback_error}"
-                )
-        for legacy_path, snapshot in legacy_prestate_snapshots:
-            try:
-                _restore_previous_install_path(legacy_path, snapshot)
-            except Exception as rollback_error:
-                rollback_errors.append(
-                    f"legacy runtime rollback {legacy_path}: {rollback_error}"
-                )
-        rollback_errors.extend(_restore_launchers(kb_home, launcher_snapshot))
-        rollback_errors.extend(_restore_file(agents_md, agents_snapshot))
-        rollback_errors.extend(_restore_file(generation_path, generation_snapshot))
-        if transaction is not None:
-            try:
-                _remove_transaction_aliases(transaction.descriptor)
-                transaction.restore_snapshot()
-                _restore_scheduler_process_state(
-                    transaction.descriptor,
-                    runner=runner,
-                )
-                _restore_preexisting_retirement_aliases(transaction.descriptor)
-                if not _verify_old_registry(transaction.descriptor, runner=runner):
-                    raise InstallError("old registry generation did not verify")
-                if not rollback_errors:
-                    transaction.append("rolled_back")
-                    readback = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
-                    if (
-                        readback is None
-                        or readback.stage != "rolled_back"
-                        or not readback.verify_restored_snapshot()
-                        or not _verify_old_registry(readback.descriptor, runner=runner)
-                    ):
-                        raise InstallError("rollback journal did not read back independently")
-                    _finish_verified_transaction_cleanup(kb_home, readback, published_fence)
-            except Exception as rollback_error:
-                rollback_errors.append(f"durable transaction rollback: {rollback_error}")
-        shutil.rmtree(previous_snapshot_root, ignore_errors=True)
-        detail = f"; rollback issues: {'; '.join(rollback_errors)}" if rollback_errors else ""
-        raise InstallError(f"install did not verify and was rolled back: {error}{detail}") from error
+        raise
 
 
-def install(
+def _preflight_install_environment(
     *,
     artifact: Path,
     kb_home: Path,
     codex: str,
     platform: str,
-    prepared_artifact: PreparedArtifact | None = None,
-    candidate_receipt: dict[str, Any] | None = None,
-    expected_live_state: dict[str, Any] | None = None,
-    runner: Runner = run_command,
-    maintenance_context=None,
-) -> dict[str, Any]:
-    install_started = time.perf_counter()
+    install_started: float,
+    runner: Runner,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    from platform_runtime import installation_profile
+    platform_profile = installation_profile(platform, scheduler_override=bool(os.environ.get("SULDE_LAUNCHCTL")))
+    if platform_profile["status"] != "available":
+        error = InstallError("installation platform unavailable: " + platform_profile["reason"])
+        error.platform_profile = platform_profile
+        raise error
     host_preflight_started = install_started
-    # This read-only gate intentionally precedes even the deployment lock: a
-    # stopped host must observe zero registry, descriptor, cache, launcher, or
-    # temporary transaction-marker changes.
     host_preflight = _codex_host_preflight(runner)
     try:
-        pending = load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
+        load_active_transaction(kb_home / INSTALL_RECOVERY_NAME)
     except JournalError as error:
         raise InstallError(f"ambiguous durable install recovery state was retained: {error}") from error
-    if isinstance(pending, ReverseTransaction):
-        raise InstallError("an exact reversal owns recovery; use --recover-only, not install")
-    # A pending transaction has its own exact recovery authority. Otherwise a
-    # refused migration must precede even deployment-lock creation/home work.
     if not (kb_home / INSTALL_RECOVERY_NAME / "active.json").exists():
-        _stable_entry_migration_gate(
-            artifact / "plugins/sulde", kb_home, codex, runner, platform=platform,
-            maintenance_context=maintenance_context,
-        )
+        try:
+            _stable_entry_migration_gate(
+                artifact / "plugins/sulde", kb_home, codex, runner, platform=platform,
+            )
+        except InstallError as error:
+            install_issue.observe(error, kb_home=kb_home)
+            raise
     try:
         python_preflight = invoking_environment()
         from launcher_contract import runtime_interpreter
@@ -5912,9 +6692,292 @@ def install(
             raise InstallError("stable launcher Python dependencies differ from the verified installation environment")
     except PythonEnvironmentError as error:
         raise InstallError(str(error)) from error
-    outer_timings = {
-        "host_preflight": round(time.perf_counter() - host_preflight_started, 3)
-    }
+    return platform_profile, host_preflight, python_preflight
+
+
+def _recover_active_install_transaction(
+    active: Transaction,
+    *,
+    kb_home: Path,
+    codex: str,
+    runner: Runner,
+    lock_started: float,
+    install_started: float,
+    outer_timings: dict[str, float],
+    platform_profile: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        expected_fence = _bound_transaction_fence(kb_home, active)
+        recovered = _recover_transaction(
+            active,
+            codex=codex,
+            runner=runner,
+        )
+        outer_timings["deployment_lock_and_recovery"] = round(
+            time.perf_counter() - lock_started, 3
+        )
+        outer_timings["total"] = round(
+            time.perf_counter() - install_started, 3
+        )
+        recovered["install_timings_seconds"] = outer_timings
+        recovered["platform_profile"] = platform_profile
+        # R3 followup 3: recovery independently succeeded — clear the
+        # fence only when its transaction identity matches; a foreign
+        # or unresolvable fence is never cleared blind.
+        if _finish_verified_transaction_cleanup(kb_home, active, expected_fence):
+            recovered["fence"] = {"cleared": True}
+        return recovered
+    except (JournalError, InstallError, plugin_config.ConfigurationError) as error:
+        install_issue.observe(error, kb_home=kb_home, transaction=active)
+        raise InstallError(
+            f"durable install recovery failed closed and evidence was retained: {error}"
+        ) from error
+
+
+def _prepare_locked_install_artifact(
+    *,
+    artifact: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    prepared_artifact: PreparedArtifact | None,
+    candidate_receipt: dict[str, Any] | None,
+    expected_live_state: dict[str, Any] | None,
+    python_preflight: dict[str, Any],
+    runner: Runner,
+    lock_started: float,
+    outer_timings: dict[str, float],
+    task_dispatch: str = "auto",
+) -> tuple[Path, PreparedArtifact, PreparedArtifact | None]:
+    candidate_arguments = (
+        prepared_artifact is not None,
+        candidate_receipt is not None,
+        expected_live_state is not None,
+    )
+    if any(candidate_arguments) and not all(candidate_arguments):
+        raise InstallError(
+            "candidate promotion requires prepared artifact, receipt, and live prestate"
+        )
+    if expected_live_state is not None:
+        _assert_deployment_cas(
+            expected_live_state,
+            kb_home=kb_home,
+            codex=codex,
+            runner=runner,
+        )
+    if candidate_receipt is not None and candidate_receipt.get("python") != python_preflight:
+        raise InstallError("installation must use the verified candidate Python environment")
+    test_prepared = (
+        os.environ.get("SULDE_TEST_MODE") == "1"
+        and os.environ.get("SULDE_TEST_PREPARED_ARTIFACT") == "1"
+    )
+    outer_timings["deployment_lock_and_recovery_scan"] = round(
+        time.perf_counter() - lock_started, 3
+    )
+    artifact_started = time.perf_counter()
+    if prepared_artifact is not None:
+        if prepared_artifact.marketplace.resolve() != artifact.resolve():
+            raise InstallError("prepared candidate belongs to another artifact path")
+        prepared_descriptor = validate_staged_marketplace(
+            artifact,
+            expected_version=plugin_version(),
+        )
+        prepared_digest = tree_digest(artifact / "plugins" / "sulde")
+        if (
+            prepared_descriptor != prepared_artifact.descriptor
+            or prepared_digest != prepared_artifact.plugin_tree_sha256
+        ):
+            raise InstallError("prepared candidate bytes changed after verification")
+        prepared_artifact = PreparedArtifact(
+            artifact.resolve(), prepared_descriptor, prepared_digest
+        )
+    elif test_prepared:
+        prepared_descriptor = validate_staged_marketplace(
+            artifact,
+            expected_version=plugin_version(),
+        )
+        prepared_artifact = PreparedArtifact(
+            artifact.resolve(),
+            prepared_descriptor,
+            tree_digest(artifact / "plugins" / "sulde"),
+        )
+    else:
+        prepared_artifact = _stage_artifact(
+            artifact,
+            platform=platform,
+            runner=runner,
+            task_dispatch=task_dispatch,
+        )
+    candidate_evidence: PreparedArtifact | None = None
+    if candidate_receipt is not None:
+        assert prepared_artifact is not None
+        assert expected_live_state is not None
+        _validated_candidate_receipt(
+            candidate_receipt,
+            prepared=prepared_artifact,
+            expected_live_state=expected_live_state,
+            codex=codex,
+            runner=runner,
+        )
+        candidate_evidence = prepared_artifact
+        prepared_artifact = _publish_verified_candidate_artifact(
+            candidate_evidence,
+            platform=platform,
+            runner=runner,
+        )
+        artifact = prepared_artifact.marketplace
+    return artifact, prepared_artifact, candidate_evidence
+
+
+def _run_legacy_home_and_memory_migrations(
+    migration_state: dict[str, Any],
+    *,
+    kb_home: Path,
+    platform: str,
+    actor_preflight: dict[str, Any],
+    runner: Runner,
+) -> Any:
+    migration_source = _legacy_home_migration_source(kb_home)
+    migration_activation: dict[str, object] | None = None
+    memory_reconciliation: dict[str, Any] | None = None
+    writers_quiesced = False
+    receipt: Path | None = None
+
+    def quiesce_writers_once() -> None:
+        nonlocal writers_quiesced
+        if not writers_quiesced:
+            _quiesce_loaded_scheduler_writers(actor_preflight, runner)
+            writers_quiesced = True
+
+    if migration_source is not None:
+        quiesce_writers_once()
+        descriptor, receipt_name = tempfile.mkstemp(
+            prefix="sulde-home-quiescence-", suffix=".json"
+        )
+        receipt = Path(receipt_name)
+        migration_state["receipt"] = receipt
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(
+                _canonical_json_bytes(
+                    {
+                        "schema": QUIESCENCE_SCHEMA,
+                        "status": "quiesced",
+                        "source": str(migration_source),
+                        "active_writers": 0,
+                        "loaded_scheduler_labels": [],
+                        "token": uuid.uuid4().hex,
+                    }
+                )
+                + b"\n"
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(receipt, 0o600)
+        try:
+            migration_activation = apply_home_migration(
+                migration_source,
+                sulde_layout(home=launcher_home(kb_home)),
+                receipt,
+            )
+        except HomeMigrationError as error:
+            _restore_scheduler_process_state(
+                {
+                    "expected_postconditions": {
+                        "scheduler": {
+                            "old_loaded_labels": actor_preflight.get("loaded_labels_before", []),
+                            "desired_labels": actor_preflight.get("desired_labels", []),
+                            "launchagents_dir": str(_launchagents_dir()),
+                        }
+                    }
+                },
+                runner=runner,
+            )
+            raise InstallError(f"legacy Sulde home migration failed: {error}") from error
+    migration_state["migration_activation"] = migration_activation
+    legacy_memory = _legacy_memory_database(kb_home)
+    if legacy_memory is not None:
+        try:
+            memory_plan = plan_memory_reconciliation(
+                legacy_memory,
+                kb_home / "memory.db",
+            )
+            if memory_plan.get("reconcile_required") is True:
+                quiesce_writers_once()
+                memory_reconciliation = reconcile_memory_homes(
+                    legacy_memory,
+                    kb_home / "memory.db",
+                    archive_root=(
+                        launcher_home(kb_home)
+                        / "control"
+                        / "memory-migrations"
+                    ),
+                )
+        except (MemoryReconcileError, OSError, sqlite3.Error, ValueError) as error:
+            raise InstallError(
+                f"legacy memory reconciliation failed: {error}"
+            ) from error
+    migration_state["memory_reconciliation"] = memory_reconciliation
+    try:
+        identity_activation = ensure_contract_identity_map(
+            sulde_layout(home=launcher_home(kb_home)),
+            **({"allow_upgrade": False} if platform == "windows" else {}),
+        )
+    except HomeMigrationError as error:
+        raise InstallError(
+            f"migrated contract identity activation failed: {error}"
+        ) from error
+    return identity_activation
+
+
+def _rollback_failed_home_migration(
+    *,
+    kb_home: Path,
+    migration_activation: dict[str, object] | None,
+    memory_reconciliation: dict[str, Any] | None,
+    actor_preflight: dict[str, Any],
+    runner: Runner,
+) -> None:
+    if migration_activation is not None:
+        loaded = _loaded_sulde_labels(runner)
+        expected = set(actor_preflight.get("loaded_labels_before") or [])
+        if loaded is not None and set(loaded) != expected:
+            raise InstallError(
+                "install failed and legacy scheduler state is not safe for home rollback"
+            )
+        if memory_reconciliation is not None:
+            restore_legacy_write_mode(memory_reconciliation)
+        rollback_home_migration(
+            migration_activation,
+            sulde_layout(home=launcher_home(kb_home)),
+            allow_quiesced_managed_drift=True,
+        )
+    # R3 closeout A1/A2: fence cleanup on failure is identity-checked
+    # inside _install_locked (only a fence THIS transaction wrote is
+    # removed); a failure before the fence was written leaves every
+    # pre-existing fence (historical protection) intact.
+    raise
+
+
+def install(
+    *,
+    artifact: Path,
+    kb_home: Path,
+    codex: str,
+    platform: str,
+    prepared_artifact: PreparedArtifact | None = None,
+    candidate_receipt: dict[str, Any] | None = None,
+    expected_live_state: dict[str, Any] | None = None,
+    runner: Runner = run_command,
+    refresh_windows_host: bool = True,
+    bridge_migration_policy: str = bridge_migration.DEFAULT_BRIDGE_MIGRATION_POLICY,
+    task_dispatch: str = "auto",
+) -> dict[str, Any]:
+    install_started = time.perf_counter()
+    platform_profile, host_preflight, python_preflight = _preflight_install_environment(
+        artifact=artifact, kb_home=kb_home, codex=codex, platform=platform,
+        install_started=install_started, runner=runner,
+    )
+    outer_timings = {"host_preflight": round(time.perf_counter() - install_started, 3)}
     generation_switch_gate: dict[str, Any] | None = None
     lock_started = time.perf_counter()
     with _deployment_lock(kb_home) as deployment_lock_token:
@@ -5928,124 +6991,31 @@ def install(
                 f"ambiguous durable install recovery state was retained: {error}"
             ) from error
         if active is not None:
-            if isinstance(active, ReverseTransaction):
-                raise InstallError("an exact reversal owns recovery; use --recover-only, not install")
-            if maintenance_context is not None and active.transaction_id != maintenance_context.operation_id:
-                raise InstallError("maintenance recovery belongs to another transaction")
-            try:
-                expected_fence = _bound_transaction_fence(kb_home, active)
-                recovered = _recover_transaction(
-                    active,
-                    codex=codex,
-                    runner=runner,
-                )
-                outer_timings["deployment_lock_and_recovery"] = round(
-                    time.perf_counter() - lock_started, 3
-                )
-                outer_timings["total"] = round(
-                    time.perf_counter() - install_started, 3
-                )
-                recovered["install_timings_seconds"] = outer_timings
-                # R3 followup 3: recovery independently succeeded — clear the
-                # fence only when its transaction identity matches; a foreign
-                # or unresolvable fence is never cleared blind.
-                if _finish_verified_transaction_cleanup(kb_home, active, expected_fence):
-                    recovered["fence"] = {"cleared": True}
-                return recovered
-            except (JournalError, InstallError) as error:
-                raise InstallError(
-                    f"durable install recovery failed closed and evidence was retained: {error}"
-                ) from error
-        candidate_arguments = (
-            prepared_artifact is not None,
-            candidate_receipt is not None,
-            expected_live_state is not None,
-        )
-        if any(candidate_arguments) and not all(candidate_arguments):
-            raise InstallError(
-                "candidate promotion requires prepared artifact, receipt, and live prestate"
-            )
-        if expected_live_state is not None:
-            _assert_deployment_cas(
-                expected_live_state,
+            return _recover_active_install_transaction(
+                active,
                 kb_home=kb_home,
                 codex=codex,
                 runner=runner,
+                lock_started=lock_started,
+                install_started=install_started,
+                outer_timings=outer_timings,
+                platform_profile=platform_profile,
             )
-        if candidate_receipt is not None and candidate_receipt.get("python") != python_preflight:
-            raise InstallError("installation must use the verified candidate Python environment")
-        if maintenance_context is not None:
-            if candidate_receipt is None or candidate_receipt.get("receipt_sha256") != maintenance_context.plan["receipt_sha256"]:
-                raise InstallError("maintenance requires the exact verified candidate receipt")
-        test_prepared = (
-            os.environ.get("SULDE_TEST_MODE") == "1"
-            and os.environ.get("SULDE_TEST_PREPARED_ARTIFACT") == "1"
-        )
-        outer_timings["deployment_lock_and_recovery_scan"] = round(
-            time.perf_counter() - lock_started, 3
-        )
         artifact_started = time.perf_counter()
-        if prepared_artifact is not None:
-            if prepared_artifact.marketplace.resolve() != artifact.resolve():
-                raise InstallError("prepared candidate belongs to another artifact path")
-            prepared_descriptor = validate_staged_marketplace(
-                artifact,
-                expected_version=plugin_version(),
-            )
-            prepared_digest = tree_digest(artifact / "plugins" / "sulde")
-            if (
-                prepared_descriptor != prepared_artifact.descriptor
-                or prepared_digest != prepared_artifact.plugin_tree_sha256
-            ):
-                raise InstallError("prepared candidate bytes changed after verification")
-            prepared_artifact = PreparedArtifact(
-                artifact.resolve(), prepared_descriptor, prepared_digest
-            )
-        elif test_prepared:
-            prepared_descriptor = validate_staged_marketplace(
-                artifact,
-                expected_version=plugin_version(),
-            )
-            prepared_artifact = PreparedArtifact(
-                artifact.resolve(),
-                prepared_descriptor,
-                tree_digest(artifact / "plugins" / "sulde"),
-            )
-        else:
-            prepared_artifact = _stage_artifact(
-                artifact,
-                platform=platform,
-                runner=runner,
-            )
-        candidate_evidence: PreparedArtifact | None = None
-        if candidate_receipt is not None:
-            assert prepared_artifact is not None
-            assert expected_live_state is not None
-            _validated_candidate_receipt(
-                candidate_receipt,
-                prepared=prepared_artifact,
-                expected_live_state=expected_live_state,
-                codex=codex,
-                runner=runner,
-            )
-            candidate_evidence = prepared_artifact
-            if maintenance_context is not None:
-                _maintenance_migration_preflight(kb_home)
-                try:
-                    ensure_contract_identity_map(
-                        sulde_layout(home=launcher_home(kb_home)), allow_upgrade=False)
-                except HomeMigrationError as error:
-                    raise InstallError("maintenance identity preflight: " + str(error)) from error
-                maintenance_context.check(candidate=artifact / "plugins/sulde", kb_home=kb_home,
-                    codex=codex, runner=runner)
-                maintenance_context.claim(kb_home)
-            prepared_artifact = _publish_verified_candidate_artifact(
-                candidate_evidence,
-                platform=platform,
-                runner=runner,
-                **({"copy_verified": True} if maintenance_context is not None else {}),
-            )
-            artifact = prepared_artifact.marketplace
+        artifact, prepared_artifact, candidate_evidence = _prepare_locked_install_artifact(
+            artifact=artifact,
+            kb_home=kb_home,
+            codex=codex,
+            platform=platform,
+            prepared_artifact=prepared_artifact,
+            candidate_receipt=candidate_receipt,
+            expected_live_state=expected_live_state,
+            python_preflight=python_preflight,
+            runner=runner,
+            lock_started=lock_started,
+            outer_timings=outer_timings,
+            task_dispatch=task_dispatch,
+        )
         outer_timings["artifact_stage_and_validation"] = round(
             time.perf_counter() - artifact_started, 3
         )
@@ -6053,107 +7023,27 @@ def install(
         staged_plugin = artifact / "plugins" / "sulde"
         _stable_entry_migration_gate(
             staged_plugin, kb_home, codex, runner, platform=platform,
-            maintenance_context=maintenance_context,
-            maintenance_claimed=maintenance_context is not None,
         )
         actor_preflight = _scheduler_actor_preflight(
             staged_plugin / "runtime",
             runner,
+            **({"platform": platform} if platform == "windows" else {}),
         )
-        migration_source = _legacy_home_migration_source(kb_home)
-        if maintenance_context is not None:
-            if migration_source is not None:
-                raise InstallError("maintenance cannot silently include home or memory migration")
-            _maintenance_migration_preflight(kb_home)
-        migration_activation: dict[str, object] | None = None
-        memory_reconciliation: dict[str, Any] | None = None
-        writers_quiesced = False
-        receipt: Path | None = None
-
-        def quiesce_writers_once() -> None:
-            nonlocal writers_quiesced
-            if not writers_quiesced:
-                _quiesce_loaded_scheduler_writers(actor_preflight, runner)
-                writers_quiesced = True
-
-        if migration_source is not None:
-            quiesce_writers_once()
-            descriptor, receipt_name = tempfile.mkstemp(
-                prefix="sulde-home-quiescence-", suffix=".json"
-            )
-            receipt = Path(receipt_name)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(
-                    _canonical_json_bytes(
-                        {
-                            "schema": QUIESCENCE_SCHEMA,
-                            "status": "quiesced",
-                            "source": str(migration_source),
-                            "active_writers": 0,
-                            "loaded_scheduler_labels": [],
-                            "token": uuid.uuid4().hex,
-                        }
-                    )
-                    + b"\n"
-                )
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(receipt, 0o600)
-            try:
-                migration_activation = apply_home_migration(
-                    migration_source,
-                    sulde_layout(home=launcher_home(kb_home)),
-                    receipt,
-                )
-            except HomeMigrationError as error:
-                _restore_scheduler_process_state(
-                    {
-                        "expected_postconditions": {
-                            "scheduler": {
-                                "old_loaded_labels": actor_preflight.get("loaded_labels_before", []),
-                                "desired_labels": actor_preflight.get("desired_labels", []),
-                                "launchagents_dir": str(_launchagents_dir()),
-                            }
-                        }
-                    },
-                    runner=runner,
-                )
-                raise InstallError(f"legacy Sulde home migration failed: {error}") from error
-        legacy_memory = _legacy_memory_database(kb_home)
-        if maintenance_context is not None:
-            # Even a later state change cannot route maintenance into the writer.
-            _maintenance_migration_preflight(kb_home)
-        elif legacy_memory is not None:
-            try:
-                memory_plan = plan_memory_reconciliation(
-                    legacy_memory,
-                    kb_home / "memory.db",
-                )
-                if memory_plan.get("reconcile_required") is True:
-                    quiesce_writers_once()
-                    memory_reconciliation = reconcile_memory_homes(
-                        legacy_memory,
-                        kb_home / "memory.db",
-                        archive_root=(
-                            launcher_home(kb_home)
-                            / "control"
-                            / "memory-migrations"
-                        ),
-                    )
-            except (MemoryReconcileError, OSError, sqlite3.Error, ValueError) as error:
-                raise InstallError(
-                    f"legacy memory reconciliation failed: {error}"
-                ) from error
+        migration_state: dict[str, Any] = {
+            "migration_activation": None,
+            "memory_reconciliation": None,
+            "receipt": None,
+        }
         try:
-            try:
-                identity_activation = ensure_contract_identity_map(
-                    sulde_layout(home=launcher_home(kb_home)),
-                    **({"allow_upgrade": False} if maintenance_context is not None else {}),
-                )
-            except HomeMigrationError as error:
-                raise InstallError(
-                    f"migrated contract identity activation failed: {error}"
-                ) from error
+            identity_activation = _run_legacy_home_and_memory_migrations(
+                migration_state,
+                kb_home=kb_home,
+                platform=platform,
+                actor_preflight=actor_preflight,
+                runner=runner,
+            )
+            migration_activation = migration_state["migration_activation"]
+            memory_reconciliation = migration_state["memory_reconciliation"]
             outer_timings["scheduler_and_home_preflight"] = round(
                 time.perf_counter() - pre_install_started,
                 3,
@@ -6178,25 +7068,16 @@ def install(
             # fence carries the transaction_id so recovery can match it);
             # this level only performs the pre-mutation gate and the
             # failure-path cleanup.
-            if maintenance_context is not None:
-                maintenance_context.check(candidate=staged_plugin, kb_home=kb_home,
-                    codex=codex, runner=runner, claimed=True)
             result = _install_locked(
-                artifact=artifact,
-                kb_home=kb_home,
-                codex=codex,
-                platform=platform,
-                actor_preflight=actor_preflight,
-                host_preflight=host_preflight,
-                deployment_lock_token=deployment_lock_token,
-                artifact_prepared=True,
-                prepared_artifact=prepared_artifact,
-                candidate_evidence=candidate_evidence,
-                candidate_receipt=candidate_receipt,
-                expected_live_state=expected_live_state,
-                runner=runner,
-                generation_switch_gate=generation_switch_gate,
-                maintenance_context=maintenance_context,
+                artifact=artifact, kb_home=kb_home, codex=codex, platform=platform,
+                actor_preflight=actor_preflight, host_preflight=host_preflight,
+                deployment_lock_token=deployment_lock_token, artifact_prepared=True,
+                prepared_artifact=prepared_artifact, candidate_evidence=candidate_evidence,
+                candidate_receipt=candidate_receipt, expected_live_state=expected_live_state,
+                runner=runner, generation_switch_gate=generation_switch_gate,
+                refresh_windows_host=refresh_windows_host,
+                bridge_migration_policy=bridge_migration_policy,
+                task_dispatch=task_dispatch,
             )
             # R3 closeout A2: the identity-checked clear above already
             # released THIS transaction's fence; a pre-existing historical
@@ -6207,6 +7088,7 @@ def install(
                 **locked_timings,
                 "total": round(time.perf_counter() - install_started, 3),
             }
+            result["platform_profile"] = platform_profile
             active_home = migration_activation or identity_activation
             if active_home is not None:
                 result["home_migration"] = {
@@ -6225,26 +7107,15 @@ def install(
             # dependencies; a fence cleanup error cannot undo it either.
             raise
         except Exception:
-            if migration_activation is not None:
-                loaded = _loaded_sulde_labels(runner)
-                expected = set(actor_preflight.get("loaded_labels_before") or [])
-                if loaded is not None and set(loaded) != expected:
-                    raise InstallError(
-                        "install failed and legacy scheduler state is not safe for home rollback"
-                    )
-                if memory_reconciliation is not None:
-                    restore_legacy_write_mode(memory_reconciliation)
-                rollback_home_migration(
-                    migration_activation,
-                    sulde_layout(home=launcher_home(kb_home)),
-                    allow_quiesced_managed_drift=True,
-                )
-            # R3 closeout A1/A2: fence cleanup on failure is identity-checked
-            # inside _install_locked (only a fence THIS transaction wrote is
-            # removed); a failure before the fence was written leaves every
-            # pre-existing fence (historical protection) intact.
-            raise
+            _rollback_failed_home_migration(
+                kb_home=kb_home,
+                migration_activation=migration_state["migration_activation"],
+                memory_reconciliation=migration_state["memory_reconciliation"],
+                actor_preflight=actor_preflight,
+                runner=runner,
+            )
         finally:
+            receipt = migration_state["receipt"]
             if receipt is not None:
                 try:
                     receipt.unlink()
@@ -6297,6 +7168,7 @@ def recover_only(
                     "kb_home": str(kb_home.resolve()),
                 }
             fence_transaction = fence_state.get("transaction_id")
+            terminal = None
             try:
                 terminal = load_transaction(kb_home / INSTALL_RECOVERY_NAME, fence_transaction,
                     expected_descriptor_sha256=fence_state.get("transaction_descriptor_sha256"))
@@ -6308,7 +7180,8 @@ def recover_only(
                                        kb_home, terminal, expected_fence, detached=True),
                                    "state": fence_state.get("state")}
                 return result
-            except (JournalError, InstallError) as error:
+            except (JournalError, InstallError, plugin_config.ConfigurationError) as error:
+                install_issue.observe(error, kb_home=kb_home, transaction=terminal)
                 return {
                     "status": "recovery_required",
                     "kb_home": str(kb_home.resolve()),
@@ -6318,13 +7191,9 @@ def recover_only(
         expected_fence = _bound_transaction_fence(kb_home, active)
         try:
             result = _recover_transaction(active, codex=codex, runner=runner)
-            if isinstance(active, ReverseTransaction):
-                # A crash immediately after durable start can precede fence
-                # publication. The inverse recovery creates its bound fence;
-                # cleanup must observe that identity, not the prior absence.
-                expected_fence = _bound_transaction_fence(kb_home, active)
             fence_cleared = _finish_verified_transaction_cleanup(kb_home, active, expected_fence)
-        except (JournalError, InstallError) as error:
+        except (JournalError, InstallError, plugin_config.ConfigurationError) as error:
+            install_issue.observe(error, kb_home=kb_home, transaction=active)
             # A1: recovery failed — the fence is retained with its
             # transaction; admission guarantees are not expanded.
             raise InstallError(
@@ -6348,17 +7217,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--kb-home", type=Path, default=default_kb_home())
     parser.add_argument("--codex", default=DEFAULT_CODEX_EXECUTABLE)
-    parser.add_argument(
-        "--platform",
-        choices=("posix", "windows"),
-        default="windows" if os.name == "nt" else "posix",
-    )
+    parser.add_argument("--platform", choices=("posix", "windows"), default="windows" if os.name == "nt" else "posix")
+    parser.add_argument("--task-dispatch", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--bridge-migration-policy", choices=bridge_migration.VALID_MIGRATION_POLICIES, default=bridge_migration.DEFAULT_BRIDGE_MIGRATION_POLICY)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument(
-        "--recover-only",
-        action="store_true",
-        help="recover an active install transaction without staging or installing",
-    )
+    parser.add_argument("--recover-only", action="store_true", help="recover an active install transaction without staging or installing")
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -6372,10 +7235,7 @@ def main() -> int:
         return 2
     if args.recover_only:
         try:
-            result = recover_only(
-                kb_home=args.kb_home.expanduser(),
-                codex=args.codex,
-            )
+            result = recover_only(kb_home=args.kb_home.expanduser(), codex=args.codex)
         except InstallError as error:
             print(f"SULDE CODEX RECOVERY: FAIL: {error}", file=sys.stderr)
             return 1
@@ -6383,30 +7243,27 @@ def main() -> int:
         return 0
     if args.dry_run:
         result = {
-            "status": "dry-run",
-            "artifact": str(artifact),
-            "kb_home": str(args.kb_home.expanduser()),
-            "plugin_version": plugin_version(),
-            "platform": args.platform,
+            "status": "dry-run", "artifact": str(artifact), "kb_home": str(args.kb_home.expanduser()),
+            "plugin_version": plugin_version(), "platform": args.platform,
+            "bridge_migration_policy": args.bridge_migration_policy,
+            "claude_statusline": claude_statusline.observe_claude_statusline(args.kb_home.expanduser(), run_probe=False),
+            **({"windows_bridge_migration_preview": bridge_migration.preview_windows_bridge_migrations(
+                cache_root=_canonical_cache_root(), active_version=plugin_version(),
+                target_plugin_root=artifact / "plugins" / "sulde",
+                fallback_plugin_root=ROOT / "integrations" / "codex" / "plugins" / "sulde",
+                bridge_relatives=LIVE_SESSION_BRIDGE_FILES, policy=args.bridge_migration_policy,
+            )} if args.platform == "windows" else {}),
             "steps": [
                 "stage self-contained marketplace into a new persistent path",
                 "validate guardian skills, hooks and runtime files",
-                (
-                    "quiesce memory writers, back up and deduplicate the legacy host "
-                    "database into the neutral Sulde home"
-                ),
+                "quiesce memory writers, back up and deduplicate the legacy host database into the neutral Sulde home",
                 "switch the Codex marketplace/plugin registration",
                 "install and verify the stable launcher contract",
-                (
-                    "pin trusted local script effects to exact interpreter, content, "
-                    "and argv contracts outside the workspace"
-                ),
-                (
-                    "smoke intent creation, prompt approval receipt consumption, "
-                    "an unapproved MCP-write denial, and packaged/stable MCP initialize handshakes"
-                ),
-                "report live interactive supervision as unverified until a restarted host event",
-                "pin the previous cache path to its pre-switch bytes for live sessions",
+                "pin trusted local script effects to exact interpreter, content, and argv contracts outside the workspace",
+                "smoke advisory-only Hook delivery without permission decisions, and packaged/stable MCP initialize handshakes",
+                "report current interactive advisory delivery as unverified until natural host callbacks are observed",
+                "distinguish static Skill catalogue refresh from Hook delivery and native trust",
+                "pin the previous cache path to its pre-switch bytes or execute pinned Windows bridge migration",
                 "roll back registry and launchers if any proof fails",
             ],
             "writes": 0,
@@ -6415,10 +7272,9 @@ def main() -> int:
         return 0
     try:
         result = install(
-            artifact=artifact,
-            kb_home=args.kb_home.expanduser(),
-            codex=args.codex,
-            platform=args.platform,
+            artifact=artifact, kb_home=args.kb_home.expanduser(), codex=args.codex,
+            platform=args.platform, bridge_migration_policy=args.bridge_migration_policy,
+            task_dispatch=args.task_dispatch,
         )
     except InstallError as error:
         print(f"SULDE CODEX INSTALL: FAIL: {error}", file=sys.stderr)

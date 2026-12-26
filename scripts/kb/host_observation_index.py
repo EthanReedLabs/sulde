@@ -10,14 +10,26 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import hmac
+import importlib
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 from typing import Any, Callable
 
 from file_lock import lock_exclusive_nonblocking, unlock
+
+
+def _load_sibling(name: str):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name or name in sys.modules:
+            raise
+        loader = sys.modules.get("sulde.loader") or importlib.import_module("sulde.loader")
+        return loader.load_module(Path(__file__).resolve().with_name(f"{name}.py"), name=name)
 
 SCHEMA = "sulde-host-observation-index-v1"
 GENERATOR = 1
@@ -56,7 +68,14 @@ def _compact(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _private_file(path: Path, flags: int) -> int:
-    descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if os.name == "nt":
+        parent = _load_sibling("windows_secure_store").Directory(path.parent)
+        try:
+            return parent.open(path.name, flags)
+        finally:
+            parent.close()
+    descriptor = os.open(path, flags | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_BINARY", 0), 0o600)
     metadata = os.fstat(descriptor)
     if (not stat.S_ISREG(metadata.st_mode) or
             (os.name != "nt" and metadata.st_uid != os.getuid())):
@@ -193,7 +212,11 @@ def publish_index(
     path = index_path(home, provider, session_id)
     temporary: str | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "nt":
+            parent = _load_sibling("windows_secure_store").ensure_private_directory(path.parent)
+            parent.close()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if path.parent.is_symlink():
             return False
         with os.fdopen(_private_file(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT), "r+") as lock:
@@ -261,7 +284,7 @@ def attributable_index_paths(home: Path, rows: list[dict], *, key: bytes, valida
             with os.fdopen(_private_file(lock, os.O_RDONLY), "rb") as handle:
                 if handle.read(1):
                     continue
-            accepted.update((parent.name, str(path.relative_to(home)), str(lock.relative_to(home))))
+            accepted.update((parent.name, path.relative_to(home).as_posix(), lock.relative_to(home).as_posix()))
         except (OSError, ValueError, TypeError, UnicodeError):
             continue
     return accepted
@@ -295,7 +318,12 @@ def rebuild_step(
     if not 1 <= max_bytes <= 64 * 1024 * 1024:
         raise ValueError("rebuild step budget is invalid")
     path = index_path(home, provider, session_id)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "nt":
+        ensure_private_directory = _load_sibling("windows_secure_store").ensure_private_directory
+        parent = ensure_private_directory(path.parent)
+        parent.close()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.is_symlink():
         raise ValueError("index directory is a symlink")
     progress_path = path.with_suffix(".rebuild.json")

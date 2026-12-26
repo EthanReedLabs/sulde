@@ -44,7 +44,8 @@ user-invocable: true
 12. **写 grace marker**:`echo '{"started_at":"<ISO>","grace_period_days":7}' > .sulde-grace-started`
 13. **跑各 frontend 的 `scripts/pre-commit-installer.sh`** 装 git hook
 14. **cp `template/_project/docs-hub/design/page-relation.yaml.example` → `<docs-hub>/design/page-relation.yaml`**(空骨架,首次跑 `/ui-impl` 阶段 0 强制读取本图谱,缺则报错)
-15. **由 Agent 完成后续收尾并输出结果**:
+15. **无损追加防退化 hygiene 配置并首建基线**：在向导生成基础 `.sulde-config.yaml` 之后，最后一步执行 `python3 -m sulde.hygiene.cli init --root . --apply`，以纯文本无损追加 `hygiene:` 配置段（保留既有注释与键序，不覆盖已配项）并生成初始 `.sulde-hygiene-baseline.json`。独立非移动端多栈项目也可直接运行 `sulde-hygiene init --apply` 接入。
+16. **由 Agent 完成后续收尾并输出结果**:
     - 7 day grace period 已起,hook 强制 lenient mode 直到 `.sulde-grace-ended` marker
     - Agent 检查运行时依赖；缺 PyYAML 时在当前环境安装并回读版本，权限或网络需要扩大时走原生确认
     - **若多人协作**:Agent 根据已收集的团队信息继续执行 add-team-member；缺少身份事实时一次问齐
@@ -79,7 +80,7 @@ user-invocable: true
 
 ## §3 Mode: add-frontend
 
-Args: `<name> <path> <stack>`(例:`/sulde-add-frontend harmony ./harmony mobile-harmony`)
+Args: `<name> <path> <stack>`(例:`/sulde-add-frontend harmony ./harmony harmony`)
 
 1. Read existing config → 检查 name 不重复
 2. Append to `frontends:` 数组
@@ -87,27 +88,27 @@ Args: `<name> <path> <stack>`(例:`/sulde-add-frontend harmony ./harmony mobile-
 4. 跑 `<path>/scripts/pre-commit-installer.sh` 装 git hook
 5. 已提供团队身份时由 Agent 继续配置；缺少 alias/name/email 时一次问齐，不输出待用户再次触发的命令
 
-可用 stack(v0.2.0):`mobile-android` / `mobile-ios` / `mobile-flutter` / `mobile-harmony`。
+可用 stack(v0.2.0):`android` / `ios` / `flutter` / `harmony`。
 
 ---
 
 ## §4 Mode: add-team-member
 
-Args: `<alias> <name> <email> <frontend>`(例:`/sulde-add-team-member as-c Carol carol@team.com flutter`)
+Args: `<alias> <name> <email> <frontend>`(例:`/sulde-add-team-member as-c Carol carol@example.com flutter`)
 
 1. Read existing config → 检查 alias 不重复
 2. Append to `team:` 数组:
    ```yaml
    - alias: as-c
      name: Carol
-     email: carol@team.com
+     email: carol@example.com
      frontend: flutter
    ```
 3. **创建 git alias** `as-<alias>`:
    - 写入项目 `.git/config` 的 `[alias]` section:
      ```
      [alias]
-       as-c = "!SULDE_COMMIT_ALIAS=as-c git -c user.name='Carol' -c user.email='carol@team.com' commit"
+       as-c = "!SULDE_COMMIT_ALIAS=as-c git -c user.name='Carol' -c user.email='carol@example.com' commit"
      ```
    - 注:`SULDE_COMMIT_ALIAS` 是 sentinel,`check_commit_alias.sh` pre-commit hook 据此放行
 4. 回读 alias 配置并报告；后续提交由 Agent 使用 `git as-c commit ...`。alias 是 per-repo，
@@ -123,7 +124,7 @@ Args: `<path>`(例:`/sulde-add-sensitive-file core-ui/AppRouter.kt`)
 
 1. Read existing config → append to `scope_sensitivity.sensitive_files:` 数组(去重)，作为 advisory/self-fix 边界。
 2. 同时向项目 `.claude/settings.json: permissions.deny` 去重追加 `Edit(<相对路径>)` 与 `Write(<相对路径>)`，作为 harness 级 deny；保留其他键，首次修改已有 settings 前备份为 `.claude/settings.json.bak-sulde`。
-3. 输出双保险 reminder:Dev 端 self-fix-boundary 会 block 自发改这些文件，harness 拒绝直接 Edit/Write；改动必经 task md。
+3. 输出双保险 reminder:Dev 端 self-fix-boundary 只提示范围风险；已有授权内继续，新范围由 Agent 主动确认并记录任务依据。Sulde 不拒绝 Edit/Write。
 
 ---
 
@@ -164,7 +165,7 @@ Args: `<regex> <skill> [role]`(例:`/sulde-add-skill-trigger "pen-truth.*更新"
 
 1. 检查 `.sulde-grace-started` 存在(若不存在 → "no grace period active")
 2. 写 `.sulde-grace-ended`(空 file 即可,或 `{"ended_at": "<ISO>"}` 内容)
-3. 输出:enforcement 立刻切回 config `enforcement_level`(strict / balanced / lenient)
+3. 输出:诊断级别使用 config `enforcement_level`(strict / balanced / lenient)；各级均只提示和记录，不恢复硬拦
 4. 提示:`.sulde-grace-*` marker 已加 `.gitignore`(不进 git,per-machine state)
 
 ---
@@ -203,6 +204,7 @@ for sh in dst.glob("**/*.sh"):
 | 字段 | 默认 | 必填? |
 |---|---|:-:|
 | `enabled` | `true` | ❌ |
+| `features.task_dispatch` | `true` (inherits host default) | ❌ |
 | `role` | `coordinator` | ✅ |
 | `frontends[]` | — | ✅(至少 1)|
 | `docs_hub` | `./docs-hub` | ❌ |

@@ -18,39 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "kb" / "self-repair.py"
 HEARTBEAT = ROOT / "scripts" / "kb" / "heartbeat.py"
 sys.path.insert(0, str(ROOT / "scripts" / "kb"))
-from intent_guardian import (  # noqa: E402
-    default_contract,
-    load_contract,
-    resolve_effect_intervention,
-    write_contract,
-)
-from intervention import (  # noqa: E402
-    begin_attempt,
-    blocking_attempts,
-    canonical_resource_key,
-    effect_operation_fingerprint,
-    load_archived_projection,
-    load_projection,
-    mark_attempt_unknown,
-    readiness_blocking_attempts,
-    resolve_intervention,
-)
-
-
-def typed_uri_effect(*, target: str, capability: str, fingerprint: str) -> dict:
-    resource_key = canonical_resource_key(target, kind="uri")
-    return {
-        "resource_key": resource_key,
-        "operation_arguments_digest": fingerprint,
-        "operation_fingerprint": effect_operation_fingerprint(
-            provider="codex",
-            capability=capability,
-            target=target,
-            resource_key=resource_key,
-            effect="external_write",
-            arguments_digest=fingerprint,
-        ),
-    }
 
 
 def load_script(path: Path, name: str):
@@ -151,7 +118,7 @@ class SelfRepairTests(unittest.TestCase):
         (project / "tracked.txt").write_text("base\n", encoding="utf-8")
         subprocess.run(["git", "add", "tracked.txt"], cwd=project, check=True, capture_output=True)
         subprocess.run(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"],
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base"],
             cwd=project,
             check=True,
             capture_output=True,
@@ -424,108 +391,40 @@ class SelfRepairTests(unittest.TestCase):
         launch.assert_called_once()
         self.assertIn("--guardian-mode", launch.call_args.args[0])
 
-    def test_guardian_resume_targets_the_managed_paused_lane(self) -> None:
+    def test_guardian_resume_reapproves_paused_and_awaiting_human_without_legacy_ledgers(self) -> None:
         worktree = self.root / "project/.worktrees/self-repair-lane-pause"
-        state = worktree / ".codex-agent"
-        state.mkdir(parents=True)
-        contract_path = state / "lane-pause.intent.json"
-        contract = default_contract(
-            intent_id="l3:lane-pause",
-            objective="resume one managed lane",
-            acceptance_criteria=["other lanes remain independent"],
-            workspace=worktree,
-            mode="enforce",
-            confirmed_by="human-l3-approval",
-        )
-        epoch = contract["task_epoch"]
-        contract["status"] = "paused"
-        contract["runtime"].update(
-            {
-                "pause_scope": "lane",
-                "pause_reason": "managed correction",
-                "pause_class": "semantic",
-                "pause_requires_revision": False,
-                "pause_revision": 1,
-                "task_lanes": [
+        (worktree / ".codex-agent").mkdir(parents=True)
+        for status in ("paused", "awaiting_human"):
+            slug = f"resume-{status}"
+            self.write_pending(
+                [
                     {
-                        "provider": "codex",
-                        "session_id": "managed:l3:lane-pause",
-                        "task_epoch": epoch,
-                        "state": "paused",
-                        "source": "managed_correction",
-                        "pause_reason": "managed correction",
-                        "pause_class": "semantic",
-                        "pause_requires_revision": False,
-                        "pause_revision": 1,
+                        "slug": slug,
+                        "status": status,
+                        "worktree": str(worktree),
                     }
-                ],
-            }
-        )
-        write_contract(contract_path, contract)
-        self.write_pending(
-            [
-                {
-                    "slug": "lane-pause",
-                    "status": "paused",
-                    "worktree": str(worktree),
-                }
-            ]
-        )
+                ]
+            )
+            self.assertEqual(
+                self.module.resume_guarded(self.home, slug, "review complete"),
+                0,
+            )
+            pending = json.loads(
+                (self.home / "self-repair/pending.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pending[0]["status"], "approved")
+            self.assertTrue(pending[0]["guardian_resume"])
+            self.assertEqual(pending[0]["guardian_resume_reason"], "review complete")
+        approvals = [
+            json.loads(line)
+            for line in (self.home / "self-repair/approvals.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([a["decision"] for a in approvals], ["resume", "resume"])
+        self.assertEqual([a["from_status"] for a in approvals], ["paused", "awaiting_human"])
 
-        self.assertEqual(
-            self.module.resume_guarded(self.home, "lane-pause", "review complete"),
-            0,
-        )
-        resumed = load_contract(contract_path)
-        self.assertEqual(resumed["status"], "active")
-        self.assertEqual(resumed["task_epoch"], epoch)
-        self.assertEqual(resumed["runtime"]["task_lanes"][0]["state"], "bound")
-        pending = json.loads(
-            (self.home / "self-repair/pending.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(pending[0]["status"], "approved")
-
-    def test_unknown_effect_waits_for_human_and_resumes_only_after_adjudication(self) -> None:
-        project = self.root / "project"
-        worktree = project / ".worktrees" / "self-repair-effect-unknown"
-        state = worktree / ".codex-agent"
-        state.mkdir(parents=True)
-        contract_path = state / "effect-unknown.intent.json"
-        write_contract(
-            contract_path,
-            default_contract(
-                intent_id="l3:effect-unknown",
-                objective="test durable intervention resume",
-                acceptance_criteria=["unknown remains blocked until human adjudication"],
-                workspace=worktree,
-                mode="enforce",
-                confirmed_by="human-l3-approval",
-            ),
-        )
-        attempt = begin_attempt(
-            contract_path,
-            intent_id="l3:effect-unknown",
-            intent_revision=1,
-            fingerprint="f" * 64,
-            source_event_id="remote-one",
-            capability="mcp:docs:update_document",
-            target="doc://one",
-            effect="external_write",
-            provider="codex",
-            session_id="managed:l3:effect-unknown",
-            task_id="l3:effect-unknown",
-            idempotency_key="dispatch-one",
-            **typed_uri_effect(
-                target="doc://one",
-                capability="mcp:docs:update_document",
-                fingerprint="f" * 64,
-            ),
-        )
-        intervention = mark_attempt_unknown(
-            contract_path,
-            attempt["attempt_id"],
-            reason="reply was lost after dispatch",
-        )
+    def test_mark_awaiting_human_records_status_without_legacy_intervention_store(self) -> None:
+        worktree = self.root / "project/.worktrees/self-repair-effect-unknown"
+        (worktree / ".codex-agent").mkdir(parents=True)
         row = {
             "slug": "effect-unknown",
             "status": "executing",
@@ -537,33 +436,12 @@ class SelfRepairTests(unittest.TestCase):
             self.module.mark_awaiting_human(self.home, row, "status=awaiting_human"),
             "awaiting_human",
         )
-        with self.assertRaisesRegex(self.module.SelfRepairError, "resolve every intervention"):
-            self.module.resume_guarded(self.home, "effect-unknown", "inspect first")
-        resolve_effect_intervention(
-            contract_path,
-            intervention["intervention_id"],
-            decision="retry_authorized",
-            evidence="remote lookup proves the original write is absent",
-        )
-        self.assertEqual(
-            self.module.resume_guarded(self.home, "effect-unknown", "retry once"),
-            0,
-        )
         updated = json.loads(
             (self.home / "self-repair/pending.json").read_text(encoding="utf-8")
         )[0]
-        self.assertEqual(updated["status"], "approved")
-        context = json.loads(Path(updated["resume_context"]).read_text(encoding="utf-8"))
-        self.assertEqual(context["interventions"][0]["decision"], "retry_authorized")
-        self.assertEqual(context["interventions"][0]["attempt_id"], attempt["attempt_id"])
-        self.assertNotIn("target", context["interventions"][0])
-        self.assertEqual(context["interventions"][0]["provider"], "codex")
-        self.assertEqual(context["interventions"][0]["target_sha256"], attempt["target_sha256"])
-        self.assertEqual(
-            updated["resume_context_sha256"],
-            hashlib.sha256(Path(updated["resume_context"]).read_bytes()).hexdigest(),
-        )
-        self.assertTrue(updated["intervention_resume"])
+        self.assertEqual(updated["status"], "awaiting_human")
+        self.assertEqual(updated["intervention_ids"], [])
+        self.assertFalse((worktree / ".codex-agent/effect-unknown.intent.json").exists())
 
     def test_execute_ignores_dirty_main_workspace(self) -> None:
         project = self.init_git_project()
@@ -644,164 +522,17 @@ class SelfRepairTests(unittest.TestCase):
         self.assertFalse(worktree.exists())
         self.assertFalse(self.module.branch_exists(project, branch))
 
-    def test_cleanup_archives_resolved_intervention_truth_before_removal(self) -> None:
+    def test_cleanup_refuses_active_pending_statuses_even_with_force(self) -> None:
         project = self.init_git_project()
-        worktree, branch = self.module.worktree_identity(project, "archived")
-        self.module.create_worktree(project, worktree, branch)
-        contract = worktree / ".codex-agent" / "archived.intent.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        attempt = begin_attempt(
-            contract,
-            intent_id="l3:archived",
-            intent_revision=1,
-            fingerprint="f" * 64,
-            source_event_id="event-one",
-            capability="mcp:docs:update_document",
-            target="doc://one",
-            effect="external_write",
-            provider="codex",
-            session_id="l3:archived",
-            task_id="l3:archived",
-            idempotency_key="dispatch-one",
-            **typed_uri_effect(
-                target="doc://one",
-                capability="mcp:docs:update_document",
-                fingerprint="f" * 64,
-            ),
-            verification_kind="existence",
-        )
-        intervention = mark_attempt_unknown(
-            contract,
-            attempt["attempt_id"],
-            reason="completion unavailable",
-        )
-        resolve_intervention(
-            contract,
-            intervention["intervention_id"],
-            decision="abort",
-            evidence="operator abandoned the task without retrying the effect",
-        )
-        live_projection = load_projection(contract)
-        self.assertEqual(
-            [row["attempt_id"] for row in blocking_attempts(live_projection)],
-            [attempt["attempt_id"]],
-        )
-        self.assertEqual(readiness_blocking_attempts(live_projection), [])
-
-        with mock.patch.object(self.module, "project_root", return_value=project):
-            self.assertEqual(self.module.cleanup("archived", True, self.home), 0)
-        manifests = list((self.home / "interventions" / "archive").glob("*/manifest.json"))
-        self.assertEqual(len(manifests), 1)
-        projection = load_archived_projection(manifests[0])
-        self.assertEqual(projection["attempts"][attempt["attempt_id"]]["state"], "unknown")
-        self.assertEqual(
-            [row["attempt_id"] for row in blocking_attempts(projection)],
-            [attempt["attempt_id"]],
-        )
-        self.assertEqual(readiness_blocking_attempts(projection), [])
-        self.assertFalse(worktree.exists())
-
-    def test_cleanup_refuses_unresolved_intervention_even_with_force(self) -> None:
-        project = self.init_git_project()
-        worktree, branch = self.module.worktree_identity(project, "blocked")
-        self.module.create_worktree(project, worktree, branch)
-        contract = worktree / ".codex-agent" / "blocked.intent.json"
-        contract.parent.mkdir(parents=True)
-        contract.write_text("{}\n", encoding="utf-8")
-        attempt = begin_attempt(
-            contract,
-            intent_id="l3:blocked",
-            intent_revision=1,
-            fingerprint="f" * 64,
-            source_event_id="event-one",
-            capability="mcp:docs:update_document",
-            target="doc://one",
-            effect="external_write",
-            provider="codex",
-            session_id="l3:blocked",
-            task_id="l3:blocked",
-            idempotency_key="dispatch-one",
-            **typed_uri_effect(
-                target="doc://one",
-                capability="mcp:docs:update_document",
-                fingerprint="f" * 64,
-            ),
-            verification_kind="existence",
-        )
-        mark_attempt_unknown(contract, attempt["attempt_id"], reason="unknown")
-        with mock.patch.object(self.module, "project_root", return_value=project):
-            with self.assertRaisesRegex(self.module.SelfRepairError, "truth is unresolved"):
-                self.module.cleanup("blocked", True, self.home)
-        self.assertTrue(worktree.exists())
-        self.assertTrue(self.module.branch_exists(project, branch))
-
-    def test_cleanup_refuses_every_nonterminal_unknown_projection(self) -> None:
-        project = self.init_git_project()
-        cases = {
-            "unhandled": None,
-            "open": {"status": "open", "decision": None},
-            "acknowledged": {"status": "acknowledged", "decision": None},
-            "retry-authorized": {
-                "status": "resolved",
-                "decision": "retry_authorized",
-                "retry_consumed_by": None,
-            },
-            "reprobe-authorized": {
-                "status": "resolved",
-                "decision": "reprobe_authorized",
-            },
-        }
-        for state, intervention_state in cases.items():
-            with self.subTest(state=state):
-                slug = f"blocked-{state}"
+        for active_status in ("approved", "executing", "paused", "awaiting_human"):
+            with self.subTest(status=active_status):
+                slug = f"active-{active_status}"
                 worktree, branch = self.module.worktree_identity(project, slug)
                 self.module.create_worktree(project, worktree, branch)
-                contract = worktree / ".codex-agent" / f"{slug}.intent.json"
-                contract.parent.mkdir(parents=True)
-                contract.write_text("{}\n", encoding="utf-8")
-                contract.with_name(f"{slug}.intent.interventions.jsonl").write_text(
-                    "fixture\n", encoding="utf-8"
-                )
-                attempt_id = f"attempt-{state}"
-                projection = {
-                    "attempts": {
-                        attempt_id: {
-                            "attempt_id": attempt_id,
-                            "state": "unknown",
-                            "replay_authoritative": True,
-                        }
-                    },
-                    "interventions": {},
-                }
-                if intervention_state is not None:
-                    projection["interventions"][f"intervention-{state}"] = {
-                        "attempt_id": attempt_id,
-                        **intervention_state,
-                    }
-
-                self.assertEqual(
-                    [row["attempt_id"] for row in blocking_attempts(projection)],
-                    [attempt_id],
-                )
-                self.assertEqual(
-                    [row["attempt_id"] for row in readiness_blocking_attempts(projection)],
-                    [attempt_id],
-                )
-                with (
-                    mock.patch.object(self.module, "project_root", return_value=project),
-                    mock.patch.object(
-                        self.module,
-                        "load_intervention_projection",
-                        return_value=projection,
-                    ),
-                    mock.patch.object(self.module, "archive_intervention_store") as archive,
-                ):
-                    with self.assertRaisesRegex(
-                        self.module.SelfRepairError, "truth is unresolved"
-                    ):
+                self.write_pending([{"slug": slug, "status": active_status, "worktree": str(worktree)}])
+                with mock.patch.object(self.module, "project_root", return_value=project):
+                    with self.assertRaisesRegex(self.module.SelfRepairError, "cleanup refused"):
                         self.module.cleanup(slug, True, self.home)
-                archive.assert_not_called()
                 self.assertTrue(worktree.exists())
                 self.assertTrue(self.module.branch_exists(project, branch))
 
@@ -812,7 +543,7 @@ class SelfRepairTests(unittest.TestCase):
         (worktree / "repair.txt").write_text("repair\n", encoding="utf-8")
         subprocess.run(["git", "add", "repair.txt"], cwd=worktree, check=True, capture_output=True)
         subprocess.run(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "repair"],
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "repair"],
             cwd=worktree,
             check=True,
             capture_output=True,
